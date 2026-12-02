@@ -31,11 +31,13 @@ interface IntraApiService {
     ): Response<CurrentUserDto>
 
     @GET("api/taskstatus")
-    suspend fun getStatuses(): Response<List<TaskStatusDto>>
+    suspend fun getStatusesRaw(
+        @Query("IsFixed") isFixed: Boolean? = null
+    ): Response<JsonElement>
 
     @GET("api/task")
     suspend fun getTasks(
-        @Query("ExecutorIds") executorIds: String,
+        @Query("ExecutorIds") executorIds: String? = null,
         @Query("StatusIds") statusIds: String? = null,
         @Query("include") include: String = "status,priority,service",
         @Query("sort") sort: String = "Changed desc",

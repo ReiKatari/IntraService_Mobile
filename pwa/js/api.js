@@ -16,9 +16,11 @@ import {
   isOverdueDate,
   isVpnBlockedHttpStatus,
   mergeActiveWithAppCompletedRepaired,
+  mergeStatusMaps,
   parseAttachments,
   parseLifetimeEvent,
   parsePaginator,
+  parseTaskStatusesFlexible,
   prioritizeStatusTransitions,
   stripHtmlToText
 } from './formatters.js';
@@ -38,10 +40,35 @@ export class IntraApiError extends Error {
 export class IntraRepository {
   constructor() {
     this.session = StorageService.loadSession();
-    this.statusesCache = [];
+    this.statusesById = new Map();
+    this.hasFullStatusCatalog = false;
+    this.detailCache = new Map();
+    this._mergeStatuses(StorageService.loadStatusCatalog(), { persist: false });
+    const hintedRepaired = StorageService.loadRepairedStatusHint();
+    if (hintedRepaired) {
+      this._mergeStatuses([hintedRepaired], { persist: false });
+    }
     this.isSyncingOutbox = false;
     this.onUnauthorized = null;
     this.onOutboxSynced = null;
+  }
+
+  _allStatusesList() {
+    return Array.from(this.statusesById.values());
+  }
+
+  _mergeStatuses(list, { persist = false } = {}) {
+    if (!Array.isArray(list) || list.length === 0) return this._allStatusesList();
+    this.statusesById = mergeStatusMaps(this.statusesById, list);
+    const all = this._allStatusesList();
+    const repaired = findBestRepairedTarget(all);
+    if (repaired) {
+      StorageService.saveRepairedStatusHint(repaired);
+    }
+    if (persist) {
+      StorageService.saveStatusCatalog(all);
+    }
+    return all;
   }
 
   _headers(explicitAuth = null, extra = {}) {
@@ -186,18 +213,84 @@ export class IntraRepository {
     return mergeActiveWithAppCompletedRepaired(base, completed);
   }
 
-  async _ensureStatuses() {
-    if (this.statusesCache.length > 0) return this.statusesCache;
+  async _ensureStatuses(forceRefresh = false) {
+    if (this.hasFullStatusCatalog && !forceRefresh && this.statusesById.size > 0) {
+      return this._allStatusesList();
+    }
     try {
       const resp = await this._request('api/taskstatus');
       if (resp.ok) {
-        const list = await resp.json();
-        if (Array.isArray(list)) this.statusesCache = list;
+        const raw = await resp.json();
+        const parsed = parseTaskStatusesFlexible(raw);
+        if (parsed.length > 0) {
+          this.hasFullStatusCatalog = true;
+          return this._mergeStatuses(parsed, { persist: true });
+        }
       }
     } catch {
-      // Optional
+      // Optional fallback
     }
-    return this.statusesCache;
+    return this._allStatusesList();
+  }
+
+  async _discoverRepairedStatus() {
+    let found = findBestRepairedTarget(this._allStatusesList()) || StorageService.loadRepairedStatusHint();
+    if (found) {
+      this._mergeStatuses([found], { persist: false });
+      return found;
+    }
+
+    await this._ensureStatuses(true);
+    found = findBestRepairedTarget(this._allStatusesList());
+    if (found) return found;
+
+    // Step 2: Query IsFixed=true per IntraService API 4.47
+    try {
+      const resp = await this._request('api/taskstatus?IsFixed=true');
+      if (resp.ok) {
+        const parsed = parseTaskStatusesFlexible(await resp.json());
+        this._mergeStatuses(parsed, { persist: true });
+        found = findBestRepairedTarget(this._allStatusesList());
+        if (found) return found;
+      }
+    } catch {
+      // Continue discovery
+    }
+
+    // Step 3 & 4: Harvest statuses + historical tasks without StatusIds filter
+    const taskQueries = [];
+    if (this.session?.userId) {
+      taskQueries.push(`api/task?ExecutorIds=${this.session.userId}&include=status&sort=${encodeURIComponent('Changed desc')}&pagesize=100&page=1`);
+    }
+    taskQueries.push(`api/task?include=status&sort=${encodeURIComponent('Changed desc')}&pagesize=50&page=1`);
+
+    for (const q of taskQueries) {
+      try {
+        const resp = await this._request(q);
+        if (resp.ok) {
+          const data = await resp.json();
+          const combined = [...(Array.isArray(data?.Statuses) ? data.Statuses : [])];
+          const tasks = Array.isArray(data?.Tasks) ? data.Tasks : [];
+          for (const t of tasks) {
+            if (t?.StatusId != null && t?.StatusName) {
+              combined.push({
+                Id: Number(t.StatusId),
+                Name: String(t.StatusName).trim(),
+                IsFixed: Boolean(t.StatusIsFixed),
+                IsFinal: Boolean(t.StatusIsFinal)
+              });
+            }
+          }
+          this._mergeStatuses(combined, { persist: true });
+          found = findBestRepairedTarget(this._allStatusesList());
+          if (found) return found;
+        }
+      } catch {
+        // Continue discovery
+      }
+    }
+
+    return StorageService.loadRepairedStatusHint();
   }
 
   async loadOpenTickets() {
@@ -209,7 +302,6 @@ export class IntraRepository {
 
     const statusParam = targetIds.length > 0 ? `&StatusIds=${encodeURIComponent(targetIds.join(','))}` : '';
     const allTasks = [];
-    let allStatuses = [...statuses];
     let page = 1;
     let totalPages = 1;
 
@@ -221,8 +313,7 @@ export class IntraRepository {
       }
       const data = await resp.json();
       if (Array.isArray(data.Statuses) && data.Statuses.length > 0) {
-        allStatuses = data.Statuses;
-        this.statusesCache = data.Statuses;
+        this._mergeStatuses(data.Statuses, { persist: false });
       }
       const list = Array.isArray(data.Tasks) ? data.Tasks : [];
       allTasks.push(...list);
@@ -231,7 +322,8 @@ export class IntraRepository {
       page += 1;
     } while (page <= totalPages);
 
-    const statusById = new Map(allStatuses.map((s) => [s.Id, s]));
+    const statusById = this.statusesById;
+    const allStatuses = this._allStatusesList();
     const activeItems = [];
     const seenIds = new Set();
 
@@ -261,12 +353,15 @@ export class IntraRepository {
         id: t.Id,
         name: String(t.Name || `Заявка #${t.Id}`).trim(),
         descriptionPreview: preview,
+        descriptionFull: rawDesc,
         statusId: t.StatusId ?? null,
         statusName: stName,
         priorityId: t.PriorityId ?? null,
         priorityName: String(t.PriorityName || '').trim(),
         serviceName: String(t.ServiceName || '').trim(),
         creatorName: String(t.Creator || '').trim(),
+        creatorPhone: t.CreatorMobilePhone || t.CreatorPhone || null,
+        executors: String(t.Executors || '').trim(),
         createdText: formatApiDateTime(t.Created),
         changedText: formatApiDateTime(t.Changed),
         changedRaw: String(t.Changed || ''),
@@ -338,30 +433,82 @@ export class IntraRepository {
     return refreshed;
   }
 
-  async loadTicketDetail(taskId) {
-    if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
-    const [detailResp, lifeResp] = await Promise.all([
-      this._request(`api/task/${taskId}?include=status,priority,service,usertaskrights`),
-      this._request(`api/tasklifetime?taskid=${taskId}&include=status,priority,service&lastcommentsontop=true&pagesize=100&page=1`).catch(() => null)
-    ]);
+  getCachedDetailPreview(taskId) {
+    if (this.detailCache.has(taskId)) {
+      return this.detailCache.get(taskId);
+    }
+    const item = this.getCachedTickets().find((t) => Number(t.id) === Number(taskId));
+    if (!item) return null;
+    const allStatuses = this._allStatusesList();
+    const repairedTarget = findBestRepairedTarget(allStatuses) || StorageService.loadRepairedStatusHint();
+    const isCurrentlyRepaired = String(item.statusName || '').toLowerCase().includes(REPAIRED_STATUS_KEYWORD) ||
+      (repairedTarget != null && item.statusId === repairedTarget.Id);
+    const isEligibleDirect = isDirectRepairedEligibleStatus(item.statusName);
+    const desc = item.descriptionFull || item.descriptionPreview || '';
+    return {
+      id: item.id,
+      name: item.name || `Заявка #${taskId}`,
+      description: desc,
+      statusId: item.statusId ?? null,
+      statusName: item.statusName || '',
+      priorityName: item.priorityName || '',
+      serviceName: item.serviceName || '',
+      creatorName: item.creatorName || '',
+      creatorPhone: item.creatorPhone || null,
+      executors: item.executors || this.session?.displayName || '',
+      createdText: item.createdText || '',
+      changedText: item.changedText || '',
+      deadlineText: item.deadlineText || '',
+      isOverdue: Boolean(item.isOverdue),
+      isCurrentlyRepaired,
+      hasHadRepairedStatus: Boolean(item.hasHadRepairedStatus || isCurrentlyRepaired),
+      canSetRepaired: Boolean(!isCurrentlyRepaired && (repairedTarget != null || isEligibleDirect)),
+      repairedStatusId: repairedTarget?.Id ?? null,
+      repairedStatusName: repairedTarget?.Name || REPAIRED_STATUS_NAME,
+      isCommentRequiredForRepaired: Boolean(repairedTarget?.IsCommentRequired),
+      repairedUnavailableReason: null,
+      canAttachFiles: true,
+      canComment: true,
+      attachments: [],
+      history: [],
+      addressText: extractTicketAddress('', desc, item.name || ''),
+      availableTransitions: []
+    };
+  }
 
+  async loadTicketDetailFast(taskId) {
+    if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
+    const detailResp = await this._request(`api/task/${taskId}?include=status,priority,service,usertaskrights`);
     if (!detailResp.ok) {
       throw new IntraApiError(`Ошибка загрузки заявки #${taskId} (HTTP ${detailResp.status})`, { status: detailResp.status });
     }
     const rawDetail = await detailResp.json();
     const taskObj = rawDetail?.Task ? rawDetail.Task : rawDetail;
-    const statuses = Array.isArray(rawDetail?.Statuses) && rawDetail.Statuses.length > 0
-      ? rawDetail.Statuses
-      : await this._ensureStatuses();
-    if (statuses.length > 0) this.statusesCache = statuses;
 
-    const statusById = new Map(statuses.map((s) => [s.Id, s]));
+    if (Array.isArray(rawDetail?.Statuses) && rawDetail.Statuses.length > 0) {
+      this._mergeStatuses(rawDetail.Statuses, { persist: false });
+    }
+    const rawToStatuses = Array.isArray(rawDetail?.UserTaskRights?.ToStatuses)
+      ? rawDetail.UserTaskRights.ToStatuses
+      : [];
+    if (rawToStatuses.length > 0) {
+      this._mergeStatuses(
+        rawToStatuses.filter((s) => String(s?.Name || '').trim()),
+        { persist: false }
+      );
+    }
+
+    if (!findBestRepairedTarget(this._allStatusesList())) {
+      await this._discoverRepairedStatus();
+    }
+
+    const statusById = this.statusesById;
+    const allStatuses = this._allStatusesList();
     const rights = rawDetail?.UserTaskRights || null;
-    const rawToStatuses = Array.isArray(rights?.ToStatuses) ? rights.ToStatuses : [];
     const toStatuses = enrichToStatuses(rawToStatuses, statusById);
 
     const targetFromRights = toStatuses.length > 0 ? findBestRepairedTarget(toStatuses) : null;
-    const targetFromCatalog = findBestRepairedTarget(statuses);
+    const targetFromCatalog = findBestRepairedTarget(allStatuses) || StorageService.loadRepairedStatusHint();
     const repairedTarget = targetFromRights || targetFromCatalog;
 
     const statusEditable = rights ? (Number(rights.Status || 0) & 1) !== 0 : true;
@@ -399,31 +546,26 @@ export class IntraRepository {
       ))
     );
     const fullStatusObj = repairedTarget ? statusById.get(repairedTarget.Id) : null;
-    const isCommentRequiredForRepaired = Boolean(fullStatusObj?.IsCommentRequired);
+    const isCommentRequiredForRepaired = Boolean(
+      fullStatusObj?.IsCommentRequired ?? repairedTarget?.IsCommentRequired
+    );
 
-    const history = [];
-    if (lifeResp && lifeResp.ok) {
-      try {
-        const lifeData = await lifeResp.json();
-        const items = Array.isArray(lifeData?.TaskLifetimes) ? lifeData.TaskLifetimes : [];
-        for (const ev of items) {
-          const parsedEv = parseLifetimeEvent(ev, statusById);
-          if (parsedEv) history.push(parsedEv);
-        }
-      } catch {
-        // Ignore malformed lifetime payload
-      }
-    }
-
+    const prevDetail = this.detailCache.get(taskId);
+    const prevHistory = Array.isArray(prevDetail?.history) ? prevDetail.history : [];
     const localCompleted = StorageService.loadAppCompletedRepaired(this.session.userId);
     const hasLocalRepaired = localCompleted.some((t) => t.id === taskId);
-    const hasHistoryRepaired = history.some((h) => h.statusName.toLowerCase().includes('починил'));
+    const hasHistoryRepaired = prevHistory.some((h) => h.statusName.toLowerCase().includes(REPAIRED_STATUS_KEYWORD));
 
     const plainDesc = stripHtmlToText(taskObj.Description || '');
     const rawAddr = extractRawTaskAddress(taskObj);
     const addressText = extractTicketAddress(rawAddr, plainDesc, taskObj.Name || '');
+    const cachedTicket = this.getCachedTickets().find((t) => Number(t.id) === Number(taskId));
+    const resolvedExecutors = String(taskObj.Executors || '').trim() ||
+      cachedTicket?.executors ||
+      this.session.displayName ||
+      '';
 
-    return {
+    const detail = {
       id: taskObj.Id || taskId,
       name: String(taskObj.Name || `Заявка #${taskId}`).trim(),
       description: plainDesc,
@@ -432,8 +574,8 @@ export class IntraRepository {
       priorityName: String(taskObj.PriorityName || '').trim(),
       serviceName: String(taskObj.ServiceName || '').trim(),
       creatorName: String(taskObj.Creator || '').trim(),
-      creatorPhone: taskObj.CreatorMobilePhone || taskObj.CreatorPhone || null,
-      executors: String(taskObj.Executors || '').trim(),
+      creatorPhone: taskObj.CreatorMobilePhone || taskObj.CreatorPhone || cachedTicket?.creatorPhone || null,
+      executors: resolvedExecutors,
       createdText: formatApiDateTime(taskObj.Created),
       changedText: formatApiDateTime(taskObj.Changed),
       deadlineText: formatApiDateTime(taskObj.Deadline),
@@ -448,15 +590,88 @@ export class IntraRepository {
       canAttachFiles,
       canComment,
       attachments: parseAttachments(taskObj),
-      history,
+      history: prevHistory,
       addressText,
       availableTransitions
     };
+    this.detailCache.set(taskId, detail);
+    return detail;
+  }
+
+  async loadTicketHistory(taskId) {
+    if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
+    const lifeResp = await this._request(
+      `api/tasklifetime?taskid=${taskId}&include=status,priority,service&lastcommentsontop=true&pagesize=100&page=1`,
+      { timeoutMs: 12000 }
+    );
+    if (!lifeResp.ok) return [];
+    const lifeData = await lifeResp.json();
+    if (Array.isArray(lifeData?.Statuses) && lifeData.Statuses.length > 0) {
+      this._mergeStatuses(lifeData.Statuses, { persist: false });
+    }
+    const items = Array.isArray(lifeData?.TaskLifetimes) ? lifeData.TaskLifetimes : [];
+    const history = [];
+    for (const ev of items) {
+      const parsedEv = parseLifetimeEvent(ev, this.statusesById);
+      if (parsedEv) history.push(parsedEv);
+    }
+    const existing = this.detailCache.get(taskId);
+    if (existing) {
+      const merged = this.mergeHistoryIntoDetail(existing, history);
+      this.detailCache.set(taskId, merged);
+    }
+    return history;
+  }
+
+  mergeHistoryIntoDetail(detail, history) {
+    if (!detail) return detail;
+    const hasHistoryRepaired = Array.isArray(history) && history.some(
+      (h) => String(h.statusName || '').toLowerCase().includes(REPAIRED_STATUS_KEYWORD)
+    );
+    const catalogRepaired = detail.repairedStatusId != null
+      ? { Id: detail.repairedStatusId, Name: detail.repairedStatusName }
+      : (findBestRepairedTarget(this._allStatusesList()) || StorageService.loadRepairedStatusHint());
+    const canNowSet = detail.isCurrentlyRepaired
+      ? false
+      : (detail.canSetRepaired || Boolean(
+        catalogRepaired &&
+        isDirectRepairedEligibleStatus(detail.statusName) &&
+        String(detail.repairedUnavailableReason || '').includes('не найден')
+      ));
+    return {
+      ...detail,
+      history: Array.isArray(history) ? history : (detail.history || []),
+      hasHadRepairedStatus: Boolean(detail.hasHadRepairedStatus || hasHistoryRepaired),
+      repairedStatusId: detail.repairedStatusId ?? catalogRepaired?.Id ?? null,
+      repairedStatusName: detail.repairedStatusId != null
+        ? detail.repairedStatusName
+        : (catalogRepaired?.Name || detail.repairedStatusName),
+      canSetRepaired: canNowSet,
+      repairedUnavailableReason: canNowSet ? null : detail.repairedUnavailableReason
+    };
+  }
+
+  async resolveRepairedStatusIdForSave(taskId) {
+    const existing = findBestRepairedTarget(this._allStatusesList()) || StorageService.loadRepairedStatusHint();
+    if (existing?.Id != null) return existing.Id;
+    const discovered = await this._discoverRepairedStatus();
+    if (discovered?.Id != null) return discovered.Id;
+    return this.detailCache.get(taskId)?.repairedStatusId ?? null;
+  }
+
+  async loadTicketDetail(taskId) {
+    const [detail, history] = await Promise.all([
+      this.loadTicketDetailFast(taskId),
+      this.loadTicketHistory(taskId).catch(() => [])
+    ]);
+    const merged = this.mergeHistoryIntoDetail(detail, history);
+    this.detailCache.set(taskId, merged);
+    return merged;
   }
 
   async transitionTicketStatus(taskId, targetStatusId, comment = null) {
     if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
-    const statusObj = (this.statusesCache || []).find((s) => s.Id === targetStatusId);
+    const statusObj = this.statusesById.get(targetStatusId);
     const effectiveComment = (comment && String(comment).trim())
       ? String(comment).trim()
       : (statusObj?.IsCommentRequired ? 'Перевод статуса инженером' : null);
@@ -531,10 +746,15 @@ export class IntraRepository {
 
     if (!putResp.ok) {
       if (newStatusId != null && [400, 403].includes(putResp.status) && Array.isArray(availableTransitions) && availableTransitions.length > 0) {
-        const prioritized = prioritizeStatusTransitions(availableTransitions);
-        const step = prioritized.find((s) => s.Id !== currentStatusId && isDirectRepairedEligibleStatus(s.Name)) ||
-          prioritized.find((s) => s.Id !== currentStatusId);
-        if (step) {
+        const triedIds = new Set();
+        let curStatusId = currentStatusId;
+        let transitions = availableTransitions;
+        for (let hop = 0; hop < 2; hop += 1) {
+          const prioritized = prioritizeStatusTransitions(transitions);
+          const step = prioritized.find((s) => s.Id !== curStatusId && !triedIds.has(s.Id) && isDirectRepairedEligibleStatus(s.Name)) ||
+            prioritized.find((s) => s.Id !== curStatusId && !triedIds.has(s.Id));
+          if (!step) break;
+          triedIds.add(step.Id);
           try {
             await this.transitionTicketStatus(taskId, step.Id);
             const retryResp = await this._request(`api/task/${taskId}`, {
@@ -544,8 +764,12 @@ export class IntraRepository {
               timeoutMs: 30000
             });
             if (retryResp.ok) return;
+            if (![400, 403].includes(retryResp.status) || hop === 1) break;
+            curStatusId = step.Id;
+            const freshDetail = await this.loadTicketDetailFast(taskId).catch(() => null);
+            transitions = freshDetail?.availableTransitions || [];
           } catch {
-            // Fall through to original error reporting
+            break;
           }
         }
       }

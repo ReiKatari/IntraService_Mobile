@@ -258,7 +258,9 @@ data class TicketItem(
     val isOverdue: Boolean,
     val attachmentCount: Int,
     val hasHadRepairedStatus: Boolean,
-    val isLifetimeChecked: Boolean
+    val isLifetimeChecked: Boolean,
+    val executors: String = "",
+    val creatorPhone: String? = null
 )
 
 @Immutable

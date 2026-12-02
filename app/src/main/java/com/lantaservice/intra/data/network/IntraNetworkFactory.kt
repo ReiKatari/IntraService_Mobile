@@ -128,7 +128,13 @@ object IntraNetworkFactory {
             .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
             .dns(resilientDns)
             .protocols(listOf(Protocol.HTTP_1_1))
-            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.COMPATIBLE_TLS))
+            .connectionSpecs(
+                listOf(
+                    IntraConnectionManager.COMPACT_IIS_TLS_1_2,
+                    ConnectionSpec.MODERN_TLS,
+                    ConnectionSpec.COMPATIBLE_TLS
+                )
+            )
             .addInterceptor(authAndFailoverInterceptor)
             .connectTimeout(7, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)

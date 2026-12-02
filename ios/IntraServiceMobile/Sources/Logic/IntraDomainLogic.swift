@@ -149,6 +149,53 @@ enum IntraDomainLogic {
         }
     }
 
+    static func mergeStatusCatalog(
+        existing: [Int: TaskStatusDto],
+        incoming: [TaskStatusDto]
+    ) -> [Int: TaskStatusDto] {
+        var next = existing
+        for st in incoming {
+            let trimmedName = st.Name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let prev = next[st.Id] {
+                next[st.Id] = TaskStatusDto(
+                    Id: st.Id,
+                    Name: trimmedName.isEmpty ? prev.Name : trimmedName,
+                    IsInitial: (prev.IsInitial == true || st.IsInitial == true) ? true : (st.IsInitial ?? prev.IsInitial),
+                    IsCommentRequired: (prev.IsCommentRequired == true || st.IsCommentRequired == true) ? true : (st.IsCommentRequired ?? prev.IsCommentRequired),
+                    IsFinal: (prev.IsFinal == true || st.IsFinal == true) ? true : (st.IsFinal ?? prev.IsFinal),
+                    IsFixed: (prev.IsFixed == true || st.IsFixed == true) ? true : (st.IsFixed ?? prev.IsFixed)
+                )
+            } else {
+                next[st.Id] = TaskStatusDto(
+                    Id: st.Id,
+                    Name: trimmedName,
+                    IsInitial: st.IsInitial,
+                    IsCommentRequired: st.IsCommentRequired,
+                    IsFinal: st.IsFinal,
+                    IsFixed: st.IsFixed
+                )
+            }
+        }
+        return next
+    }
+
+    static func decodeStatusesFlexible(data: Data, decoder: JSONDecoder = JSONDecoder()) -> [TaskStatusDto] {
+        if let arr = try? decoder.decode([TaskStatusDto].self, from: data) {
+            return arr
+        }
+        guard let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return []
+        }
+        for targetKey in ["TaskStatuses", "Statuses", "Items", "Data"] {
+            if let match = rawObj.first(where: { $0.key.caseInsensitiveCompare(targetKey) == .orderedSame })?.value as? [[String: Any]],
+               let subData = try? JSONSerialization.data(withJSONObject: match),
+               let arr = try? decoder.decode([TaskStatusDto].self, from: subData) {
+                return arr
+            }
+        }
+        return []
+    }
+
     static func isVpnBlockedHttpResponse(statusCode: Int, contentType: String?, vpnActive: Bool) -> Bool {
         guard vpnActive else { return false }
         if [451, 502, 503, 504].contains(statusCode) || (520...526).contains(statusCode) {

@@ -3,7 +3,7 @@ import Foundation
 enum IntraConfig {
     static let fixedBaseURL = "https://intra.lantaservice.com"
     static let serverDisplayHost = "intra.lantaservice.com"
-    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.0"
+    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.1"
     static let allowedListStatusNames: Set<String> = [
         "доведена до сп",
         "направлен си",
@@ -11,8 +11,10 @@ enum IntraConfig {
         "эскалация исполнителю"
     ]
     static let directRepairedEligibleStatusNames: Set<String> = [
+        "доведена до сп",
         "направлен си",
-        "в работе"
+        "в работе",
+        "эскалация исполнителю"
     ]
     static let repairedStatusName = "Починил"
     static let repairedStatusKeyword = "починил"
@@ -34,12 +36,29 @@ struct CurrentUserDto: Codable {
     let IsArchive: Bool?
 }
 
-struct TaskStatusDto: Codable {
+struct TaskStatusDto: Codable, Equatable {
     let Id: Int
     let Name: String
     let IsInitial: Bool?
     let IsCommentRequired: Bool?
     let IsFinal: Bool?
+    let IsFixed: Bool?
+
+    init(
+        Id: Int,
+        Name: String,
+        IsInitial: Bool? = nil,
+        IsCommentRequired: Bool? = nil,
+        IsFinal: Bool? = nil,
+        IsFixed: Bool? = nil
+    ) {
+        self.Id = Id
+        self.Name = Name
+        self.IsInitial = IsInitial
+        self.IsCommentRequired = IsCommentRequired
+        self.IsFinal = IsFinal
+        self.IsFixed = IsFixed
+    }
 }
 
 struct PaginatorDto: Codable {
@@ -293,6 +312,77 @@ struct TicketItem: Identifiable, Codable, Equatable {
     let attachmentCount: Int
     let hasHadRepairedStatus: Bool
     let isLifetimeChecked: Bool
+    let executors: String
+    let descriptionFull: String
+    let creatorPhone: String?
+
+    init(
+        id: Int,
+        name: String,
+        descriptionPreview: String,
+        statusId: Int?,
+        statusName: String,
+        priorityId: Int?,
+        priorityName: String,
+        serviceName: String,
+        creatorName: String,
+        createdText: String,
+        changedText: String,
+        changedRaw: String,
+        deadlineText: String,
+        isOverdue: Bool,
+        attachmentCount: Int,
+        hasHadRepairedStatus: Bool,
+        isLifetimeChecked: Bool,
+        executors: String = "",
+        descriptionFull: String = "",
+        creatorPhone: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.descriptionPreview = descriptionPreview
+        self.statusId = statusId
+        self.statusName = statusName
+        self.priorityId = priorityId
+        self.priorityName = priorityName
+        self.serviceName = serviceName
+        self.creatorName = creatorName
+        self.createdText = createdText
+        self.changedText = changedText
+        self.changedRaw = changedRaw
+        self.deadlineText = deadlineText
+        self.isOverdue = isOverdue
+        self.attachmentCount = attachmentCount
+        self.hasHadRepairedStatus = hasHadRepairedStatus
+        self.isLifetimeChecked = isLifetimeChecked
+        self.executors = executors
+        self.descriptionFull = descriptionFull
+        self.creatorPhone = creatorPhone
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        descriptionPreview = try c.decodeIfPresent(String.self, forKey: .descriptionPreview) ?? ""
+        statusId = try c.decodeIfPresent(Int.self, forKey: .statusId)
+        statusName = try c.decodeIfPresent(String.self, forKey: .statusName) ?? ""
+        priorityId = try c.decodeIfPresent(Int.self, forKey: .priorityId)
+        priorityName = try c.decodeIfPresent(String.self, forKey: .priorityName) ?? ""
+        serviceName = try c.decodeIfPresent(String.self, forKey: .serviceName) ?? ""
+        creatorName = try c.decodeIfPresent(String.self, forKey: .creatorName) ?? ""
+        createdText = try c.decodeIfPresent(String.self, forKey: .createdText) ?? ""
+        changedText = try c.decodeIfPresent(String.self, forKey: .changedText) ?? ""
+        changedRaw = try c.decodeIfPresent(String.self, forKey: .changedRaw) ?? ""
+        deadlineText = try c.decodeIfPresent(String.self, forKey: .deadlineText) ?? ""
+        isOverdue = try c.decodeIfPresent(Bool.self, forKey: .isOverdue) ?? false
+        attachmentCount = try c.decodeIfPresent(Int.self, forKey: .attachmentCount) ?? 0
+        hasHadRepairedStatus = try c.decodeIfPresent(Bool.self, forKey: .hasHadRepairedStatus) ?? false
+        isLifetimeChecked = try c.decodeIfPresent(Bool.self, forKey: .isLifetimeChecked) ?? false
+        executors = try c.decodeIfPresent(String.self, forKey: .executors) ?? ""
+        descriptionFull = try c.decodeIfPresent(String.self, forKey: .descriptionFull) ?? ""
+        creatorPhone = try c.decodeIfPresent(String.self, forKey: .creatorPhone)
+    }
 }
 
 struct TicketLifetimeEvent: Identifiable, Equatable {

@@ -117,20 +117,28 @@ class IntraApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        // Eagerly register non-VPN Wi-Fi/Cellular interface callbacks at process start
+        connectionManager
         // Pre-warm printer catalog, disk ticket caches, DNS, and keep-alive TLS socket in background
         appScope.launch {
             runCatching { PrinterModelCatalog.ensureLoaded(applicationContext) }
             runCatching { repository.prewarmDiskCachesAsync() }
-            runCatching { resilientDns.lookup(IntraResilientDns.FIXED_HOST) }
-            runCatching {
-                val warmReq = Request.Builder()
-                    .url(com.lantaservice.intra.data.network.SessionCredentialsProvider.FIXED_BASE_URL)
-                    .header("X-Intra-Prewarm", "1")
-                    .head()
-                    .build()
-                okHttpClient.newCall(warmReq).execute().close()
+            if (!connectionManager.isVpnActive()) {
+                launch {
+                    runCatching { resilientDns.lookup(IntraResilientDns.FIXED_HOST) }
+                    runCatching {
+                        val warmReq = Request.Builder()
+                            .url(com.lantaservice.intra.data.network.SessionCredentialsProvider.FIXED_BASE_URL)
+                            .header("X-Intra-Prewarm", "1")
+                            .head()
+                            .build()
+                        okHttpClient.newCall(warmReq).execute().close()
+                    }
+                }
             }
-            runCatching { PrinterModelCatalog.refreshCatalogInBackgroundAsync(applicationContext, resilientDns) }
+            launch {
+                runCatching { PrinterModelCatalog.refreshCatalogInBackgroundAsync(applicationContext, resilientDns) }
+            }
         }
     }
 

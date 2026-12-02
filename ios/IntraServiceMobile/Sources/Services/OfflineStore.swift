@@ -66,12 +66,33 @@ final class OfflineStore {
             isOverdue: ticket.isOverdue,
             attachmentCount: ticket.attachmentCount,
             hasHadRepairedStatus: true,
-            isLifetimeChecked: true
+            isLifetimeChecked: true,
+            executors: ticket.executors,
+            descriptionFull: ticket.descriptionFull,
+            creatorPhone: ticket.creatorPhone
         )
         existing.insert(updated, at: 0)
         let capped = Array(existing.prefix(300))
         saveAppCompletedRepaired(userId: userId, tickets: capped)
         return capped
+    }
+
+    // MARK: - Status Catalog & Repaired Hint
+
+    func saveStatusCatalog(_ statuses: [TaskStatusDto]) {
+        writeAtomic(statuses, to: baseDir.appendingPathComponent("cache_statuses.json"))
+    }
+
+    func loadStatusCatalog() -> [TaskStatusDto] {
+        read([TaskStatusDto].self, from: baseDir.appendingPathComponent("cache_statuses.json")) ?? []
+    }
+
+    func saveRepairedStatusHint(_ status: TaskStatusDto) {
+        writeAtomic(status, to: baseDir.appendingPathComponent("repaired_status_hint.json"))
+    }
+
+    func loadRepairedStatusHint() -> TaskStatusDto? {
+        read(TaskStatusDto.self, from: baseDir.appendingPathComponent("repaired_status_hint.json"))
     }
 
     // MARK: - Geo Caches

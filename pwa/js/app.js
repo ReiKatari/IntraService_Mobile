@@ -311,11 +311,12 @@ async function syncOutboxWithUi() {
 
 async function openTicketDetail(taskId) {
   revokePendingUrls();
+  const cachedPreview = repo.getCachedDetailPreview(taskId);
   state.screen = 'DETAIL';
   state.currentTaskId = taskId;
-  state.detailLoading = true;
+  state.detailLoading = cachedPreview == null;
   state.detailError = null;
-  state.detail = null;
+  state.detail = cachedPreview;
   state.markAsRepaired = false;
   state.isTransitioningStatus = false;
   state.commentText = '';
@@ -334,6 +335,27 @@ async function openTicketDetail(taskId) {
   state.isGeoExpanded = false;
   state.savingStage = '';
   state.saveActionMessage = null;
+
+  const queued = state.outboxByTaskId.get(taskId);
+  if (queued) {
+    state.commentText = queued.userComment || '';
+    state.counterValue = queued.counterValue || '';
+    state.counterSourceLabel = queued.counterValue ? 'MANUAL' : '';
+    updateSerialWithTicketCheck(queued.serialNumber || '', queued.serialNumber ? 'MANUAL' : '');
+    state.markAsRepaired = Boolean(queued.newStatusId);
+    state.pendingPhotos = (queued.photos || []).map((p) => {
+      const blob = p.blob instanceof Blob ? p.blob : new Blob([p.blob], { type: 'image/jpeg' });
+      return {
+        id: p.id || String(Math.random()),
+        blob,
+        url: URL.createObjectURL(blob),
+        nameWithoutExt: p.nameWithoutExt,
+        sizeBytes: blob.size,
+        documentType: p.documentType || 'AVR',
+        createdAtEpochMs: queued.recordedAtEpochMs || Date.now()
+      };
+    });
+  }
   render();
 
   refreshDetailGeo();
@@ -345,11 +367,19 @@ async function reloadDetailPreservingEdits() {
   if (!taskId) return;
   state.detailLoading = state.detail == null;
   render();
+
+  const historyPromise = repo.loadTicketHistory(taskId).catch(() => null);
   try {
-    const detail = await repo.loadTicketDetail(taskId);
-    state.detail = detail;
-    if (!detail.canSetRepaired) state.markAsRepaired = false;
-    hydrateServerImageThumbs(detail.attachments);
+    const detail = await repo.loadTicketDetailFast(taskId);
+    if (state.currentTaskId !== taskId) return;
+    const prevHist = state.detail?.history || [];
+    state.detail = {
+      ...detail,
+      history: detail.history?.length ? detail.history : prevHist,
+      hasHadRepairedStatus: Boolean(detail.hasHadRepairedStatus || state.detail?.hasHadRepairedStatus)
+    };
+    if (!state.detail.canSetRepaired) state.markAsRepaired = false;
+    hydrateServerImageThumbs(state.detail.attachments);
     if (state.serialNumber) {
       updateSerialWithTicketCheck(state.serialNumber, state.serialSourceLabel);
     }
@@ -374,9 +404,19 @@ async function reloadDetailPreservingEdits() {
       });
     }
   } catch (err) {
-    state.detailError = err.message || 'Ошибка загрузки заявки';
+    if (state.currentTaskId === taskId) {
+      state.detailError = err.message || 'Ошибка загрузки заявки';
+    }
   } finally {
-    state.detailLoading = false;
+    if (state.currentTaskId === taskId) {
+      state.detailLoading = false;
+      render();
+    }
+  }
+
+  const history = await historyPromise;
+  if (history && state.currentTaskId === taskId && state.detail) {
+    state.detail = repo.mergeHistoryIntoDetail(state.detail, history);
     render();
   }
 }
@@ -753,7 +793,13 @@ async function handleSaveTicket() {
   render();
 
   try {
-    const newStatusId = state.markAsRepaired ? detail.repairedStatusId : null;
+    let newStatusId = state.markAsRepaired ? detail.repairedStatusId : null;
+    if (state.markAsRepaired && newStatusId == null) {
+      newStatusId = await repo.resolveRepairedStatusIdForSave(detail.id);
+    }
+    if (state.markAsRepaired && newStatusId == null) {
+      throw new Error('В системе не найден статус «Починил»');
+    }
     const result = await repo.saveTicketChanges({
       detail,
       newStatusId,

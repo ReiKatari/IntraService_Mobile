@@ -2181,9 +2181,14 @@ class IntraLogicTest {
     fun workflowAllowsInProgressAndPrioritizesTransitionsBeforeRepaired() {
         assertTrue(IntraRepository.isAllowedListStatusName("В работе"))
         assertTrue(IntraRepository.isAllowedListStatusName("Направлен СИ"))
-        assertTrue(IntraRepository.isDirectRepairedEligibleStatus("В работе"))
+        assertTrue(IntraRepository.isAllowedListStatusName("Доведена до СП"))
+        assertTrue(IntraRepository.isAllowedListStatusName("Эскалация Исполнителю"))
+
+        assertTrue(IntraRepository.isDirectRepairedEligibleStatus("Доведена до СП"))
         assertTrue(IntraRepository.isDirectRepairedEligibleStatus("Направлен СИ"))
-        assertFalse(IntraRepository.isDirectRepairedEligibleStatus("Доведена до СП"))
+        assertTrue(IntraRepository.isDirectRepairedEligibleStatus("В работе"))
+        assertTrue(IntraRepository.isDirectRepairedEligibleStatus("Эскалация Исполнителю"))
+        assertFalse(IntraRepository.isDirectRepairedEligibleStatus("Закрыта"))
 
         val ordered = IntraRepository.prioritizeTransitions(
             listOf(
@@ -2193,5 +2198,50 @@ class IntraLogicTest {
             )
         )
         assertEquals(listOf("В работе", "Направлен СИ", "Приостановлена"), ordered.map { it.name })
+    }
+
+    @Test
+    fun compactTls12SpecExcludesTls13AndIncludesIisCipherSuite() {
+        val spec = IntraConnectionManager.COMPACT_IIS_TLS_1_2
+        assertEquals(listOf(okhttp3.TlsVersion.TLS_1_2), spec.tlsVersions)
+        val suites = spec.cipherSuites.orEmpty()
+        assertTrue(suites.contains(okhttp3.CipherSuite.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384))
+    }
+
+    @Test
+    fun statusCatalogMergingNeverWipesRepairedFromSingleElementTaskFormAndParsesWrappedArrays() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; isLenient = true }
+        val wrapped = json.parseToJsonElement("""{"TaskStatuses":[{"Id":11,"Name":"Доведена до СП"},{"Id":25,"Name":"Починил","IsFixed":true}]}""")
+        val arr = json.parseToJsonElement("""[{"Id":12,"Name":"Направлен СИ"}]""")
+        assertEquals(2, IntraRepository.parseTaskStatusesFlexible(wrapped, json).size)
+        assertEquals(1, IntraRepository.parseTaskStatusesFlexible(arr, json).size)
+
+        val initial = mapOf(
+            11 to TaskStatusDto(id = 11, name = "Доведена до СП"),
+            25 to TaskStatusDto(id = 25, name = "Починил", isFixed = true)
+        )
+        // Simulate TaskForm.Statuses returning only the ticket's current status
+        val merged = IntraRepository.mergeStatusCatalog(
+            initial,
+            listOf(TaskStatusDto(id = 11, name = "Доведена до СП"))
+        )
+        assertEquals(2, merged.size)
+        assertEquals(25, IntraRepository.findCatalogRepairedStatus(merged.values)?.id)
+    }
+
+    @Test
+    fun ticketItemDeserializesLegacyCacheWithoutExecutorsAndNewCacheWithExecutors() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; isLenient = true; explicitNulls = false }
+        val legacyJson = """
+            {"id":101,"name":"Заявка 101","descriptionPreview":"desc","statusId":11,"statusName":"Доведена до СП","priorityId":1,"priorityName":"Высокий","serviceName":"ТО","creatorName":"Иванов","createdText":"01.12.2026","changedText":"01.12.2026","changedRaw":"2026-12-01","deadlineText":"02.12.2026","isOverdue":false,"attachmentCount":0,"hasHadRepairedStatus":false,"isLifetimeChecked":true}
+        """.trimIndent()
+        val legacy = json.decodeFromString(TicketItem.serializer(), legacyJson)
+        assertEquals("", legacy.executors)
+        assertNull(legacy.creatorPhone)
+
+        val modern = legacy.copy(executors = "Петров П.П.", creatorPhone = "+79001112233")
+        val roundTrip = json.decodeFromString(TicketItem.serializer(), json.encodeToString(TicketItem.serializer(), modern))
+        assertEquals("Петров П.П.", roundTrip.executors)
+        assertEquals("+79001112233", roundTrip.creatorPhone)
     }
 }

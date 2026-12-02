@@ -81,9 +81,12 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
 final class IntraApiClient {
     private let session: URLSession
     private let directSession: URLSession
+    private let tls12DirectSession: URLSession
+    private let tls12SystemSession: URLSession
     private let noRedirectSession: URLSession
     private let baseURL = URL(string: IntraConfig.fixedBaseURL)!
     private let decoder = JSONDecoder()
+    private var preferredVpnSessionIdx: Int?
 
     var currentCredentials: UserSession?
     var onUnauthorized: (() -> Void)?
@@ -104,10 +107,31 @@ final class IntraApiClient {
         directCfg.connectionProxyDictionary = [:]
         self.directSession = URLSession(configuration: directCfg)
 
+        // Compact TLSv1.2-only sessions prevent >1400B PQ TLS 1.3 ClientHello MTU blackholes over VPN to IIS 8.5
+        let tls12DirectCfg = URLSessionConfiguration.ephemeral
+        tls12DirectCfg.timeoutIntervalForRequest = 10
+        tls12DirectCfg.timeoutIntervalForResource = 40
+        tls12DirectCfg.httpShouldSetCookies = false
+        tls12DirectCfg.waitsForConnectivity = false
+        tls12DirectCfg.connectionProxyDictionary = [:]
+        tls12DirectCfg.tlsMinimumSupportedProtocolVersion = .TLSv12
+        tls12DirectCfg.tlsMaximumSupportedProtocolVersion = .TLSv12
+        self.tls12DirectSession = URLSession(configuration: tls12DirectCfg)
+
+        let tls12SysCfg = URLSessionConfiguration.ephemeral
+        tls12SysCfg.timeoutIntervalForRequest = 10
+        tls12SysCfg.timeoutIntervalForResource = 40
+        tls12SysCfg.httpShouldSetCookies = false
+        tls12SysCfg.waitsForConnectivity = false
+        tls12SysCfg.tlsMinimumSupportedProtocolVersion = .TLSv12
+        tls12SysCfg.tlsMaximumSupportedProtocolVersion = .TLSv12
+        self.tls12SystemSession = URLSession(configuration: tls12SysCfg)
+
         let nrCfg = URLSessionConfiguration.ephemeral
         nrCfg.timeoutIntervalForRequest = 12
         nrCfg.httpShouldSetCookies = false
         nrCfg.connectionProxyDictionary = [:]
+        nrCfg.tlsMaximumSupportedProtocolVersion = .TLSv12
         self.noRedirectSession = URLSession(configuration: nrCfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
 
@@ -154,11 +178,26 @@ final class IntraApiClient {
 
     private func perform(_ req: URLRequest, allowUnauthorizedCallback: Bool = true) async throws -> (Data, HTTPURLResponse) {
         let vpnActive = VpnNetworkDetector.isVpnActive()
-        let sessionsToTry: [URLSession] = vpnActive ? [directSession, session] : [session, directSession]
+        let baseVpnOrder: [(idx: Int, sess: URLSession)] = [
+            (0, tls12SystemSession),
+            (1, tls12DirectSession),
+            (2, directSession),
+            (3, session)
+        ]
+        let sessionsToTry: [(idx: Int, sess: URLSession)] = if vpnActive {
+            if let pref = preferredVpnSessionIdx,
+               let first = baseVpnOrder.first(where: { $0.idx == pref }) {
+                [first] + baseVpnOrder.filter { $0.idx != pref }
+            } else {
+                baseVpnOrder
+            }
+        } else {
+            [(0, tls12SystemSession), (3, session), (2, directSession)]
+        }
         var lastError: Error?
         var blockedHttpCode: Int?
 
-        for activeSession in sessionsToTry {
+        for (idx, activeSession) in sessionsToTry {
             do {
                 let (data, response) = try await activeSession.data(for: req)
                 guard let http = response as? HTTPURLResponse else {
@@ -176,11 +215,17 @@ final class IntraApiClient {
                     blockedHttpCode = http.statusCode
                     continue
                 }
+                if vpnActive {
+                    preferredVpnSessionIdx = idx
+                }
                 return (data, http)
             } catch let apiErr as IntraApiError {
                 throw apiErr
             } catch {
                 lastError = error
+                if vpnActive && preferredVpnSessionIdx == idx {
+                    preferredVpnSessionIdx = nil
+                }
             }
         }
 
@@ -313,24 +358,31 @@ final class IntraApiClient {
         return nil
     }
 
-    func fetchStatuses() async throws -> [TaskStatusDto] {
-        let req = try buildRequest(path: "api/taskstatus")
+    func fetchStatuses(isFixed: Bool? = nil) async throws -> [TaskStatusDto] {
+        let path = if let isFixed {
+            "api/taskstatus?IsFixed=\(isFixed ? "true" : "false")"
+        } else {
+            "api/taskstatus"
+        }
+        let req = try buildRequest(path: path)
         let (data, http) = try await perform(req)
         guard (200..<300).contains(http.statusCode) else {
             throw IntraApiError.http(http.statusCode, "Ошибка загрузки статусов (HTTP \(http.statusCode))")
         }
-        return (try? decoder.decode([TaskStatusDto].self, from: data)) ?? []
+        return IntraDomainLogic.decodeStatusesFlexible(data: data, decoder: decoder)
     }
 
-    func fetchTasksPage(executorId: Int, statusIds: [Int], page: Int = 1) async throws -> TaskListResponseDto {
+    func fetchTasksPage(executorId: Int?, statusIds: [Int], pageSize: Int = 200, page: Int = 1) async throws -> TaskListResponseDto {
         var comps = URLComponents(string: "\(IntraConfig.fixedBaseURL)/api/task")!
         var items = [
-            URLQueryItem(name: "ExecutorIds", value: String(executorId)),
             URLQueryItem(name: "include", value: "status,priority,service"),
             URLQueryItem(name: "sort", value: "Changed desc"),
-            URLQueryItem(name: "pagesize", value: "200"),
+            URLQueryItem(name: "pagesize", value: String(pageSize)),
             URLQueryItem(name: "page", value: String(page))
         ]
+        if let executorId {
+            items.insert(URLQueryItem(name: "ExecutorIds", value: String(executorId)), at: 0)
+        }
         if !statusIds.isEmpty {
             items.append(URLQueryItem(name: "StatusIds", value: statusIds.map(String.init).joined(separator: ",")))
         }

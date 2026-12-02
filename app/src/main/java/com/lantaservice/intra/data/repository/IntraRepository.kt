@@ -63,6 +63,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -156,6 +157,8 @@ class IntraRepository(
     @Volatile
     private var statusesLastLoadedAtMs: Long = 0L
     @Volatile
+    private var hasFullStatusCatalog: Boolean = false
+    @Volatile
     private var prewarmedUserId: Int = -1
     @Volatile
     private var activePrefetchJob: LivePrefetch? = null
@@ -171,6 +174,7 @@ class IntraRepository(
                 if (statusesById.isEmpty()) {
                     loadDiskStatusCatalog().forEach { statusesById[it.id] = it }
                 }
+                seedPersistedRepairedHintIntoCatalog()
                 val lastUserId = perfPrefs.getInt("last_user_id", -1)
                 if (lastUserId > 0) {
                     warmCachesFromDisk(lastUserId)
@@ -207,6 +211,7 @@ class IntraRepository(
         prioritiesById.clear()
         servicesById.clear()
         statusesLastLoadedAtMs = 0L
+        hasFullStatusCatalog = false
         prewarmedUserId = -1
         repairedHistoryCache.clear()
         locallyRepairedTaskIds.clear()
@@ -275,12 +280,10 @@ class IntraRepository(
         detailCache[taskId]?.let { return it }
         val item = ticketItemCache[taskId] ?: return null
         val statuses = statusesById.values.toList()
-        val repairedStatus = statuses.firstOrNull {
-            it.name.trim().equals(REPAIRED_STATUS_NAME, ignoreCase = true)
-        } ?: statuses.firstOrNull {
-            it.name.contains(REPAIRED_STATUS_KEYWORD, ignoreCase = true)
-        }
-        val isCurrRepaired = isRepairedStatus(item.statusId, item.statusName, findRepairedStatusIds(statuses))
+        val repairedStatus = findCatalogRepairedStatus(statuses) ?: loadPersistedRepairedHint()
+        val repairedIds = findRepairedStatusIds(statuses) + listOfNotNull(repairedStatus?.id)
+        val isCurrRepaired = isRepairedStatus(item.statusId, item.statusName, repairedIds)
+        val isEligible = isDirectRepairedEligibleStatus(item.statusName)
         return TicketDetail(
             id = item.id,
             name = item.name,
@@ -290,15 +293,17 @@ class IntraRepository(
             priorityName = item.priorityName,
             serviceName = item.serviceName,
             creatorName = item.creatorName.ifBlank { "Не указан" },
-            creatorPhone = null,
-            executors = credentialsProvider.currentSession()?.displayName.orEmpty().ifBlank { "Текущий исполнитель" },
+            creatorPhone = item.creatorPhone,
+            executors = item.executors.ifBlank {
+                credentialsProvider.currentSession()?.displayName.orEmpty().ifBlank { "Текущий исполнитель" }
+            },
             createdText = item.createdText,
             changedText = item.changedText,
             deadlineText = item.deadlineText,
             isOverdue = item.isOverdue,
             isCurrentlyRepaired = isCurrRepaired,
             hasHadRepairedStatus = item.hasHadRepairedStatus,
-            canSetRepaired = !isCurrRepaired,
+            canSetRepaired = !isCurrRepaired && (repairedStatus != null || isEligible),
             repairedStatusId = repairedStatus?.id,
             repairedStatusName = repairedStatus?.name ?: REPAIRED_STATUS_NAME,
             isCommentRequiredForRepaired = repairedStatus?.isCommentRequired ?: false,
@@ -553,6 +558,7 @@ class IntraRepository(
         if (statusesById.isEmpty()) {
             loadDiskStatusCatalog().forEach { statusesById[it.id] = it }
         }
+        seedPersistedRepairedHintIntoCatalog()
         if (prewarmedUserId != userId) {
             repairedHistoryCache.clear()
             appCompletedRepairedTickets.clear()
@@ -626,13 +632,13 @@ class IntraRepository(
             val session = requireAuthenticatedSession()
             warmCachesFromDisk(session.userId)
 
-            val haveCachedStatuses = statusesById.isNotEmpty()
+            val haveUsableStatusFilter = statusesById.isNotEmpty() && findAllowedListStatusIds(statusesById.values).isNotEmpty()
             val cachedStatuses = statusesById.values.toList()
-            if (haveCachedStatuses && (System.currentTimeMillis() - statusesLastLoadedAtMs) >= STATUS_CACHE_TTL_MS) {
+            if (!hasFullStatusCatalog || (System.currentTimeMillis() - statusesLastLoadedAtMs) >= STATUS_CACHE_TTL_MS) {
                 repoScope.launch { runCatching { refreshStatusCatalog(forceRefresh = true) } }
             }
 
-            val allowedStatusIdsCsv = if (haveCachedStatuses) {
+            val allowedStatusIdsCsv = if (haveUsableStatusFilter) {
                 findAllowedListStatusIds(cachedStatuses)
                     .takeIf { it.isNotEmpty() }
                     ?.joinToString(",")
@@ -642,7 +648,7 @@ class IntraRepository(
 
             val statuses: List<TaskStatusDto>
             val page1Resp: Response<com.lantaservice.intra.data.model.TaskListResponseDto>
-            if (haveCachedStatuses) {
+            if (haveUsableStatusFilter && !allowedStatusIdsCsv.isNullOrBlank()) {
                 statuses = cachedStatuses
                 page1Resp = api.getTasks(
                     executorIds = session.userId.toString(),
@@ -652,7 +658,7 @@ class IntraRepository(
                 )
             } else {
                 val pair = coroutineScope {
-                    val catDeferred = async { runCatching { refreshStatusCatalog() }.getOrDefault(emptyList()) }
+                    val catDeferred = async { runCatching { refreshStatusCatalog(forceRefresh = true) }.getOrDefault(emptyList()) }
                     val tasksDeferred = async {
                         api.getTasks(
                             executorIds = session.userId.toString(),
@@ -672,7 +678,7 @@ class IntraRepository(
                 ?: findAllowedListStatusIds(statuses).takeIf { it.isNotEmpty() }?.joinToString(",")
 
             val collectedTasks = mutableListOf<TaskSummaryDto>()
-            val mergedStatuses = LinkedHashMap<Int, TaskStatusDto>().apply {
+            val mergedStatuses = LinkedHashMap<Int, TaskStatusDto>(statusesById).apply {
                 statuses.forEach { put(it.id, it) }
             }
             val mergedPriorities = LinkedHashMap<Int, TaskPriorityDto>(prioritiesById)
@@ -727,10 +733,11 @@ class IntraRepository(
                 }
             }
 
-            statusesById.putAll(mergedStatuses)
+            statusesById.putAll(mergeStatusCatalog(statusesById, mergedStatuses.values))
+            persistRepairedHintIfPresent(statusesById.values)
             prioritiesById.putAll(mergedPriorities)
             servicesById.putAll(mergedServices)
-            val allRepairedIds = findRepairedStatusIds(mergedStatuses.values) + repairedIds
+            val allRepairedIds = findRepairedStatusIds(statusesById.values) + repairedIds
 
             val initialItems = buildTicketItems(
                 collectedTasks = collectedTasks,
@@ -851,35 +858,28 @@ class IntraRepository(
                 isOverdue = (task.resolutionOverdue == true),
                 attachmentCount = fileCount,
                 hasHadRepairedStatus = hadRepaired,
-                isLifetimeChecked = currentlyRepaired || cachedHadRepaired != null
+                isLifetimeChecked = currentlyRepaired || cachedHadRepaired != null,
+                executors = task.executors?.trim().orEmpty(),
+                creatorPhone = task.creatorMobilePhone?.takeIf { it.isNotBlank() }
+                    ?: task.creatorPhone?.takeIf { it.isNotBlank() }
             )
         }
         return mergeActiveWithAppCompletedRepaired(activeItems, appCompletedRepairedTickets.values)
     }
 
-    suspend fun loadTicketDetail(taskId: Int): Result<TicketDetail> = withContext(Dispatchers.IO) {
+    /**
+     * Loads ticket detail cleanly without blocking on slow TaskLifetime queries,
+     * so Исполнители, status rights, and attachments appear immediately (~200ms).
+     */
+    suspend fun loadTicketDetailFast(taskId: Int): Result<TicketDetail> = withContext(Dispatchers.IO) {
         try {
             val session = requireAuthenticatedSession()
             if (statusesById.isEmpty()) {
-                refreshStatusCatalog()
+                loadDiskStatusCatalog().forEach { statusesById[it.id] = it }
+                seedPersistedRepairedHintIntoCatalog()
             }
 
-            val (detailResp, lifetimeResp) = coroutineScope {
-                val d = async { api.getTaskDetail(taskId) }
-                val l = async {
-                    runCatching {
-                        api.getTaskLifetime(
-                            taskId = taskId,
-                            include = "status,priority,service",
-                            lastCommentsOnTop = true,
-                            pageSize = 100,
-                            page = 1
-                        )
-                    }.getOrNull()
-                }
-                d.await() to l.await()
-            }
-
+            val detailResp = api.getTaskDetail(taskId)
             if (!detailResp.isSuccessful) {
                 throw IllegalStateException(parseErrorMessage(detailResp))
             }
@@ -890,14 +890,22 @@ class IntraRepository(
             val task = form.task
                 ?: throw IllegalStateException("Заявка #$taskId не найдена")
 
-            form.statuses.forEach { statusesById[it.id] = it }
+            // Never overwrite full catalog with 1-element TaskForm.Statuses; always merge!
+            statusesById.putAll(mergeStatusCatalog(statusesById, form.statuses))
+            form.userTaskRights?.toStatuses?.let { rawTo ->
+                val harvested = rawTo.filter { it.name.isNotBlank() }.map {
+                    TaskStatusDto(id = it.id, name = it.name, isExternal = it.isExternal, isConcurrence = it.isConcurrence)
+                }
+                statusesById.putAll(mergeStatusCatalog(statusesById, harvested))
+            }
             form.priorities.forEach { prioritiesById[it.id] = it }
             form.services.forEach { servicesById[it.id] = it.name }
+            persistRepairedHintIfPresent(statusesById.values)
 
-            val lifetimeBody = lifetimeResp?.body()
-            lifetimeBody?.statuses?.forEach { statusesById[it.id] = it }
-            lifetimeBody?.priorities?.forEach { prioritiesById[it.id] = it }
-            lifetimeBody?.services?.forEach { servicesById[it.id] = it.name }
+            // Ensure "Починил" is discovered via /api/taskstatus, ?IsFixed=true, or historical executor tasks
+            if (findCatalogRepairedStatus(statusesById.values) == null) {
+                runCatching { ensureRepairedStatusDiscovered(session.userId) }
+            }
 
             val allStatuses = statusesById.values.toList()
             val allRepairedIds = findRepairedStatusIds(allStatuses)
@@ -910,27 +918,22 @@ class IntraRepository(
 
             val isCurrentlyRepaired = isRepairedStatus(task.statusId, currentStatusName, allRepairedIds)
 
-            val lifetimes = lifetimeBody?.taskLifetimes.orEmpty()
-            val hadRepairedInHistory = lifetimes.any { ev ->
-                val evStatusId = extractLifetimeStatusId(ev)
-                val evName = evStatusId?.let { statusesById[it]?.name }
-                isRepairedStatus(evStatusId, evName, allRepairedIds)
-            }
-
+            val prevDetail = detailCache[taskId]
+            val cachedHistory = prevDetail?.history.orEmpty()
+            val cachedHistKey = lifetimeCacheKey(task.id, task.changed.orEmpty())
             val hasHadRepaired = isCurrentlyRepaired ||
-                hadRepairedInHistory ||
-                locallyRepairedTaskIds.contains(taskId)
+                locallyRepairedTaskIds.contains(taskId) ||
+                repairedHistoryCache[cachedHistKey] == true ||
+                (prevDetail?.hasHadRepairedStatus == true)
 
-            if (hadRepairedInHistory || isCurrentlyRepaired) {
-                repairedHistoryCache[lifetimeCacheKey(task.id, task.changed.orEmpty())] = true
+            if (isCurrentlyRepaired) {
+                repairedHistoryCache[cachedHistKey] = true
             }
 
             val rights = form.userTaskRights
             val toStatuses = enrichToStatuses(rights?.toStatuses.orEmpty(), statusesById)
             val targetFromRights = findBestRepairedTarget(toStatuses)
-            val targetFromCatalog = allStatuses
-                .firstOrNull { it.name.trim().equals(REPAIRED_STATUS_NAME, ignoreCase = true) }
-                ?: allStatuses.firstOrNull { it.name.contains(REPAIRED_STATUS_KEYWORD, ignoreCase = true) }
+            val targetFromCatalog = findCatalogRepairedStatus(allStatuses) ?: loadPersistedRepairedHint()
 
             val repairedTargetId = targetFromRights?.id ?: targetFromCatalog?.id
             val repairedTargetName = targetFromRights?.name?.takeIf { it.isNotBlank() }
@@ -966,15 +969,6 @@ class IntraRepository(
                 baseUrl = session.baseUrl
             )
 
-            val historyEvents = lifetimes.map { ev ->
-                parseLifetimeEvent(
-                    obj = ev,
-                    statusesById = statusesById,
-                    prioritiesById = prioritiesById,
-                    servicesById = servicesById
-                )
-            }
-
             val priorityName = task.priorityName?.takeIf { it.isNotBlank() }
                 ?: form.priorities.firstOrNull { it.id == task.priorityId }?.name
                 ?: ""
@@ -990,6 +984,12 @@ class IntraRepository(
                 description = cleanDescription,
                 explicitAddress = explicitAddress
             )
+            val resolvedExecutors = task.executors?.takeIf { it.isNotBlank() }
+                ?: ticketItemCache[taskId]?.executors?.takeIf { it.isNotBlank() }
+                ?: session.displayName
+            val resolvedCreatorPhone = task.creatorMobilePhone?.takeIf { it.isNotBlank() }
+                ?: task.creatorPhone?.takeIf { it.isNotBlank() }
+                ?: ticketItemCache[taskId]?.creatorPhone
 
             val detail = TicketDetail(
                 id = task.id,
@@ -1000,9 +1000,8 @@ class IntraRepository(
                 priorityName = priorityName,
                 serviceName = serviceName,
                 creatorName = task.creator?.takeIf { it.isNotBlank() } ?: "Не указан",
-                creatorPhone = task.creatorMobilePhone?.takeIf { it.isNotBlank() }
-                    ?: task.creatorPhone?.takeIf { it.isNotBlank() },
-                executors = task.executors?.takeIf { it.isNotBlank() } ?: session.displayName,
+                creatorPhone = resolvedCreatorPhone,
+                executors = resolvedExecutors,
                 createdText = DateAndTextFormatter.formatIntraDate(task.created),
                 changedText = DateAndTextFormatter.formatIntraDate(task.changed),
                 deadlineText = DateAndTextFormatter.formatDeadline(task.deadline),
@@ -1017,11 +1016,17 @@ class IntraRepository(
                 canAttachFiles = canAttachFiles,
                 canComment = canComment,
                 attachments = attachments,
-                history = historyEvents,
+                history = cachedHistory,
                 addressText = resolvedTicketAddress,
                 availableTransitions = availableTransitions
             )
             detailCache[task.id] = detail
+            ticketItemCache[task.id]?.let { existingItem ->
+                ticketItemCache[task.id] = existingItem.copy(
+                    executors = resolvedExecutors,
+                    creatorPhone = resolvedCreatorPhone ?: existingItem.creatorPhone
+                )
+            }
             appCompletedRepairedTickets[task.id]?.let { existingCompleted ->
                 val refreshedCompleted = existingCompleted.copy(
                     name = detail.name,
@@ -1039,7 +1044,9 @@ class IntraRepository(
                     isOverdue = detail.isOverdue,
                     attachmentCount = attachments.size,
                     hasHadRepairedStatus = true,
-                    isLifetimeChecked = true
+                    isLifetimeChecked = true,
+                    executors = resolvedExecutors,
+                    creatorPhone = resolvedCreatorPhone ?: existingCompleted.creatorPhone
                 )
                 appCompletedRepairedTickets[task.id] = refreshedCompleted
                 ticketItemCache[task.id] = refreshedCompleted
@@ -1055,6 +1062,118 @@ class IntraRepository(
             }
             Result.failure(toIntraException(t))
         }
+    }
+
+    /**
+     * Fetches ticket lifetime history asynchronously so it never blocks detail screen rendering.
+     */
+    suspend fun loadTicketHistory(taskId: Int): Result<List<TicketLifetimeEvent>> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireAuthenticatedSession()
+            val resp = api.getTaskLifetime(
+                taskId = taskId,
+                include = "status,priority,service",
+                lastCommentsOnTop = true,
+                pageSize = 100,
+                page = 1
+            )
+            if (!resp.isSuccessful) {
+                throw IllegalStateException(parseErrorMessage(resp))
+            }
+            val body = resp.body()
+            body?.statuses?.let {
+                statusesById.putAll(mergeStatusCatalog(statusesById, it))
+                persistRepairedHintIfPresent(statusesById.values)
+            }
+            body?.priorities?.forEach { prioritiesById[it.id] = it }
+            body?.services?.forEach { servicesById[it.id] = it.name }
+
+            val allStatusesSnapshot = statusesById.toMap()
+            val allRepairedIds = findRepairedStatusIds(allStatusesSnapshot.values)
+            val lifetimes = body?.taskLifetimes.orEmpty()
+            val historyEvents = lifetimes.map { ev ->
+                parseLifetimeEvent(
+                    obj = ev,
+                    statusesById = allStatusesSnapshot,
+                    prioritiesById = prioritiesById,
+                    servicesById = servicesById
+                )
+            }
+            val hadRepaired = historyEvents.any { ev ->
+                isRepairedStatus(ev.statusId, ev.statusName, allRepairedIds)
+            }
+            if (hadRepaired) {
+                ticketItemCache[taskId]?.let { item ->
+                    repairedHistoryCache[lifetimeCacheKey(item.id, item.changedRaw)] = true
+                }
+            }
+            detailCache[taskId]?.let { cached ->
+                detailCache[taskId] = mergeHistoryIntoDetail(cached, historyEvents)
+            }
+            historyEvents
+        }
+    }
+
+    fun mergeHistoryIntoDetail(
+        detail: TicketDetail,
+        historyEvents: List<TicketLifetimeEvent>
+    ): TicketDetail {
+        val allStatuses = statusesById.values.toList()
+        val allRepairedIds = findRepairedStatusIds(allStatuses)
+        val hadRepairedInHistory = historyEvents.any { ev ->
+            isRepairedStatus(ev.statusId, ev.statusName, allRepairedIds)
+        }
+        val discoveredRepaired = detail.repairedStatusId?.let { id ->
+            statusesById[id] ?: TaskStatusDto(id = id, name = detail.repairedStatusName)
+        } ?: findCatalogRepairedStatus(allStatuses)
+        ?: loadPersistedRepairedHint()
+
+        val effectiveRepairedId = detail.repairedStatusId ?: discoveredRepaired?.id
+        val effectiveRepairedName = if (detail.repairedStatusId != null) {
+            detail.repairedStatusName
+        } else {
+            discoveredRepaired?.name?.takeIf { it.isNotBlank() } ?: detail.repairedStatusName
+        }
+        val canNowSet = if (detail.isCurrentlyRepaired) {
+            false
+        } else if (detail.canSetRepaired) {
+            true
+        } else {
+            effectiveRepairedId != null &&
+                isDirectRepairedEligibleStatus(detail.statusName) &&
+                detail.repairedUnavailableReason?.contains("не найден", ignoreCase = true) == true
+        }
+        val nextReason = if (canNowSet) null else detail.repairedUnavailableReason
+        return detail.copy(
+            history = historyEvents,
+            hasHadRepairedStatus = detail.hasHadRepairedStatus || hadRepairedInHistory,
+            repairedStatusId = effectiveRepairedId,
+            repairedStatusName = effectiveRepairedName,
+            isCommentRequiredForRepaired = effectiveRepairedId?.let { statusesById[it]?.isCommentRequired }
+                ?: detail.isCommentRequiredForRepaired,
+            canSetRepaired = canNowSet,
+            repairedUnavailableReason = nextReason
+        )
+    }
+
+    suspend fun resolveRepairedStatusIdForSave(taskId: Int): Int? = withContext(Dispatchers.IO) {
+        val session = credentialsProvider.currentSession() ?: return@withContext null
+        val fromCache = findCatalogRepairedStatus(statusesById.values)?.id ?: loadPersistedRepairedHint()?.id
+        if (fromCache != null) return@withContext fromCache
+        val discovered = runCatching { ensureRepairedStatusDiscovered(session.userId) }.getOrNull()
+        if (discovered != null) return@withContext discovered.id
+        detailCache[taskId]?.repairedStatusId
+    }
+
+    suspend fun loadTicketDetail(taskId: Int): Result<TicketDetail> = withContext(Dispatchers.IO) {
+        val fastRes = loadTicketDetailFast(taskId)
+        val fastDetail = fastRes.getOrElse { return@withContext fastRes }
+        val histRes = loadTicketHistory(taskId)
+        val merged = histRes.getOrNull()?.let { hist ->
+            mergeHistoryIntoDetail(fastDetail, hist)
+        } ?: fastDetail
+        detailCache[taskId] = merged
+        Result.success(merged)
     }
 
     /**
@@ -1438,21 +1557,46 @@ class IntraRepository(
                 repairedIds = findRepairedStatusIds(statusesById.values)
             )
             if (targetIsRepaired && failCode in setOf(400, 403)) {
-                val intermediate = detailCache[taskId]?.availableTransitions
-                    ?.firstOrNull { isDirectRepairedEligibleStatus(it.name) }
-                    ?: detailCache[taskId]?.availableTransitions?.firstOrNull()
-                if (intermediate != null && intermediate.id != detailCache[taskId]?.statusId) {
+                val triedTransitionIds = mutableSetOf<Int>()
+                var currentStatusId = detailCache[taskId]?.statusId
+                var transitions = detailCache[taskId]?.availableTransitions.orEmpty()
+
+                for (hop in 0 until 2) {
+                    val intermediate = transitions.firstOrNull {
+                        it.id != currentStatusId && it.id !in triedTransitionIds && isDirectRepairedEligibleStatus(it.name)
+                    } ?: transitions.firstOrNull {
+                        it.id != currentStatusId && it.id !in triedTransitionIds
+                    } ?: break
+                    triedTransitionIds += intermediate.id
                     onStageChange("Перевод в «${intermediate.name}»...")
                     val stepRes = transitionTicketStatus(taskId = taskId, targetStatusId = intermediate.id)
-                    if (stepRes.isSuccess) {
-                        onStageChange("Перевод в «Починил»...")
-                        val retryResp = api.updateTask(taskId = taskId, body = updateDto)
-                        if (retryResp.isSuccessful) {
-                            retryResp.body()?.close()
-                            return
-                        }
-                        throw IntraHttpException(retryResp.code(), parseErrorMessage(retryResp))
+                    if (stepRes.isFailure) break
+
+                    onStageChange("Перевод в «Починил»...")
+                    val retryResp = api.updateTask(taskId = taskId, body = updateDto)
+                    if (retryResp.isSuccessful) {
+                        retryResp.body()?.close()
+                        return
                     }
+                    val retryCode = retryResp.code()
+                    val retryMsg = parseErrorMessage(retryResp)
+                    if (retryCode !in setOf(400, 403) || hop == 1) {
+                        throw IntraHttpException(retryCode, retryMsg)
+                    }
+                    currentStatusId = intermediate.id
+                    // Refresh allowed ToStatuses after advancing intermediate workflow step
+                    transitions = runCatching {
+                        val freshResp = api.getTaskDetail(taskId)
+                        val body = if (freshResp.isSuccessful) freshResp.body() else null
+                        if (body != null) {
+                            val form = parseTaskForm(body, json)
+                            statusesById.putAll(mergeStatusCatalog(statusesById, form.statuses))
+                            prioritizeTransitions(
+                                enrichToStatuses(form.userTaskRights?.toStatuses.orEmpty(), statusesById)
+                                    .filter { it.id != intermediate.id && it.name.isNotBlank() }
+                            )
+                        } else emptyList()
+                    }.getOrDefault(emptyList())
                 }
             }
             throw IntraHttpException(failCode, failMsg)
@@ -1516,7 +1660,9 @@ class IntraRepository(
                     isOverdue = cachedDetail.isOverdue,
                     attachmentCount = cachedDetail.attachments.size + attachedPhotosCount,
                     hasHadRepairedStatus = true,
-                    isLifetimeChecked = true
+                    isLifetimeChecked = true,
+                    executors = cachedDetail.executors,
+                    creatorPhone = cachedDetail.creatorPhone
                 )
             } else {
                 TicketItem(
@@ -1652,11 +1798,12 @@ class IntraRepository(
         val now = System.currentTimeMillis()
         if (statusesById.isEmpty()) {
             loadDiskStatusCatalog().forEach { statusesById[it.id] = it }
+            seedPersistedRepairedHintIntoCatalog()
         }
-        if (statusesById.isNotEmpty() && !forceRefresh && (now - statusesLastLoadedAtMs) < STATUS_CACHE_TTL_MS) {
+        if (hasFullStatusCatalog && !forceRefresh && (now - statusesLastLoadedAtMs) < STATUS_CACHE_TTL_MS) {
             return statusesById.values.toList()
         }
-        val resp = runCatching { api.getStatuses() }.getOrElse { err ->
+        val resp = runCatching { api.getStatusesRaw(isFixed = null) }.getOrElse { err ->
             if (statusesById.isNotEmpty()) return statusesById.values.toList()
             throw err
         }
@@ -1664,11 +1811,147 @@ class IntraRepository(
             if (statusesById.isNotEmpty()) return statusesById.values.toList()
             throw IllegalStateException(parseErrorMessage(resp))
         }
-        val list = resp.body().orEmpty()
-        list.forEach { statusesById[it.id] = it }
-        statusesLastLoadedAtMs = now
-        saveDiskStatusCatalog(list)
-        return list
+        val parsed = resp.body()?.let { parseTaskStatusesFlexible(it, json) }.orEmpty()
+        if (parsed.isNotEmpty()) {
+            statusesById.putAll(mergeStatusCatalog(statusesById, parsed))
+            hasFullStatusCatalog = true
+            statusesLastLoadedAtMs = now
+            persistRepairedHintIfPresent(statusesById.values)
+            saveDiskStatusCatalog(statusesById.values.toList())
+        }
+        return statusesById.values.toList()
+    }
+
+    /**
+     * Multi-source discovery for "Починил" when partial caches or restricted roles omit it:
+     * 1. Already cached catalog or persisted repaired status hint
+     * 2. Full /api/taskstatus (supports raw array or wrapped object)
+     * 3. /api/taskstatus?IsFixed=true
+     * 4. Unfiltered /api/task?ExecutorIds={userId}&include=status (statuses + task items)
+     * 5. Unfiltered /api/task?include=status
+     * 6. UserTaskRights.ToStatuses probe across up to 2 cached open tickets
+     */
+    private suspend fun ensureRepairedStatusDiscovered(userId: Int): TaskStatusDto? {
+        findCatalogRepairedStatus(statusesById.values)?.let {
+            persistRepairedHintIfPresent(listOf(it))
+            return it
+        }
+        seedPersistedRepairedHintIntoCatalog()?.let { return it }
+
+        runCatching { refreshStatusCatalog(forceRefresh = true) }
+        findCatalogRepairedStatus(statusesById.values)?.let { return it }
+
+        // Step 3: Query fixed statuses specifically per IntraService API 4.47 (IsFixed=true)
+        runCatching {
+            val fixedResp = api.getStatusesRaw(isFixed = true)
+            if (fixedResp.isSuccessful) {
+                fixedResp.body()?.let { raw ->
+                    val list = parseTaskStatusesFlexible(raw, json)
+                    if (list.isNotEmpty()) {
+                        statusesById.putAll(mergeStatusCatalog(statusesById, list))
+                        persistRepairedHintIfPresent(statusesById.values)
+                        saveDiskStatusCatalog(statusesById.values.toList())
+                    }
+                }
+            }
+        }
+        findCatalogRepairedStatus(statusesById.values)?.let { return it }
+
+        // Step 4 & 5: Harvest Statuses + Tasks from unfiltered task queries (e.g. historical repaired tickets)
+        suspend fun harvestFromTasksQuery(execFilter: String?, size: Int) {
+            runCatching {
+                val resp = api.getTasks(
+                    executorIds = execFilter,
+                    statusIds = null,
+                    pageSize = size,
+                    page = 1
+                )
+                if (resp.isSuccessful) {
+                    val body = resp.body()
+                    if (body != null) {
+                        val combined = mutableListOf<TaskStatusDto>()
+                        combined += body.statuses
+                        body.tasks.forEach { t ->
+                            val stId = t.statusId
+                            val stName = t.statusName?.trim().orEmpty()
+                            if (stId != null && stName.isNotEmpty()) {
+                                combined += TaskStatusDto(
+                                    id = stId,
+                                    name = stName,
+                                    isFixed = t.statusIsFixed == true ||
+                                        stName.contains(REPAIRED_STATUS_KEYWORD, ignoreCase = true),
+                                    isFinal = t.statusIsFinal == true
+                                )
+                            }
+                        }
+                        if (combined.isNotEmpty()) {
+                            statusesById.putAll(mergeStatusCatalog(statusesById, combined))
+                            persistRepairedHintIfPresent(statusesById.values)
+                            saveDiskStatusCatalog(statusesById.values.toList())
+                        }
+                    }
+                }
+            }
+        }
+
+        harvestFromTasksQuery(userId.toString(), 100)
+        findCatalogRepairedStatus(statusesById.values)?.let { return it }
+
+        harvestFromTasksQuery(null, 50)
+        findCatalogRepairedStatus(statusesById.values)?.let { return it }
+
+        // Step 6: Probe up to 2 cached open tickets (preferring "В работе" / "Направлен СИ") for ToStatuses
+        val probeTargets = ticketItemCache.values
+            .sortedBy { if (isDirectRepairedEligibleStatus(it.statusName) && !it.statusName.equals("Доведена до СП", ignoreCase = true)) 0 else 1 }
+            .take(2)
+        for (candidate in probeTargets) {
+            runCatching {
+                val dResp = api.getTaskDetail(candidate.id)
+                if (dResp.isSuccessful) {
+                    dResp.body()?.let { raw ->
+                        val form = parseTaskForm(raw, json)
+                        statusesById.putAll(mergeStatusCatalog(statusesById, form.statuses))
+                        form.userTaskRights?.toStatuses?.let { toList ->
+                            val harvested = toList.filter { it.name.isNotBlank() }.map {
+                                TaskStatusDto(id = it.id, name = it.name, isExternal = it.isExternal, isConcurrence = it.isConcurrence)
+                            }
+                            statusesById.putAll(mergeStatusCatalog(statusesById, harvested))
+                        }
+                        persistRepairedHintIfPresent(statusesById.values)
+                        saveDiskStatusCatalog(statusesById.values.toList())
+                    }
+                }
+            }
+            findCatalogRepairedStatus(statusesById.values)?.let { return it }
+        }
+        return loadPersistedRepairedHint()
+    }
+
+    private fun persistRepairedHintIfPresent(statuses: Iterable<TaskStatusDto>) {
+        val repaired = findCatalogRepairedStatus(statuses) ?: return
+        runCatching {
+            perfPrefs.edit()
+                .putInt(KEY_REPAIRED_STATUS_ID, repaired.id)
+                .putString(KEY_REPAIRED_STATUS_NAME, repaired.name)
+                .putBoolean(KEY_REPAIRED_COMMENT_REQUIRED, repaired.isCommentRequired)
+                .apply()
+        }
+    }
+
+    private fun loadPersistedRepairedHint(): TaskStatusDto? {
+        val id = perfPrefs.getInt(KEY_REPAIRED_STATUS_ID, -1)
+        if (id <= 0) return null
+        val name = perfPrefs.getString(KEY_REPAIRED_STATUS_NAME, null)?.takeIf { it.isNotBlank() }
+            ?: REPAIRED_STATUS_NAME
+        val commentReq = perfPrefs.getBoolean(KEY_REPAIRED_COMMENT_REQUIRED, false)
+        return TaskStatusDto(id = id, name = name, isCommentRequired = commentReq)
+    }
+
+    private fun seedPersistedRepairedHintIntoCatalog(): TaskStatusDto? {
+        findCatalogRepairedStatus(statusesById.values)?.let { return it }
+        val hint = loadPersistedRepairedHint() ?: return null
+        statusesById.putIfAbsent(hint.id, hint)
+        return statusesById[hint.id] ?: hint
     }
 
     private fun loadDiskStatusCatalog(): List<TaskStatusDto> {
@@ -1771,12 +2054,72 @@ class IntraRepository(
         )
 
         val DIRECT_REPAIRED_ELIGIBLE_STATUS_NAMES = setOf(
+            "доведена до сп",
             "направлен си",
-            "в работе"
+            "в работе",
+            "эскалация исполнителю"
         )
 
         private val whitespaceRegex = Regex("\\s+")
         private const val STATUS_CACHE_TTL_MS = 15L * 60L * 1000L
+        private const val KEY_REPAIRED_STATUS_ID = "repaired_status_id_hint"
+        private const val KEY_REPAIRED_STATUS_NAME = "repaired_status_name_hint"
+        private const val KEY_REPAIRED_COMMENT_REQUIRED = "repaired_status_comment_req_hint"
+
+        fun findCatalogRepairedStatus(statuses: Iterable<TaskStatusDto>): TaskStatusDto? {
+            val all = statuses.toList()
+            return all.firstOrNull {
+                it.name.trim().equals(REPAIRED_STATUS_NAME, ignoreCase = true)
+            } ?: all.firstOrNull {
+                it.name.contains(REPAIRED_STATUS_KEYWORD, ignoreCase = true)
+            }
+        }
+
+        fun mergeStatusCatalog(
+            existing: Map<Int, TaskStatusDto>,
+            incoming: Iterable<TaskStatusDto>
+        ): Map<Int, TaskStatusDto> {
+            val merged = LinkedHashMap<Int, TaskStatusDto>(existing)
+            for (st in incoming) {
+                val prev = merged[st.id]
+                if (prev == null) {
+                    merged[st.id] = st
+                } else {
+                    merged[st.id] = prev.copy(
+                        name = st.name.takeIf { it.isNotBlank() } ?: prev.name,
+                        description = st.description ?: prev.description,
+                        image16Url = st.image16Url ?: prev.image16Url,
+                        image24Url = st.image24Url ?: prev.image24Url,
+                        isInitial = prev.isInitial || st.isInitial,
+                        isCommentRequired = prev.isCommentRequired || st.isCommentRequired,
+                        isFinal = prev.isFinal || st.isFinal,
+                        isFixed = prev.isFixed || st.isFixed,
+                        isDeadlineAccountingPaused = prev.isDeadlineAccountingPaused || st.isDeadlineAccountingPaused,
+                        isConcurrence = prev.isConcurrence || st.isConcurrence,
+                        isExternal = prev.isExternal || st.isExternal
+                    )
+                }
+            }
+            return merged
+        }
+
+        fun parseTaskStatusesFlexible(raw: JsonElement, json: Json): List<TaskStatusDto> {
+            val arrayEl = when (raw) {
+                is JsonArray -> raw
+                is JsonObject -> {
+                    val containerKey = listOf("TaskStatuses", "Statuses", "Items", "Data")
+                        .firstNotNullOfOrNull { target ->
+                            raw.entries.firstOrNull { it.key.equals(target, ignoreCase = true) }?.value as? JsonArray
+                        }
+                    containerKey
+                }
+                else -> null
+            } ?: return emptyList()
+
+            return arrayEl.mapNotNull { item ->
+                runCatching { json.decodeFromJsonElement(TaskStatusDto.serializer(), item) }.getOrNull()
+            }
+        }
 
         fun normalizeStatusKey(statusName: String?): String {
             return statusName

@@ -9,7 +9,9 @@ const LS_KEYS = {
   TICKET_CACHE_PREFIX: 'intra_pwa_tickets_user_',
   COMPLETED_REPAIRED_PREFIX: 'intra_pwa_completed_repaired_user_',
   REPAIRED_HISTORY_PREFIX: 'intra_pwa_repaired_history_user_',
-  AVR_CROP_ROI_TEMPLATE: 'intra_pwa_avr_crop_roi_template'
+  AVR_CROP_ROI_TEMPLATE: 'intra_pwa_avr_crop_roi_template',
+  STATUS_CATALOG: 'intra_pwa_status_catalog',
+  REPAIRED_STATUS_HINT: 'intra_pwa_repaired_status_hint'
 };
 
 const DB_NAME = 'intra_pwa_db';
@@ -124,6 +126,30 @@ export const StorageService = {
   saveAvrCropRoiTemplate(rect) {
     if (!rect) return;
     writeJson(LS_KEYS.AVR_CROP_ROI_TEMPLATE, rect);
+  },
+
+  loadStatusCatalog() {
+    const list = readJson(LS_KEYS.STATUS_CATALOG, []);
+    return Array.isArray(list) ? list : [];
+  },
+
+  saveStatusCatalog(list) {
+    if (!Array.isArray(list)) return;
+    writeJson(LS_KEYS.STATUS_CATALOG, list);
+  },
+
+  loadRepairedStatusHint() {
+    const hint = readJson(LS_KEYS.REPAIRED_STATUS_HINT, null);
+    return hint && hint.Id != null ? hint : null;
+  },
+
+  saveRepairedStatusHint(statusObj) {
+    if (!statusObj || statusObj.Id == null) return;
+    writeJson(LS_KEYS.REPAIRED_STATUS_HINT, {
+      Id: Number(statusObj.Id),
+      Name: String(statusObj.Name || 'Починил').trim() || 'Починил',
+      IsCommentRequired: Boolean(statusObj.IsCommentRequired)
+    });
   },
 
   loadLastGoodGeo() {

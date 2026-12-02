@@ -17,7 +17,9 @@ import {
   isDirectRepairedEligibleStatus,
   isVpnBlockedHttpStatus,
   mergeActiveWithAppCompletedRepaired,
+  mergeStatusMaps,
   parsePaginator,
+  parseTaskStatusesFlexible,
   prioritizeStatusTransitions,
   statusPillVariant
 } from '../js/formatters.js';
@@ -181,10 +183,19 @@ test('enrichToStatuses resolves blank names and isVpnBlockedHttpStatus detects W
   assert.equal(isVpnBlockedHttpStatus(401, 'application/json'), false);
 });
 
-test('2.4.0 workflow eligibility, status prioritization, S/N mismatch check, and SW cache busting', () => {
+test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW cache busting', () => {
+  assert.equal(isDirectRepairedEligibleStatus('Доведена до СП'), true);
   assert.equal(isDirectRepairedEligibleStatus('Направлен СИ'), true);
   assert.equal(isDirectRepairedEligibleStatus('В работе'), true);
-  assert.equal(isDirectRepairedEligibleStatus('Доведена до СП'), false);
+  assert.equal(isDirectRepairedEligibleStatus('Эскалация Исполнителю'), true);
+  assert.equal(isDirectRepairedEligibleStatus('Закрыта'), false);
+
+  const parsedWrapped = parseTaskStatusesFlexible({ TaskStatuses: [{ Id: 11, Name: 'Доведена до СП' }, { Id: 25, Name: 'Починил' }] });
+  assert.equal(parsedWrapped.length, 2);
+  let statusMap = mergeStatusMaps(new Map(), parsedWrapped);
+  // Single-element TaskForm.Statuses must NEVER erase Починил
+  statusMap = mergeStatusMaps(statusMap, [{ Id: 11, Name: 'Доведена до СП' }]);
+  assert.equal(findBestRepairedTarget(Array.from(statusMap.values()))?.Id, 25);
 
   const ordered = prioritizeStatusTransitions([
     { Id: 30, Name: 'Приостановлена' },
@@ -208,7 +219,7 @@ test('2.4.0 workflow eligibility, status prioritization, S/N mismatch check, and
   const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
-  assert.ok(indexHtml.includes('?v=2.4.0'));
-  assert.ok(swJs.includes("'intra-pwa-2.4.0'"));
+  assert.ok(indexHtml.includes('?v=2.4.1'));
+  assert.ok(swJs.includes("'intra-pwa-2.4.1'"));
   assert.ok(swJs.includes("cache: 'no-cache'"));
 });

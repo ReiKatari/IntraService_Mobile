@@ -24,6 +24,8 @@ import com.lantaservice.intra.util.EquipmentScanParser
 import com.lantaservice.intra.util.EquipmentScanResult
 import com.lantaservice.intra.util.ImageCompressor
 import com.lantaservice.intra.util.NormalizedRect
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -185,21 +187,37 @@ class TaskDetailViewModel(
     fun loadDetail() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = it.detail == null, loadError = null) }
-            val result = repository.loadTicketDetail(taskId)
-            result.onSuccess { detail ->
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        detail = detail,
-                        loadError = null
-                    )
+            coroutineScope {
+                val fastDeferred = async { repository.loadTicketDetailFast(taskId) }
+                val historyDeferred = async { repository.loadTicketHistory(taskId) }
+
+                val fastRes = fastDeferred.await()
+                fastRes.onSuccess { detail ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            isLoading = false,
+                            detail = detail.copy(
+                                history = if (detail.history.isNotEmpty()) detail.history else cur.detail?.history.orEmpty(),
+                                hasHadRepairedStatus = detail.hasHadRepairedStatus || (cur.detail?.hasHadRepairedStatus == true)
+                            ),
+                            loadError = null
+                        )
+                    }
+                }.onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            loadError = err.message ?: "Не удалось загрузить заявку"
+                        )
+                    }
                 }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        loadError = err.message ?: "Не удалось загрузить заявку"
-                    )
+
+                historyDeferred.await().onSuccess { hist ->
+                    _uiState.update { cur ->
+                        val curDetail = cur.detail ?: return@update cur
+                        val merged = repository.mergeHistoryIntoDetail(curDetail, hist)
+                        cur.copy(detail = merged)
+                    }
                 }
             }
         }
@@ -212,12 +230,27 @@ class TaskDetailViewModel(
         val state = _uiState.value
         if (state.isLoading || state.isSaving || state.isProcessingPhoto || state.detail == null) return
         viewModelScope.launch {
-            repository.loadTicketDetail(taskId).onSuccess { fresh ->
-                _uiState.update { cur ->
-                    cur.copy(
-                        detail = fresh,
-                        markAsRepaired = if (fresh.canSetRepaired || cur.queuedOutbox != null) cur.markAsRepaired else false
-                    )
+            coroutineScope {
+                val fastDeferred = async { repository.loadTicketDetailFast(taskId) }
+                val historyDeferred = async { repository.loadTicketHistory(taskId) }
+
+                fastDeferred.await().onSuccess { fresh ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            detail = fresh.copy(
+                                history = if (fresh.history.isNotEmpty()) fresh.history else cur.detail?.history.orEmpty(),
+                                hasHadRepairedStatus = fresh.hasHadRepairedStatus || (cur.detail?.hasHadRepairedStatus == true)
+                            ),
+                            markAsRepaired = if (fresh.canSetRepaired || cur.queuedOutbox != null) cur.markAsRepaired else false
+                        )
+                    }
+                }
+
+                historyDeferred.await().onSuccess { hist ->
+                    _uiState.update { cur ->
+                        val curDetail = cur.detail ?: return@update cur
+                        cur.copy(detail = repository.mergeHistoryIntoDetail(curDetail, hist))
+                    }
                 }
             }
         }
@@ -696,10 +729,6 @@ class TaskDetailViewModel(
         } else {
             null
         }
-        if (state.markAsRepaired && targetStatusId == null) {
-            _uiState.update { it.copy(actionMessage = "Не найден целевой статус «Починил»") }
-            return
-        }
         if (state.markAsRepaired && detail.isCommentRequiredForRepaired && state.commentText.isBlank()) {
             _uiState.update {
                 it.copy(actionMessage = "Для перевода в статус «Починил» необходимо заполнить комментарий")
@@ -708,6 +737,15 @@ class TaskDetailViewModel(
         }
 
         viewModelScope.launch {
+            val resolvedStatusId = if (state.markAsRepaired && targetStatusId == null) {
+                repository.resolveRepairedStatusIdForSave(taskId)
+            } else {
+                targetStatusId
+            }
+            if (state.markAsRepaired && resolvedStatusId == null) {
+                _uiState.update { it.copy(actionMessage = "В системе не найден статус «Починил»") }
+                return@launch
+            }
             _uiState.update {
                 it.copy(
                     isSaving = true,
@@ -718,7 +756,7 @@ class TaskDetailViewModel(
             val result = repository.saveTicketChanges(
                 taskId = taskId,
                 taskName = detail.name,
-                newStatusId = targetStatusId,
+                newStatusId = resolvedStatusId,
                 newStatusName = if (state.markAsRepaired) detail.repairedStatusName else null,
                 pendingPhotos = state.pendingPhotos,
                 comment = state.commentText,

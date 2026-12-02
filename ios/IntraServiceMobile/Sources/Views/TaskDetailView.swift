@@ -827,13 +827,18 @@ struct TaskDetailView: View {
     // MARK: - Actions
 
     private func loadDetailAsync() async {
-        isLoading = true
+        if detail == nil, let preview = repository.getCachedDetailPreview(taskId: taskId) {
+            detail = preview
+        }
+        isLoading = (detail == nil)
         loadError = nil
         Task {
             geoSnapshot = await locationService.captureFreshSnapshot()
         }
+        async let fastTask = repository.loadTicketDetailFast(taskId: taskId)
+        async let histTask = repository.loadTicketHistory(taskId: taskId)
         do {
-            let loaded = try await repository.loadTicketDetail(taskId: taskId)
+            let loaded = try await fastTask
             detail = loaded
             if let queued = repository.outboxEntries.first(where: { $0.taskId == taskId }),
                pendingPhotos.isEmpty {
@@ -855,10 +860,15 @@ struct TaskDetailView: View {
                     )
                 }
             }
+            isLoading = false
+            let hist = await histTask
+            if let cur = detail {
+                detail = repository.mergeHistoryIntoDetail(cur, history: hist)
+            }
         } catch {
             loadError = error.localizedDescription
+            isLoading = false
         }
-        isLoading = false
     }
 
     private func openCapture(for docType: PhotoDocumentType?) {
@@ -941,9 +951,20 @@ struct TaskDetailView: View {
         actionError = nil
         Task {
             do {
+                var targetId: Int? = markAsRepaired ? d.repairedStatusId : nil
+                if markAsRepaired && targetId == nil {
+                    targetId = await repository.resolveRepairedStatusIdForSave(taskId: d.id)
+                }
+                if markAsRepaired && targetId == nil {
+                    await MainActor.run {
+                        isSaving = false
+                        actionError = "В системе не найден статус «Починил»"
+                    }
+                    return
+                }
                 let res = try await repository.saveTicketChanges(
                     detail: d,
-                    newStatusId: markAsRepaired ? d.repairedStatusId : nil,
+                    newStatusId: targetId,
                     userComment: commentText,
                     counterValue: counterValue,
                     serialNumber: serialNumber,

@@ -185,6 +185,42 @@ export function enrichToStatuses(toStatuses, statusById) {
   });
 }
 
+export function parseTaskStatusesFlexible(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (!raw || typeof raw !== 'object') return [];
+  for (const key of ['TaskStatuses', 'Statuses', 'Items', 'Data']) {
+    const found = Object.entries(raw).find(([k, v]) => k.toLowerCase() === key.toLowerCase() && Array.isArray(v));
+    if (found) return found[1];
+  }
+  return [];
+}
+
+export function mergeStatusMaps(existingMap, incomingList) {
+  const nextMap = new Map(existingMap instanceof Map ? existingMap : []);
+  if (!Array.isArray(incomingList)) return nextMap;
+  for (const item of incomingList) {
+    if (!item || item.Id == null) continue;
+    const id = Number(item.Id);
+    if (!Number.isFinite(id)) continue;
+    const prev = nextMap.get(id);
+    const incomingName = String(item.Name ?? item.name ?? '').trim();
+    if (!prev) {
+      nextMap.set(id, { ...item, Id: id, Name: incomingName });
+    } else {
+      nextMap.set(id, {
+        ...prev,
+        ...item,
+        Id: id,
+        Name: incomingName || prev.Name || '',
+        IsCommentRequired: Boolean(prev.IsCommentRequired || item.IsCommentRequired),
+        IsFinal: Boolean(prev.IsFinal || item.IsFinal),
+        IsFixed: Boolean(prev.IsFixed || item.IsFixed)
+      });
+    }
+  }
+  return nextMap;
+}
+
 export function isVpnBlockedHttpStatus(status, contentType = '') {
   if (status === 451 || status === 502 || status === 503 || status === 504) return true;
   if (status >= 520 && status <= 526) return true;

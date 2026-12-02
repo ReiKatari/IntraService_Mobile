@@ -137,9 +137,11 @@ final class IntraLogicTests: XCTestCase {
     func testWorkflowAllowsInProgressAndPrioritizesTransitions() {
         XCTAssertTrue(IntraDomainLogic.isAllowedListStatusName("В работе"))
         XCTAssertTrue(IntraDomainLogic.isAllowedListStatusName("Направлен СИ"))
-        XCTAssertTrue(IntraDomainLogic.isDirectRepairedEligibleStatus("В работе"))
+        XCTAssertTrue(IntraDomainLogic.isDirectRepairedEligibleStatus("Доведена до СП"))
         XCTAssertTrue(IntraDomainLogic.isDirectRepairedEligibleStatus("Направлен СИ"))
-        XCTAssertFalse(IntraDomainLogic.isDirectRepairedEligibleStatus("Доведена до СП"))
+        XCTAssertTrue(IntraDomainLogic.isDirectRepairedEligibleStatus("В работе"))
+        XCTAssertTrue(IntraDomainLogic.isDirectRepairedEligibleStatus("Эскалация Исполнителю"))
+        XCTAssertFalse(IntraDomainLogic.isDirectRepairedEligibleStatus("Закрыта"))
 
         let ordered = IntraDomainLogic.prioritizeTransitions([
             AvailableStatusTransition(id: 30, name: "Приостановлена"),
@@ -147,5 +149,25 @@ final class IntraLogicTests: XCTestCase {
             AvailableStatusTransition(id: 22, name: "В работе")
         ])
         XCTAssertEqual(ordered.map(\.name), ["В работе", "Направлен СИ", "Приостановлена"])
+    }
+
+    func testStatusCatalogMergeAndBackwardCompatibleTicketDecode() throws {
+        let initial: [Int: TaskStatusDto] = [
+            11: TaskStatusDto(Id: 11, Name: "Доведена до СП"),
+            25: TaskStatusDto(Id: 25, Name: "Починил", IsFixed: true)
+        ]
+        let merged = IntraDomainLogic.mergeStatusCatalog(
+            existing: initial,
+            incoming: [TaskStatusDto(Id: 11, Name: "Доведена до СП")]
+        )
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertNotNil(IntraDomainLogic.findBestRepairedTarget(in: merged.values.map { ($0.Id, $0.Name) }))
+
+        let legacyJson = Data("""
+        {"id":77,"name":"Тест","descriptionPreview":"d","statusName":"В работе","priorityName":"Норм","serviceName":"ТО","creatorName":"Иванов","createdText":"02.12.2026","changedText":"02.12.2026","changedRaw":"2026-12-02","deadlineText":"03.12.2026","isOverdue":false,"attachmentCount":0,"hasHadRepairedStatus":false,"isLifetimeChecked":true}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(TicketItem.self, from: legacyJson)
+        XCTAssertEqual(decoded.executors, "")
+        XCTAssertNil(decoded.creatorPhone)
     }
 }

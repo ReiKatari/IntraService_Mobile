@@ -11,7 +11,9 @@ final class IntraRepository: ObservableObject {
     @Published var forcedLogoutNotice: String?
 
     let api = IntraApiClient()
-    private var statusesCache: [TaskStatusDto] = []
+    private var statusesById: [Int: TaskStatusDto] = [:]
+    private var hasFullStatusCatalog = false
+    private var detailCache: [Int: TicketDetail] = [:]
     private let pathMonitor = NWPathMonitor()
     private var isNetworkAvailable = true
 
@@ -19,6 +21,10 @@ final class IntraRepository: ObservableObject {
         let savedSession = KeychainStorage.loadSession()
         self.currentSession = savedSession
         self.api.currentCredentials = savedSession
+        mergeStatuses(OfflineStore.shared.loadStatusCatalog(), persist: false)
+        if let hint = OfflineStore.shared.loadRepairedStatusHint() {
+            mergeStatuses([hint], persist: false)
+        }
         if let uid = savedSession?.userId {
             self.tickets = mergedCachedTickets(userId: uid)
             self.outboxEntries = OfflineStore.shared.loadOutbox(userId: uid)
@@ -84,14 +90,82 @@ final class IntraRepository: ObservableObject {
         outboxEntries = OfflineStore.shared.loadOutbox(userId: uid)
     }
 
+    private func allStatusesList() -> [TaskStatusDto] {
+        Array(statusesById.values)
+    }
+
+    private func mergeStatuses(_ incoming: [TaskStatusDto], persist: Bool) {
+        guard !incoming.isEmpty else { return }
+        statusesById = IntraDomainLogic.mergeStatusCatalog(existing: statusesById, incoming: incoming)
+        let all = allStatusesList()
+        if let rep = findCatalogRepairedStatus(all) {
+            OfflineStore.shared.saveRepairedStatusHint(rep)
+        }
+        if persist {
+            OfflineStore.shared.saveStatusCatalog(all)
+        }
+    }
+
+    private func findCatalogRepairedStatus(_ list: [TaskStatusDto]) -> TaskStatusDto? {
+        if let exact = list.first(where: {
+            $0.Name.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(IntraConfig.repairedStatusName) == .orderedSame
+        }) {
+            return exact
+        }
+        return list.first(where: {
+            $0.Name.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword)
+        })
+    }
+
+    private func discoverRepairedStatus(userId: Int) async -> TaskStatusDto? {
+        if let cached = findCatalogRepairedStatus(allStatusesList()) {
+            OfflineStore.shared.saveRepairedStatusHint(cached)
+            return cached
+        }
+        if let hint = OfflineStore.shared.loadRepairedStatusHint() {
+            mergeStatuses([hint], persist: false)
+            return hint
+        }
+
+        if let full = try? await api.fetchStatuses(isFixed: nil), !full.isEmpty {
+            hasFullStatusCatalog = true
+            mergeStatuses(full, persist: true)
+            if let hit = findCatalogRepairedStatus(allStatusesList()) { return hit }
+        }
+
+        if let fixed = try? await api.fetchStatuses(isFixed: true), !fixed.isEmpty {
+            mergeStatuses(fixed, persist: true)
+            if let hit = findCatalogRepairedStatus(allStatusesList()) { return hit }
+        }
+
+        for execId in [Optional(userId), Optional<Int>.none] {
+            if let resp = try? await api.fetchTasksPage(executorId: execId, statusIds: [], pageSize: 100, page: 1) {
+                var combined = resp.Statuses ?? []
+                for t in resp.Tasks ?? [] {
+                    if let sid = t.StatusId, let sname = t.StatusName?.trimmingCharacters(in: .whitespacesAndNewlines), !sname.isEmpty {
+                        combined.append(TaskStatusDto(Id: sid, Name: sname, IsFinal: t.StatusIsFinal))
+                    }
+                }
+                mergeStatuses(combined, persist: true)
+                if let hit = findCatalogRepairedStatus(allStatusesList()) { return hit }
+            }
+        }
+
+        return OfflineStore.shared.loadRepairedStatusHint()
+    }
+
     func loadOpenTickets() async throws {
         guard let session = currentSession else {
             throw IntraApiError.unauthorized("Требуется авторизация")
         }
-        if statusesCache.isEmpty {
-            statusesCache = (try? await api.fetchStatuses()) ?? []
+        if !hasFullStatusCatalog || statusesById.isEmpty {
+            if let fetched = try? await api.fetchStatuses(isFixed: nil), !fetched.isEmpty {
+                hasFullStatusCatalog = true
+                mergeStatuses(fetched, persist: true)
+            }
         }
-        let targetIds = statusesCache
+        let targetIds = allStatusesList()
             .filter { IntraDomainLogic.isAllowedListStatusName($0.Name) }
             .map(\.Id)
 
@@ -100,20 +174,21 @@ final class IntraRepository: ObservableObject {
         var totalPages = 1
         repeat {
             let resp = try await api.fetchTasksPage(executorId: session.userId, statusIds: targetIds, page: page)
-            if let st = resp.Statuses, !st.isEmpty { statusesCache = st }
+            if let st = resp.Statuses, !st.isEmpty {
+                mergeStatuses(st, persist: false)
+            }
             if let list = resp.Tasks { allTasks.append(contentsOf: list) }
             totalPages = min(8, max(1, resp.Paginator?.value?.PageCount ?? 1))
             page += 1
         } while page <= totalPages
 
-        let statusById = Dictionary(uniqueKeysWithValues: statusesCache.map { ($0.Id, $0) })
         var seen = Set<Int>()
         var active: [TicketItem] = []
 
         for t in allTasks {
             if seen.contains(t.Id) { continue }
             seen.insert(t.Id)
-            let stObj = t.StatusId.flatMap { statusById[$0] }
+            let stObj = t.StatusId.flatMap { statusesById[$0] }
             let stName = (t.StatusName ?? stObj?.Name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !IntraDomainLogic.isAllowedListStatusName(stName) { continue }
             if t.StatusIsFinal == true || stObj?.IsFinal == true || !(t.Closed?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
@@ -122,6 +197,8 @@ final class IntraRepository: ObservableObject {
             let atts = IntraDomainLogic.parseAttachments(fileIdsRaw: t.FileIds, fileNamesRaw: t.FileNames, filesRaw: t.Files)
             let plainDesc = IntraDomainLogic.stripHtmlToText(t.Description ?? "")
             let preview = plainDesc.count > 140 ? String(plainDesc.prefix(140)) + "..." : plainDesc
+            let execText = (t.Executors ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let phoneText = t.CreatorMobilePhone ?? t.CreatorPhone
             active.append(TicketItem(
                 id: t.Id,
                 name: (t.Name ?? "Заявка #\(t.Id)").trimmingCharacters(in: .whitespacesAndNewlines),
@@ -139,7 +216,10 @@ final class IntraRepository: ObservableObject {
                 isOverdue: (t.ResolutionOverdue == true) || IntraDomainLogic.isOverdueDate(t.Deadline),
                 attachmentCount: atts.count,
                 hasHadRepairedStatus: false,
-                isLifetimeChecked: true
+                isLifetimeChecked: true,
+                executors: execText,
+                descriptionFull: plainDesc,
+                creatorPhone: phoneText
             ))
         }
 
@@ -149,38 +229,88 @@ final class IntraRepository: ObservableObject {
         refreshOutboxState()
     }
 
-    func loadTicketDetail(taskId: Int) async throws -> TicketDetail {
+    func getCachedDetailPreview(taskId: Int) -> TicketDetail? {
+        if let cached = detailCache[taskId] { return cached }
+        guard let item = tickets.first(where: { $0.id == taskId }) else { return nil }
+        let rep = findCatalogRepairedStatus(allStatusesList()) ?? OfflineStore.shared.loadRepairedStatusHint()
+        let isCurrRep = item.statusName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword) ||
+            (rep != nil && item.statusId == rep?.Id)
+        let isEligible = IntraDomainLogic.isDirectRepairedEligibleStatus(item.statusName)
+        let desc = item.descriptionFull.isEmpty ? item.descriptionPreview : item.descriptionFull
+        let exec = item.executors.isEmpty ? (currentSession?.displayName ?? "") : item.executors
+        return TicketDetail(
+            id: item.id,
+            name: item.name,
+            description: desc,
+            statusId: item.statusId,
+            statusName: item.statusName,
+            priorityName: item.priorityName,
+            serviceName: item.serviceName,
+            creatorName: item.creatorName,
+            creatorPhone: item.creatorPhone,
+            executors: exec,
+            createdText: item.createdText,
+            changedText: item.changedText,
+            deadlineText: item.deadlineText,
+            isOverdue: item.isOverdue,
+            isCurrentlyRepaired: isCurrRep,
+            hasHadRepairedStatus: item.hasHadRepairedStatus || isCurrRep,
+            canSetRepaired: !isCurrRep && (rep != nil || isEligible),
+            repairedStatusId: rep?.Id,
+            repairedStatusName: rep?.Name ?? IntraConfig.repairedStatusName,
+            isCommentRequiredForRepaired: rep?.IsCommentRequired ?? false,
+            repairedUnavailableReason: nil,
+            canAttachFiles: true,
+            canComment: true,
+            attachments: [],
+            history: [],
+            addressText: IntraDomainLogic.extractTicketAddress(rawTaskAddress: "", description: desc, title: item.name),
+            availableTransitions: []
+        )
+    }
+
+    func loadTicketDetailFast(taskId: Int) async throws -> TicketDetail {
         guard let session = currentSession else {
             throw IntraApiError.unauthorized("Требуется авторизация")
         }
-        async let detailTask = api.fetchTaskDetailRaw(taskId: taskId)
-        async let lifeTask = api.fetchTaskLifetime(taskId: taskId)
-
-        let (detailResult, rawJson) = try await detailTask
-        let form = detailResult
+        let (form, rawJson) = try await api.fetchTaskDetailRaw(taskId: taskId)
         let t = form.Task ?? TaskSummaryDto(
             Id: taskId, Name: "Заявка #\(taskId)", Description: nil, StatusId: nil, StatusName: nil,
             StatusIsFinal: nil, PriorityId: nil, PriorityName: nil, ServiceId: nil, ServiceName: nil,
             Created: nil, Changed: nil, Deadline: nil, Closed: nil, Creator: nil, CreatorPhone: nil,
             CreatorMobilePhone: nil, Executors: nil, FileIds: nil, FileNames: nil, Files: nil, ResolutionOverdue: nil
         )
-        let statuses = (form.Statuses?.isEmpty == false) ? form.Statuses! : statusesCache
-        if !statuses.isEmpty { statusesCache = statuses }
-        let statusById = Dictionary(uniqueKeysWithValues: statuses.map { ($0.Id, $0) })
+        if let st = form.Statuses, !st.isEmpty {
+            mergeStatuses(st, persist: false)
+        }
+        if let rawTo = form.UserTaskRights?.ToStatuses {
+            let harvested = rawTo.compactMap { s -> TaskStatusDto? in
+                let nm = (s.Name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return nm.isEmpty ? nil : TaskStatusDto(Id: s.Id, Name: nm)
+            }
+            mergeStatuses(harvested, persist: false)
+        }
+        if findCatalogRepairedStatus(allStatusesList()) == nil {
+            _ = await discoverRepairedStatus(userId: session.userId)
+        }
 
+        let allStatuses = allStatusesList()
         let rights = form.UserTaskRights
         let toStatuses = rights?.ToStatuses ?? []
-        let enrichedToStatuses = IntraDomainLogic.enrichToStatuses(toStatuses, statusById: statusById)
+        let enrichedToStatuses = IntraDomainLogic.enrichToStatuses(toStatuses, statusById: statusesById)
         let targetFromRights = enrichedToStatuses.isEmpty ? nil : IntraDomainLogic.findBestRepairedTarget(in: enrichedToStatuses)
-        let targetFromCatalog = IntraDomainLogic.findBestRepairedTarget(in: statuses.map { ($0.Id, $0.Name) })
+        let targetFromCatalog = IntraDomainLogic.findBestRepairedTarget(in: allStatuses.map { ($0.Id, $0.Name) })
+            ?? OfflineStore.shared.loadRepairedStatusHint().map { ($0.Id, $0.Name) }
         let repairedTarget = targetFromRights ?? targetFromCatalog
 
         let statusEditable = rights.map { (($0.Status ?? 0) & 1) != 0 } ?? true
         let canAttachFiles = rights.map { (($0.Files ?? 0) & 1) != 0 } ?? true
-        let canComment = rights.map { let c = $0.Comment ?? 0; return (c & 1) != 0 || c == 0 } ?? true
+        let commentRight = rights?.Comment ?? 0
+        let canComment = rights == nil || (commentRight & 1) != 0 || commentRight == 0
 
-        let statusName = (t.StatusName ?? t.StatusId.flatMap { statusById[$0]?.Name } ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let isCurrentlyRepaired = statusName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword)
+        let statusName = (t.StatusName ?? t.StatusId.flatMap { statusesById[$0]?.Name } ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let isCurrentlyRepaired = statusName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword) ||
+            (repairedTarget != nil && t.StatusId == repairedTarget?.id)
         let isEligibleDirect = IntraDomainLogic.isDirectRepairedEligibleStatus(statusName)
         var reason: String? = nil
         if !isCurrentlyRepaired {
@@ -204,41 +334,24 @@ final class IntraRepository: ObservableObject {
                 return AvailableStatusTransition(id: st.id, name: st.name)
             }
         )
-        let isCommentReq = repairedTarget.flatMap { statusById[$0.id]?.IsCommentRequired } ?? false
-
-        var history: [TicketLifetimeEvent] = []
-        if let lifeResp = try? await lifeTask, let rows = lifeResp.TaskLifetimes {
-            for row in rows {
-                let editor = row["Editor"]?.stringValue ?? row["EditorName"]?.stringValue ?? "Система"
-                let dateRaw = row["Date"]?.stringValue ?? row["Changed"]?.stringValue ?? ""
-                let stId = row["StatusId"]?.intValue
-                let stName = row["StatusName"]?.stringValue ?? stId.flatMap { statusById[$0]?.Name } ?? ""
-                let cmt = IntraDomainLogic.stripHtmlToText(row["Comments"]?.stringValue ?? row["Comment"]?.stringValue ?? "")
-                let added = (row["AddedFiles"]?.stringValue ?? row["Files"]?.stringValue ?? "")
-                    .components(separatedBy: CharacterSet(charactersIn: "|,;"))
-                    .map { $0.replacingOccurrences(of: "^\\d+\\|", with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                history.append(TicketLifetimeEvent(
-                    dateText: IntraDomainLogic.formatApiDateTime(dateRaw),
-                    editorName: editor,
-                    statusId: stId,
-                    statusName: stName,
-                    comment: cmt,
-                    addedFiles: added,
-                    removedFiles: []
-                ))
-            }
-        }
+        let isCommentReq = repairedTarget.flatMap { statusesById[$0.id]?.IsCommentRequired } ?? false
 
         let plainDesc = IntraDomainLogic.stripHtmlToText(t.Description ?? "")
         let rawAddrKeys = ["address", "objectaddress", "clientaddress", "siteaddress", "workplaceaddress", "deliveryaddress", "location", "адрес"]
         let directAddr = rawJson.first { rawAddrKeys.contains($0.key.lowercased()) }?.value as? String ?? ""
         let addressText = IntraDomainLogic.extractTicketAddress(rawTaskAddress: directAddr, description: plainDesc, title: t.Name ?? "")
 
+        let prevHist = detailCache[taskId]?.history ?? []
         let hasLocalRep = OfflineStore.shared.loadAppCompletedRepaired(userId: session.userId).contains { $0.id == taskId }
-        let hasHistoryRep = history.contains { $0.statusName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword) }
+        let hasHistRep = prevHist.contains { $0.statusName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword) }
 
-        return TicketDetail(
+        let cachedItem = tickets.first { $0.id == taskId }
+        let trimmedExec = (t.Executors ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedExecutors = trimmedExec.isEmpty
+            ? (cachedItem?.executors.isEmpty == false ? cachedItem!.executors : session.displayName)
+            : trimmedExec
+
+        let detail = TicketDetail(
             id: t.Id,
             name: (t.Name ?? "Заявка #\(taskId)").trimmingCharacters(in: .whitespacesAndNewlines),
             description: plainDesc,
@@ -247,14 +360,14 @@ final class IntraRepository: ObservableObject {
             priorityName: (t.PriorityName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
             serviceName: (t.ServiceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
             creatorName: (t.Creator ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-            creatorPhone: t.CreatorMobilePhone ?? t.CreatorPhone,
-            executors: (t.Executors ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            creatorPhone: t.CreatorMobilePhone ?? t.CreatorPhone ?? cachedItem?.creatorPhone,
+            executors: resolvedExecutors,
             createdText: IntraDomainLogic.formatApiDateTime(t.Created),
             changedText: IntraDomainLogic.formatApiDateTime(t.Changed),
             deadlineText: IntraDomainLogic.formatApiDateTime(t.Deadline),
             isOverdue: (t.ResolutionOverdue == true) || IntraDomainLogic.isOverdueDate(t.Deadline),
             isCurrentlyRepaired: isCurrentlyRepaired,
-            hasHadRepairedStatus: isCurrentlyRepaired || hasLocalRep || hasHistoryRep,
+            hasHadRepairedStatus: isCurrentlyRepaired || hasLocalRep || hasHistRep,
             canSetRepaired: canSetRepaired,
             repairedStatusId: repairedTarget?.id,
             repairedStatusName: repairedTarget?.name ?? IntraConfig.repairedStatusName,
@@ -263,17 +376,100 @@ final class IntraRepository: ObservableObject {
             canAttachFiles: canAttachFiles,
             canComment: canComment,
             attachments: IntraDomainLogic.parseAttachments(fileIdsRaw: t.FileIds, fileNamesRaw: t.FileNames, filesRaw: t.Files),
-            history: history,
+            history: prevHist,
             addressText: addressText,
             availableTransitions: availableTransitions
         )
+        detailCache[taskId] = detail
+        return detail
+    }
+
+    func loadTicketHistory(taskId: Int) async -> [TicketLifetimeEvent] {
+        guard currentSession != nil else { return [] }
+        guard let lifeResp = try? await api.fetchTaskLifetime(taskId: taskId) else { return [] }
+        if let st = lifeResp.Statuses, !st.isEmpty {
+            mergeStatuses(st, persist: false)
+        }
+        var history: [TicketLifetimeEvent] = []
+        for row in lifeResp.TaskLifetimes ?? [] {
+            let editor = row["Editor"]?.stringValue ?? row["EditorName"]?.stringValue ?? "Система"
+            let dateRaw = row["Date"]?.stringValue ?? row["Changed"]?.stringValue ?? ""
+            let stId = row["StatusId"]?.intValue
+            let stName = row["StatusName"]?.stringValue ?? stId.flatMap { statusesById[$0]?.Name } ?? ""
+            let cmt = IntraDomainLogic.stripHtmlToText(row["Comments"]?.stringValue ?? row["Comment"]?.stringValue ?? "")
+            let added = (row["AddedFiles"]?.stringValue ?? row["Files"]?.stringValue ?? "")
+                .components(separatedBy: CharacterSet(charactersIn: "|,;"))
+                .map { $0.replacingOccurrences(of: "^\\d+\\|", with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            history.append(TicketLifetimeEvent(
+                dateText: IntraDomainLogic.formatApiDateTime(dateRaw),
+                editorName: editor,
+                statusId: stId,
+                statusName: stName,
+                comment: cmt,
+                addedFiles: added,
+                removedFiles: []
+            ))
+        }
+        if let cached = detailCache[taskId] {
+            detailCache[taskId] = mergeHistoryIntoDetail(cached, history: history)
+        }
+        return history
+    }
+
+    func mergeHistoryIntoDetail(_ detail: TicketDetail, history: [TicketLifetimeEvent]) -> TicketDetail {
+        let hasHistoryRep = history.contains { $0.statusName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword) }
+        let rep = detail.repairedStatusId.flatMap { id in
+            statusesById[id] ?? TaskStatusDto(Id: id, Name: detail.repairedStatusName)
+        } ?? findCatalogRepairedStatus(allStatusesList()) ?? OfflineStore.shared.loadRepairedStatusHint()
+        let effId = detail.repairedStatusId ?? rep?.Id
+        let effName = detail.repairedStatusId != nil ? detail.repairedStatusName : (rep?.Name ?? detail.repairedStatusName)
+        let canNowSet = detail.isCurrentlyRepaired
+            ? false
+            : (detail.canSetRepaired || (effId != nil && IntraDomainLogic.isDirectRepairedEligibleStatus(detail.statusName) && (detail.repairedUnavailableReason?.contains("не найден") == true)))
+        return TicketDetail(
+            id: detail.id, name: detail.name, description: detail.description,
+            statusId: detail.statusId, statusName: detail.statusName,
+            priorityName: detail.priorityName, serviceName: detail.serviceName,
+            creatorName: detail.creatorName, creatorPhone: detail.creatorPhone, executors: detail.executors,
+            createdText: detail.createdText, changedText: detail.changedText, deadlineText: detail.deadlineText,
+            isOverdue: detail.isOverdue, isCurrentlyRepaired: detail.isCurrentlyRepaired,
+            hasHadRepairedStatus: detail.hasHadRepairedStatus || hasHistoryRep,
+            canSetRepaired: canNowSet, repairedStatusId: effId, repairedStatusName: effName,
+            isCommentRequiredForRepaired: effId.flatMap { statusesById[$0]?.IsCommentRequired } ?? detail.isCommentRequiredForRepaired,
+            repairedUnavailableReason: canNowSet ? nil : detail.repairedUnavailableReason,
+            canAttachFiles: detail.canAttachFiles, canComment: detail.canComment,
+            attachments: detail.attachments, history: history,
+            addressText: detail.addressText, availableTransitions: detail.availableTransitions
+        )
+    }
+
+    func resolveRepairedStatusIdForSave(taskId: Int) async -> Int? {
+        guard let session = currentSession else { return nil }
+        if let hit = findCatalogRepairedStatus(allStatusesList()) ?? OfflineStore.shared.loadRepairedStatusHint() {
+            return hit.Id
+        }
+        if let disc = await discoverRepairedStatus(userId: session.userId) {
+            return disc.Id
+        }
+        return detailCache[taskId]?.repairedStatusId
+    }
+
+    func loadTicketDetail(taskId: Int) async throws -> TicketDetail {
+        async let fastTask = loadTicketDetailFast(taskId: taskId)
+        async let histTask = loadTicketHistory(taskId: taskId)
+        let fast = try await fastTask
+        let hist = await histTask
+        let merged = mergeHistoryIntoDetail(fast, history: hist)
+        detailCache[taskId] = merged
+        return merged
     }
 
     func transitionTicketStatus(taskId: Int, targetStatusId: Int, comment: String? = nil) async throws {
         guard currentSession != nil else {
             throw IntraApiError.unauthorized("Требуется авторизация")
         }
-        let needComment = statusesCache.first(where: { $0.Id == targetStatusId })?.IsCommentRequired == true
+        let needComment = statusesById[targetStatusId]?.IsCommentRequired == true
         let cleanComment = comment?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveComment: String? = (cleanComment?.isEmpty == false)
             ? cleanComment
@@ -324,14 +520,35 @@ final class IntraRepository: ObservableObject {
                 if case .http(let code, _) = err,
                    (code == 400 || code == 403),
                    newStatusId != nil {
-                    let prioritized = IntraDomainLogic.prioritizeTransitions(detail.availableTransitions)
-                    let intermediate = prioritized.first {
-                        $0.id != detail.statusId && IntraDomainLogic.isDirectRepairedEligibleStatus($0.name)
-                    } ?? prioritized.first { $0.id != detail.statusId }
-                    if let step = intermediate {
+                    var triedIds = Set<Int>()
+                    var curStatusId = detail.statusId
+                    var transitions = detail.availableTransitions
+                    var succeeded = false
+                    for hop in 0..<2 {
+                        let prioritized = IntraDomainLogic.prioritizeTransitions(transitions)
+                        let intermediate = prioritized.first {
+                            $0.id != curStatusId && !triedIds.contains($0.id) && IntraDomainLogic.isDirectRepairedEligibleStatus($0.name)
+                        } ?? prioritized.first {
+                            $0.id != curStatusId && !triedIds.contains($0.id)
+                        }
+                        guard let step = intermediate else { break }
+                        triedIds.insert(step.id)
                         try await transitionTicketStatus(taskId: detail.id, targetStatusId: step.id)
-                        try await api.updateTask(taskId: detail.id, statusId: newStatusId, fileTokens: tokens, comment: comment)
-                    } else {
+                        do {
+                            try await api.updateTask(taskId: detail.id, statusId: newStatusId, fileTokens: tokens, comment: comment)
+                            succeeded = true
+                            break
+                        } catch let retryErr as IntraApiError {
+                            if case .http(let rCode, _) = retryErr, (rCode == 400 || rCode == 403), hop == 0 {
+                                curStatusId = step.id
+                                let fresh = try? await loadTicketDetailFast(taskId: detail.id)
+                                transitions = fresh?.availableTransitions ?? []
+                                continue
+                            }
+                            throw retryErr
+                        }
+                    }
+                    if !succeeded {
                         throw err
                     }
                 } else {
@@ -357,7 +574,8 @@ final class IntraRepository: ObservableObject {
                 creatorName: detail.creatorName, createdText: detail.createdText, changedText: nowText,
                 changedRaw: ISO8601DateFormatter().string(from: Date()), deadlineText: detail.deadlineText,
                 isOverdue: detail.isOverdue, attachmentCount: detail.attachments.count + refs.count,
-                hasHadRepairedStatus: newStatusId != nil, isLifetimeChecked: true
+                hasHadRepairedStatus: newStatusId != nil, isLifetimeChecked: true,
+                executors: detail.executors, descriptionFull: detail.description, creatorPhone: detail.creatorPhone
             )
             let entry = PendingOutboxEntry(
                 taskId: detail.id,
@@ -398,7 +616,8 @@ final class IntraRepository: ObservableObject {
             createdText: detail.createdText, changedText: IntraDomainLogic.formatLocalDateTime(),
             changedRaw: ISO8601DateFormatter().string(from: Date()), deadlineText: detail.deadlineText,
             isOverdue: detail.isOverdue, attachmentCount: detail.attachments.count,
-            hasHadRepairedStatus: true, isLifetimeChecked: true
+            hasHadRepairedStatus: true, isLifetimeChecked: true,
+            executors: detail.executors, descriptionFull: detail.description, creatorPhone: detail.creatorPhone
         )
         OfflineStore.shared.recordAppCompletedRepaired(userId: userId, ticket: item)
         return true
