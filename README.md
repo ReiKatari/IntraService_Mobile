@@ -5,15 +5,15 @@
 Построено на современном стеке (**Kotlin + Jetpack Compose + Material 3 + CameraX + ML Kit**) с акцентом на минимальный вес APK, плавные анимации, защищённое хранение учётных данных и надёжную работу на мобильных и Wi-Fi сетях.
 
 - **Релизы (Android APK и iOS IPA)**: [Releases (`IntraService Mobile 2.3.8`)](https://github.com/ReiKatari/IntraService_Mobile/releases/latest)
-- **Веб-версия PWA для iPhone (бесплатно, без слета каждые 7 дней)**: [Открыть PWA на GitHub Pages](https://reikatari.github.io/IntraService_Mobile/)
+- **Веб-версия PWA для iPhone (бесплатно, без слета каждые 7 дней)**: [Открыть PWA на LantaService GitHub Pages](https://lantaservice.github.io/IntraService_Mobile/)
 
 ---
 
 ## Версия для iPhone (PWA и нативный `.ipa`)
 
 ### 1. PWA-версия (для всех инженеров на iPhone - бесплатно и бессрочно)
-Веб-приложение в каталоге [`pwa/`](pwa/) автоматически разворачивается на **GitHub Pages** и подключается напрямую к `https://intra.lantaservice.com` по тем же REST-методам, что и Android-приложение:
-1. Откройте в **Safari** на iPhone ссылку `https://reikatari.github.io/IntraService_Mobile/`.
+Веб-приложение в каталоге [`pwa/`](pwa/) автоматически разворачивается на **GitHub Pages** (`https://lantaservice.github.io/IntraService_Mobile/`) и подключается напрямую к `https://intra.lantaservice.com` по тем же REST-методам, что и Android-приложение:
+1. Откройте в **Safari** на iPhone ссылку `https://lantaservice.github.io/IntraService_Mobile/`.
 2. Нажмите кнопку **«Поделиться»** -> **«На экран "Домой"»**.
 3. Разрешите доступ к геолокации и камере.
 
@@ -25,7 +25,7 @@
 ### 2. Нативное iOS-приложение `.ipa` (SwiftUI + Apple Vision + облачная сборка macOS-15)
 Исходники на **SwiftUI / VisionKit / Apple Vision** находятся в каталоге [`ios/`](ios/) и автоматически компилируются на облачном Mac (`macos-15`) через workflow [`.github/workflows/build-ios.yml`](.github/workflows/build-ios.yml):
 - **Бесплатная установка без Mac (SideStore / AltStore / Sideloadly)**:
-  - Скачайте `IntraService-Mobile-iOS-2.3.8.ipa` из [Releases](https://github.com/ReiKatari/IntraService_Mobile/releases/latest) (или добавьте источник SideStore `https://reikatari.github.io/IntraService_Mobile/sidestore-source.json`).
+  - Скачайте `IntraService-Mobile-iOS-2.3.8.ipa` из [Releases](https://github.com/ReiKatari/IntraService_Mobile/releases/latest) (или добавьте источник SideStore `https://lantaservice.github.io/IntraService_Mobile/sidestore-source.json`).
   - При установке с бесплатным Apple ID переподпись выполняется раз в 7 дней прямо на iPhone по Wi-Fi через SideStore.
 - **Корпоративная подпись Ad Hoc / TestFlight ($99/год Apple Developer)**:
   - Добавьте секреты репозитория `APPLE_P12_BASE64`, `APPLE_P12_PASSWORD`, `APPLE_PROVISIONING_PROFILE_BASE64`, `APPLE_TEAM_ID` и запустите workflow `Build IntraService Mobile iOS (.ipa)` с параметром `signing_mode = adhoc` или `appstore`.

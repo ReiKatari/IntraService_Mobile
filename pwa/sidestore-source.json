@@ -2,8 +2,8 @@
   "name": "IntraService Mobile",
   "subtitle": "Мобильное рабочее место инженера IntraService",
   "description": "Официальная iOS-сборка IntraService Mobile для выездных инженеров: заявки, геолокация на объекте, скан АВР, счётчик копий и серийный номер.",
-  "iconURL": "https://reikatari.github.io/IntraService_Mobile/icons/icon-512.png",
-  "headerURL": "https://reikatari.github.io/IntraService_Mobile/icons/icon-512.png",
+  "iconURL": "https://lantaservice.github.io/IntraService_Mobile/icons/icon-512.png",
+  "headerURL": "https://lantaservice.github.io/IntraService_Mobile/icons/icon-512.png",
   "website": "https://github.com/ReiKatari/IntraService_Mobile",
   "tintColor": "#1E7EC8",
   "featuredApps": [
@@ -16,7 +16,7 @@
       "developerName": "LantaService",
       "subtitle": "Заявки, АВР и счётчик копий для iPhone",
       "localizedDescription": "Работа с заявками IntraService: фильтрация по целевым статусам, офлайн-очередь отправки, геолокация на объекте с защитой от помех, скан-режим АВР и распознавание счётчика копий и серийного номера.",
-      "iconURL": "https://reikatari.github.io/IntraService_Mobile/icons/icon-512.png",
+      "iconURL": "https://lantaservice.github.io/IntraService_Mobile/icons/icon-512.png",
       "tintColor": "#1E7EC8",
       "category": "utilities",
       "versions": [

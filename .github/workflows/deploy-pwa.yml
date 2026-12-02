@@ -64,6 +64,39 @@ jobs:
     needs: test-and-build
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy to GitHub Pages
+      - name: Deploy to GitHub Pages (ReiKatari mirror)
         id: deployment
         uses: actions/deploy-pages@v4
+
+  deploy-lantaservice:
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_KEY: ${{ secrets.LANTASERVICE_DEPLOY_KEY }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Push PWA bundle to LantaService/IntraService_Mobile
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_KEY"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts
+
+          STAGE_DIR=$(mktemp -d)
+          cp -R pwa/. "$STAGE_DIR/"
+          rm -rf "$STAGE_DIR/tests"
+          touch "$STAGE_DIR/.nojekyll"
+
+          cd "$STAGE_DIR"
+          git init -b main
+          git config user.name "IntraService Deploy Bot"
+          git config user.email "deploy@lantaservice.com"
+          git add -A
+          git commit -m "Deploy IntraService Mobile PWA (${GITHUB_SHA::7})"
+          git push --force git@github.com:LantaService/IntraService_Mobile.git main
