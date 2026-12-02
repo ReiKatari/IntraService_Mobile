@@ -19,7 +19,7 @@ on:
           - adhoc
           - appstore
       attach_to_release:
-        description: 'Attach .ipa to existing GitHub release v2.3.9'
+        description: 'Attach .ipa to GitHub release matching MARKETING_VERSION'
         required: false
         default: true
         type: boolean
@@ -34,12 +34,22 @@ concurrency:
 jobs:
   build-ipa:
     runs-on: macos-15
-    env:
-      APP_VERSION: '2.3.9'
-      IPA_NAME: 'IntraService-Mobile-iOS-2.3.9.ipa'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve version from ios/project.yml
+        run: |
+          APP_VERSION=$(python3 -c '
+          import pathlib, re
+          txt = pathlib.Path("ios/project.yml").read_text("utf-8")
+          m = re.search(r"MARKETING_VERSION:\s*\"([^\"]+)\"", txt)
+          assert m, "MARKETING_VERSION not found in ios/project.yml"
+          print(m.group(1).strip())
+          ')
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
+          echo "IPA_NAME=IntraService-Mobile-iOS-${APP_VERSION}.ipa" >> "$GITHUB_ENV"
+          echo "Resolved iOS APP_VERSION=${APP_VERSION}"
 
       - name: Check zero forbidden dashes in iOS sources
         run: |
@@ -180,11 +190,11 @@ jobs:
       - name: Upload .ipa workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IntraService-Mobile-iOS-2.3.9
+          name: ${{ env.IPA_NAME }}
           path: ${{ env.IPA_NAME }}
           if-no-files-found: error
 
-      - name: Attach .ipa to GitHub Release v2.3.9
+      - name: Attach .ipa to GitHub Release
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.attach_to_release }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
