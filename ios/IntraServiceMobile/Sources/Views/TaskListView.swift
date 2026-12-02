@@ -49,18 +49,23 @@ struct TaskListView: View {
                 listBody
             }
             .background(IntraColors.backgroundIce.ignoresSafeArea())
-            .navigationDestination(item: $selectedTaskId) { taskId in
-                TaskDetailView(
-                    taskId: taskId,
-                    repository: repository,
-                    locationService: locationService,
-                    onSavedSwitchToCompleted: { movedToRepaired in
-                        if movedToRepaired {
-                            selectedTab = .hadRepaired
+            .navigationDestination(isPresented: Binding(
+                get: { selectedTaskId != nil },
+                set: { presented in if !presented { selectedTaskId = nil } }
+            )) {
+                if let taskId = selectedTaskId {
+                    TaskDetailView(
+                        taskId: taskId,
+                        repository: repository,
+                        locationService: locationService,
+                        onSavedSwitchToCompleted: { movedToRepaired in
+                            if movedToRepaired {
+                                selectedTab = .hadRepaired
+                            }
+                            refresh()
                         }
-                        refresh()
-                    }
-                )
+                    )
+                }
             }
             .alert("Выйти из аккаунта?", isPresented: $showLogoutConfirm) {
                 Button("Выйти", role: .destructive) { repository.logoutImmediate() }
