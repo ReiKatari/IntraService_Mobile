@@ -1,5 +1,9 @@
 package com.lantaservice.intra.ui.login
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -26,6 +30,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Https
 import androidx.compose.material.icons.rounded.LocationOff
@@ -441,6 +446,33 @@ fun LoginScreen(
                                         Text(
                                             text = "Открыть настройки VPN",
                                             color = IntraColors.ErrorRed,
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("IntraService host", state.serverHost))
+                                            Toast.makeText(
+                                                context,
+                                                "Домен ${state.serverHost} скопирован для исключений VPN",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, IntraColors.BrandPrimary)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = null,
+                                            tint = IntraColors.BrandPrimary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Скопировать ${state.serverHost}",
+                                            color = IntraColors.BrandPrimary,
                                             style = MaterialTheme.typography.labelMedium
                                         )
                                     }

@@ -1,5 +1,6 @@
 import {
   ALLOWED_LIST_STATUS_NAMES,
+  DIRECT_REPAIRED_ELIGIBLE_STATUS_NAMES,
   FIXED_BASE_URL,
   LOCK_DURATION_MS,
   PHOTO_DOC_TYPES,
@@ -97,6 +98,69 @@ export function normalizeStatusName(name) {
 
 export function isAllowedListStatusName(name) {
   return ALLOWED_LIST_STATUS_NAMES.includes(normalizeStatusName(name));
+}
+
+export function isDirectRepairedEligibleStatus(name) {
+  return DIRECT_REPAIRED_ELIGIBLE_STATUS_NAMES.includes(normalizeStatusName(name));
+}
+
+export function prioritizeStatusTransitions(transitions) {
+  if (!Array.isArray(transitions)) return [];
+  const weight = (name) => {
+    const k = normalizeStatusName(name);
+    if (k === 'в работе') return 0;
+    if (k === 'направлен си') return 1;
+    return 2;
+  };
+  return [...transitions].sort((a, b) => weight(a?.Name ?? a?.name) - weight(b?.Name ?? b?.name));
+}
+
+export function statusPillVariant(statusName, isOverdue = false) {
+  const low = normalizeStatusName(statusName);
+  if (low.includes(REPAIRED_STATUS_KEYWORD)) return 'emerald';
+  if (isOverdue) return 'red';
+  if (low.includes('ожид') || low.includes('пауз') || low.includes('соглас')) return 'amber';
+  return 'sky';
+}
+
+export function priorityDotClass(priorityName) {
+  const low = String(priorityName || '').toLowerCase();
+  if (low.includes('высок') || low.includes('крит') || low.includes('сроч')) return 'high';
+  if (low.includes('сред') || low.includes('норм')) return 'mid';
+  return '';
+}
+
+export function extractExpectedSerialFromTicket(title = '', description = '') {
+  const combined = `${title || ''}\n${description || ''}`;
+  const m = combined.match(/(?:s\s*\/\s*n|sn|серийный\s*(?:номер|№)?|сер\.\s*№?)\s*[:#=-]?\s*([A-Za-z0-9][A-Za-z0-9-]{5,23})/i);
+  if (!m) return '';
+  return String(m[1]).trim().toUpperCase().replace(/[OО]/g, '0');
+}
+
+export function compareSerialWithTicket(serialNumber, title = '', description = '') {
+  const cleanSerial = String(serialNumber || '').trim().toUpperCase().replace(/[OО]/g, '0');
+  if (!cleanSerial) return { matchesTicket: null, expectedSerial: '', matchNote: '' };
+  const normalizedTicket = `${title || ''}\n${description || ''}`.toUpperCase().replace(/[OО]/g, '0');
+  if (normalizedTicket.includes(cleanSerial)) {
+    return {
+      matchesTicket: true,
+      expectedSerial: cleanSerial,
+      matchNote: 'Серийный номер совпадает с заявкой'
+    };
+  }
+  const expected = extractExpectedSerialFromTicket(title, description);
+  if (expected && expected !== cleanSerial) {
+    return {
+      matchesTicket: false,
+      expectedSerial: expected,
+      matchNote: `Внимание: в заявке указан другой S/N (${expected})`
+    };
+  }
+  return {
+    matchesTicket: null,
+    expectedSerial: expected,
+    matchNote: ''
+  };
 }
 
 export function findBestRepairedTarget(statuses) {
@@ -346,8 +410,15 @@ export function parseLifetimeEvent(obj, statusesById = new Map()) {
   const statusName = String(statusNameExplicit || statusObj?.Name || statusObj?.name || '').trim();
   const commentRaw = lookup(['Comments', 'Comment']);
   const comment = stripHtmlToText(commentRaw ? String(commentRaw) : '');
+  const isPublicVal = lookup(['IsPublic']);
+  const isPublic = typeof isPublicVal === 'boolean' ? isPublicVal : null;
   const addedFiles = parseLifetimeFileNames(String(lookup(['AddedFiles', 'Files']) || ''));
   const removedFiles = parseLifetimeFileNames(String(lookup(['RemovedFiles']) || ''));
+  const changes = [];
+  const executors = lookup(['Executors']);
+  if (executors) changes.push(`Исполнители: ${executors}`);
+  const deadlineRaw = lookup(['Deadline']);
+  if (deadlineRaw) changes.push(`Срок: ${formatApiDateTime(String(deadlineRaw))}`);
 
   return {
     dateText: formatApiDateTime(dateRaw ? String(dateRaw) : ''),
@@ -355,8 +426,10 @@ export function parseLifetimeEvent(obj, statusesById = new Map()) {
     statusId: Number.isFinite(statusId) ? statusId : null,
     statusName,
     comment,
+    isPublic,
     addedFiles,
-    removedFiles
+    removedFiles,
+    changes
   };
 }
 

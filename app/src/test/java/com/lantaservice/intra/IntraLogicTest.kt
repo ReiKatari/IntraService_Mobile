@@ -2153,4 +2153,45 @@ class IntraLogicTest {
         assertFalse(state.isHistoryExpanded)
         assertFalse(state.isGeoExpanded)
     }
+
+    @Test
+    fun resilientDnsRejectsFakeIpAndAcceptsPublicIpv4() {
+        assertFalse(IntraResilientDns.isValidPublicIpv4(byteArrayOf(198.toByte(), 18, 0, 1)))
+        assertFalse(IntraResilientDns.isValidPublicIpv4(byteArrayOf(198.toByte(), 19, 255.toByte(), 2)))
+        assertFalse(IntraResilientDns.isValidPublicIpv4(byteArrayOf(10, 0, 0, 1)))
+        assertFalse(IntraResilientDns.isValidPublicIpv4(byteArrayOf(100, 64, 1, 1)))
+        assertFalse(IntraResilientDns.isValidPublicIpv4(byteArrayOf(127, 0, 0, 1)))
+        assertFalse(IntraResilientDns.isValidPublicIpv4(byteArrayOf(192.toByte(), 168.toByte(), 1, 1)))
+        assertTrue(IntraResilientDns.isValidPublicIpv4(IntraResilientDns.VERIFIED_FALLBACK_IPV4))
+    }
+
+    @Test
+    fun connectionManagerClassifiesEpermAndTimeoutDiagnostics() {
+        assertEquals(
+            "EPERM",
+            IntraConnectionManager.classifyNetworkErrorTag(java.io.IOException("sendto failed: EPERM (Operation not permitted)"))
+        )
+        assertEquals(
+            "TIMEOUT",
+            IntraConnectionManager.classifyNetworkErrorTag(java.net.SocketTimeoutException("connect timed out"))
+        )
+    }
+
+    @Test
+    fun workflowAllowsInProgressAndPrioritizesTransitionsBeforeRepaired() {
+        assertTrue(IntraRepository.isAllowedListStatusName("В работе"))
+        assertTrue(IntraRepository.isAllowedListStatusName("Направлен СИ"))
+        assertTrue(IntraRepository.isDirectRepairedEligibleStatus("В работе"))
+        assertTrue(IntraRepository.isDirectRepairedEligibleStatus("Направлен СИ"))
+        assertFalse(IntraRepository.isDirectRepairedEligibleStatus("Доведена до СП"))
+
+        val ordered = IntraRepository.prioritizeTransitions(
+            listOf(
+                TaskStatusSimpleViewDto(id = 30, name = "Приостановлена"),
+                TaskStatusSimpleViewDto(id = 12, name = "Направлен СИ"),
+                TaskStatusSimpleViewDto(id = 22, name = "В работе")
+            )
+        )
+        assertEquals(listOf("В работе", "Направлен СИ", "Приостановлена"), ordered.map { it.name })
+    }
 }

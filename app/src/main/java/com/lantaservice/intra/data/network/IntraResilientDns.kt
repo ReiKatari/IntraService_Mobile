@@ -55,13 +55,14 @@ class IntraResilientDns(context: Context) : Dns {
         }
 
         // Stage 1: System or bound-network DNS (preferring IPv4)
-        val stage1 = runCatching {
+        val stage1Raw = runCatching {
             if (network != null) {
                 network.getAllByName(hostname).toList()
             } else {
                 Dns.SYSTEM.lookup(hostname)
             }
         }.getOrNull().orEmpty()
+        val stage1 = filterValidForHost(cleanHost, stage1Raw)
 
         if (stage1.isNotEmpty()) {
             val ordered = orderIpv4First(stage1)
@@ -70,14 +71,14 @@ class IntraResilientDns(context: Context) : Dns {
         }
 
         // Stage 2: Direct UDP port 53 A-record query
-        val udpAddrs = resolveViaUdpDns(hostname, network)
+        val udpAddrs = filterValidForHost(cleanHost, resolveViaUdpDns(hostname, network))
         if (udpAddrs.isNotEmpty()) {
             cacheResolved(cacheKey, cleanHost, udpAddrs)
             return udpAddrs
         }
 
         // Stage 3: Direct DoH JSON query by numeric IP
-        val dohAddrs = resolveViaDohJson(hostname, network)
+        val dohAddrs = filterValidForHost(cleanHost, resolveViaDohJson(hostname, network))
         if (dohAddrs.isNotEmpty()) {
             cacheResolved(cacheKey, cleanHost, dohAddrs)
             return dohAddrs
@@ -85,11 +86,22 @@ class IntraResilientDns(context: Context) : Dns {
 
         // Stage 4: Cached / verified fallback IPv4 for fixed intra.lantaservice.com server
         if (cleanHost == FIXED_HOST) {
-            val bytes = loadCachedIpv4() ?: VERIFIED_FALLBACK_IPV4
-            return listOf(InetAddress.getByAddress(hostname, bytes))
+            return resolveDirectFixedHostAddresses(hostname)
         }
 
         throw UnknownHostException("Unable to resolve host \"$hostname\"")
+    }
+
+    fun resolveDirectFixedHostAddresses(hostname: String): List<InetAddress> {
+        val bytes = loadCachedIpv4() ?: VERIFIED_FALLBACK_IPV4
+        return listOf(InetAddress.getByAddress(hostname, bytes))
+    }
+
+    private fun filterValidForHost(cleanHost: String, list: List<InetAddress>): List<InetAddress> {
+        if (cleanHost != FIXED_HOST) return list
+        return list.filter { addr ->
+            addr !is Inet4Address || isValidPublicIpv4(addr.address)
+        }
     }
 
     private fun orderIpv4First(list: List<InetAddress>): List<InetAddress> {
@@ -99,12 +111,14 @@ class IntraResilientDns(context: Context) : Dns {
     }
 
     private fun cacheResolved(cacheKey: String, cleanHost: String, addresses: List<InetAddress>) {
+        if (addresses.isEmpty()) return
         memCache[cacheKey] = CachedDnsEntry(
             addresses = addresses,
             expiresAtMs = System.currentTimeMillis() + MEM_CACHE_TTL_MS
         )
         if (cleanHost == FIXED_HOST) {
-            val firstIpv4 = addresses.filterIsInstance<Inet4Address>().firstOrNull()
+            val firstIpv4 = addresses.filterIsInstance<Inet4Address>()
+                .firstOrNull { isValidPublicIpv4(it.address) }
             if (firstIpv4 != null) {
                 cacheLastGoodIpv4(firstIpv4.address)
             }
@@ -143,6 +157,7 @@ class IntraResilientDns(context: Context) : Dns {
 
     private fun resolveViaDohJson(hostname: String, network: Network?): List<InetAddress> {
         val dohClient = OkHttpClient.Builder()
+            .proxy(java.net.Proxy.NO_PROXY)
             .connectTimeout(2, TimeUnit.SECONDS)
             .readTimeout(2, TimeUnit.SECONDS)
             .apply {
@@ -186,7 +201,8 @@ class IntraResilientDns(context: Context) : Dns {
 
     private fun loadCachedIpv4(): ByteArray? {
         val saved = prefs.getString(KEY_CACHED_IPV4, null) ?: return null
-        return parseIpv4Bytes(saved)
+        val bytes = parseIpv4Bytes(saved) ?: return null
+        return bytes.takeIf { isValidPublicIpv4(it) }
     }
 
     companion object {
@@ -208,12 +224,33 @@ class IntraResilientDns(context: Context) : Dns {
             "8.8.8.8"
         )
 
-        fun buildDirectFallbackDns(fallbackDns: Dns): Dns = object : Dns {
+        /**
+         * Filters out loopback, CGNAT, RFC1918 private, link-local, documentation, multicast,
+         * and VPN Fake-IP benchmark ranges (198.18.0.0/15 used by Clash/Sing-box/Hiddify/v2ray).
+         */
+        fun isValidPublicIpv4(bytes: ByteArray): Boolean {
+            if (bytes.size != 4) return false
+            val b0 = bytes[0].toInt() and 0xFF
+            val b1 = bytes[1].toInt() and 0xFF
+            val b2 = bytes[2].toInt() and 0xFF
+            if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224) return false
+            if (b0 == 100 && b1 in 64..127) return false
+            if (b0 == 169 && b1 == 254) return false
+            if (b0 == 172 && b1 in 16..31) return false
+            if (b0 == 192 && b1 == 168) return false
+            if (b0 == 192 && b1 == 0 && b2 == 2) return false
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return false
+            if (b0 == 198 && b1 == 51 && b2 == 100) return false
+            if (b0 == 203 && b1 == 0 && b2 == 113) return false
+            return true
+        }
+
+        fun buildDirectFallbackDns(resilientDns: IntraResilientDns): Dns = object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
                 return if (hostname.equals(FIXED_HOST, ignoreCase = true)) {
-                    listOf(InetAddress.getByAddress(hostname, VERIFIED_FALLBACK_IPV4))
+                    resilientDns.resolveDirectFixedHostAddresses(hostname)
                 } else {
-                    fallbackDns.lookup(hostname)
+                    resilientDns.lookup(hostname)
                 }
             }
         }

@@ -181,23 +181,29 @@ final class IntraRepository: ObservableObject {
 
         let statusName = (t.StatusName ?? t.StatusId.flatMap { statusById[$0]?.Name } ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let isCurrentlyRepaired = statusName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword)
+        let isEligibleDirect = IntraDomainLogic.isDirectRepairedEligibleStatus(statusName)
         var reason: String? = nil
         if !isCurrentlyRepaired {
             if repairedTarget == nil {
                 reason = "В системе не найден статус «Починил»"
             } else if !statusEditable {
                 reason = "У текущего пользователя нет прав на изменение статуса"
-            } else if rights != nil && !enrichedToStatuses.isEmpty && targetFromRights == nil {
+            } else if rights != nil && !enrichedToStatuses.isEmpty && targetFromRights == nil && !isEligibleDirect {
                 reason = "Перевод в статус «Починил» недоступен из текущего статуса «\(statusName)»"
             }
         }
-        let canSetRepaired = statusEditable && !isCurrentlyRepaired && repairedTarget != nil && !(rights != nil && !enrichedToStatuses.isEmpty && targetFromRights == nil)
-        let availableTransitions: [AvailableStatusTransition] = enrichedToStatuses.compactMap { st in
-            guard st.id != t.StatusId,
-                  !st.name.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword),
-                  !st.name.isEmpty else { return nil }
-            return AvailableStatusTransition(id: st.id, name: st.name)
-        }
+        let canSetRepaired = statusEditable &&
+            !isCurrentlyRepaired &&
+            repairedTarget != nil &&
+            (isEligibleDirect || !(rights != nil && !enrichedToStatuses.isEmpty && targetFromRights == nil))
+        let availableTransitions = IntraDomainLogic.prioritizeTransitions(
+            enrichedToStatuses.compactMap { st in
+                guard st.id != t.StatusId,
+                      !st.name.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword),
+                      !st.name.isEmpty else { return nil }
+                return AvailableStatusTransition(id: st.id, name: st.name)
+            }
+        )
         let isCommentReq = repairedTarget.flatMap { statusById[$0.id]?.IsCommentRequired } ?? false
 
         var history: [TicketLifetimeEvent] = []
@@ -263,11 +269,16 @@ final class IntraRepository: ObservableObject {
         )
     }
 
-    func transitionTicketStatus(taskId: Int, targetStatusId: Int) async throws {
+    func transitionTicketStatus(taskId: Int, targetStatusId: Int, comment: String? = nil) async throws {
         guard currentSession != nil else {
             throw IntraApiError.unauthorized("Требуется авторизация")
         }
-        try await api.updateTask(taskId: taskId, statusId: targetStatusId, fileTokens: nil, comment: nil)
+        let needComment = statusesCache.first(where: { $0.Id == targetStatusId })?.IsCommentRequired == true
+        let cleanComment = comment?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveComment: String? = (cleanComment?.isEmpty == false)
+            ? cleanComment
+            : (needComment ? "Перевод статуса инженером" : nil)
+        try await api.updateTask(taskId: taskId, statusId: targetStatusId, fileTokens: nil, comment: effectiveComment)
     }
 
     func saveTicketChanges(
@@ -307,7 +318,26 @@ final class IntraRepository: ObservableObject {
 
         do {
             let tokens = try await api.uploadTaskFiles(photos: uploadPayloads)
-            try await api.updateTask(taskId: detail.id, statusId: newStatusId, fileTokens: tokens, comment: comment)
+            do {
+                try await api.updateTask(taskId: detail.id, statusId: newStatusId, fileTokens: tokens, comment: comment)
+            } catch let err as IntraApiError {
+                if case .http(let code, _) = err,
+                   (code == 400 || code == 403),
+                   newStatusId != nil {
+                    let prioritized = IntraDomainLogic.prioritizeTransitions(detail.availableTransitions)
+                    let intermediate = prioritized.first {
+                        $0.id != detail.statusId && IntraDomainLogic.isDirectRepairedEligibleStatus($0.name)
+                    } ?? prioritized.first { $0.id != detail.statusId }
+                    if let step = intermediate {
+                        try await transitionTicketStatus(taskId: detail.id, targetStatusId: step.id)
+                        try await api.updateTask(taskId: detail.id, statusId: newStatusId, fileTokens: tokens, comment: comment)
+                    } else {
+                        throw err
+                    }
+                } else {
+                    throw err
+                }
+            }
             OfflineStore.shared.removeOutboxEntry(userId: session.userId, taskId: detail.id)
             let moved = recordCompletedLocallyIfRepaired(detail: detail, newStatusId: newStatusId, userId: session.userId)
             tickets = mergedCachedTickets(userId: session.userId)

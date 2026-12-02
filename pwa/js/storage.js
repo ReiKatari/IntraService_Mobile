@@ -7,7 +7,9 @@ const LS_KEYS = {
   LAST_GEO: 'intra_pwa_last_good_geo',
   GEO_CACHE: 'intra_pwa_geo_address_cache',
   TICKET_CACHE_PREFIX: 'intra_pwa_tickets_user_',
-  COMPLETED_REPAIRED_PREFIX: 'intra_pwa_completed_repaired_user_'
+  COMPLETED_REPAIRED_PREFIX: 'intra_pwa_completed_repaired_user_',
+  REPAIRED_HISTORY_PREFIX: 'intra_pwa_repaired_history_user_',
+  AVR_CROP_ROI_TEMPLATE: 'intra_pwa_avr_crop_roi_template'
 };
 
 const DB_NAME = 'intra_pwa_db';
@@ -102,6 +104,26 @@ export const StorageService = {
       .slice(0, MAX_APP_COMPLETED_REPAIRED);
     this.saveAppCompletedRepaired(userId, updated);
     return updated;
+  },
+
+  loadRepairedHistoryMap(userId) {
+    if (!userId) return {};
+    return readJson(`${LS_KEYS.REPAIRED_HISTORY_PREFIX}${userId}`, {});
+  },
+
+  saveRepairedHistoryMap(userId, mapObj) {
+    if (!userId || !mapObj) return;
+    const entries = Object.entries(mapObj).slice(-600);
+    writeJson(`${LS_KEYS.REPAIRED_HISTORY_PREFIX}${userId}`, Object.fromEntries(entries));
+  },
+
+  loadAvrCropRoiTemplate() {
+    return readJson(LS_KEYS.AVR_CROP_ROI_TEMPLATE, null);
+  },
+
+  saveAvrCropRoiTemplate(rect) {
+    if (!rect) return;
+    writeJson(LS_KEYS.AVR_CROP_ROI_TEMPLATE, rect);
   },
 
   loadLastGoodGeo() {

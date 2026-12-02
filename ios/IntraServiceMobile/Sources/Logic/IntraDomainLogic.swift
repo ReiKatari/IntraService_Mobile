@@ -112,6 +112,20 @@ enum IntraDomainLogic {
         IntraConfig.allowedListStatusNames.contains(normalizeStatusName(raw))
     }
 
+    static func isDirectRepairedEligibleStatus(_ raw: String) -> Bool {
+        IntraConfig.directRepairedEligibleStatusNames.contains(normalizeStatusName(raw))
+    }
+
+    static func prioritizeTransitions(_ transitions: [AvailableStatusTransition]) -> [AvailableStatusTransition] {
+        func weight(_ name: String) -> Int {
+            let key = normalizeStatusName(name)
+            if key == "в работе" { return 0 }
+            if key == "направлен си" { return 1 }
+            return 2
+        }
+        return transitions.sorted { weight($0.name) < weight($1.name) }
+    }
+
     static func findBestRepairedTarget(in statuses: [(id: Int, name: String)]) -> (id: Int, name: String)? {
         if let exact = statuses.first(where: {
             $0.name.trimmingCharacters(in: .whitespacesAndNewlines)

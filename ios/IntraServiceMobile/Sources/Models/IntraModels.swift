@@ -3,11 +3,16 @@ import Foundation
 enum IntraConfig {
     static let fixedBaseURL = "https://intra.lantaservice.com"
     static let serverDisplayHost = "intra.lantaservice.com"
-    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.8"
+    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.0"
     static let allowedListStatusNames: Set<String> = [
         "доведена до сп",
         "направлен си",
+        "в работе",
         "эскалация исполнителю"
+    ]
+    static let directRepairedEligibleStatusNames: Set<String> = [
+        "направлен си",
+        "в работе"
     ]
     static let repairedStatusName = "Починил"
     static let repairedStatusKeyword = "починил"

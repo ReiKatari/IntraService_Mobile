@@ -133,4 +133,19 @@ final class IntraLogicTests: XCTestCase {
         XCTAssertFalse(IntraDomainLogic.isVpnBlockedHttpResponse(statusCode: 403, contentType: "application/json", vpnActive: true))
         XCTAssertFalse(IntraDomainLogic.isVpnBlockedHttpResponse(statusCode: 502, contentType: nil, vpnActive: false))
     }
+
+    func testWorkflowAllowsInProgressAndPrioritizesTransitions() {
+        XCTAssertTrue(IntraDomainLogic.isAllowedListStatusName("В работе"))
+        XCTAssertTrue(IntraDomainLogic.isAllowedListStatusName("Направлен СИ"))
+        XCTAssertTrue(IntraDomainLogic.isDirectRepairedEligibleStatus("В работе"))
+        XCTAssertTrue(IntraDomainLogic.isDirectRepairedEligibleStatus("Направлен СИ"))
+        XCTAssertFalse(IntraDomainLogic.isDirectRepairedEligibleStatus("Доведена до СП"))
+
+        let ordered = IntraDomainLogic.prioritizeTransitions([
+            AvailableStatusTransition(id: 30, name: "Приостановлена"),
+            AvailableStatusTransition(id: 12, name: "Направлен СИ"),
+            AvailableStatusTransition(id: 22, name: "В работе")
+        ])
+        XCTAssertEqual(ordered.map(\.name), ["В работе", "Направлен СИ", "Приостановлена"])
+    }
 }

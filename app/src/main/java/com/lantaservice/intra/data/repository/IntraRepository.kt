@@ -938,19 +938,22 @@ class IntraRepository(
                 ?: REPAIRED_STATUS_NAME
 
             val statusEditable = rights == null || (rights.status and 1) != 0
+            val isEligibleForDirectRepaired = isDirectRepairedEligibleStatus(currentStatusName)
             val (canSetRepaired, unavailableReason) = when {
                 isCurrentlyRepaired -> false to null
                 repairedTargetId == null -> false to "В системе не найден статус «Починил»"
                 !statusEditable -> false to "У текущего пользователя нет прав на смену статуса"
-                rights != null && toStatuses.isNotEmpty() && targetFromRights == null ->
+                rights != null && toStatuses.isNotEmpty() && targetFromRights == null && !isEligibleForDirectRepaired ->
                     false to "Перевод в статус «Починил» недоступен из текущего статуса «$currentStatusName»"
                 else -> true to null
             }
-            val availableTransitions = toStatuses.filter { st ->
-                st.id != task.statusId &&
-                    !isRepairedStatus(st.id, st.name, allRepairedIds) &&
-                    st.name.isNotBlank()
-            }
+            val availableTransitions = prioritizeTransitions(
+                toStatuses.filter { st ->
+                    st.id != task.statusId &&
+                        !isRepairedStatus(st.id, st.name, allRepairedIds) &&
+                        st.name.isNotBlank()
+                }
+            )
 
             val isCommentRequired = repairedTargetId?.let { statusesById[it]?.isCommentRequired } ?: false
             val canAttachFiles = rights == null || (rights.files and 1) != 0
@@ -1056,21 +1059,25 @@ class IntraRepository(
 
     /**
      * Performs an immediate status transition (used to advance workflow into a state
-     * from which "Починил" becomes allowed, e.g. В работе / Принята).
+     * from which "Починил" becomes allowed, e.g. В работе / Направлен СИ).
      */
     suspend fun transitionTicketStatus(
         taskId: Int,
-        targetStatusId: Int
+        targetStatusId: Int,
+        comment: String? = null
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             credentialsProvider.currentSession()
                 ?: return@withContext Result.failure(IllegalStateException("Требуется авторизация"))
+            val needComment = statusesById[targetStatusId]?.isCommentRequired == true
+            val effectiveComment = comment?.trim()?.takeIf { it.isNotEmpty() }
+                ?: if (needComment) "Перевод статуса инженером" else null
             val putResp = api.updateTask(
                 taskId = taskId,
                 body = UpdateTaskRequestDto(
                     statusId = targetStatusId,
                     fileTokens = null,
-                    comment = null
+                    comment = effectiveComment
                 )
             )
             if (!putResp.isSuccessful) {
@@ -1421,7 +1428,34 @@ class IntraRepository(
 
         val putResp = api.updateTask(taskId = taskId, body = updateDto)
         if (!putResp.isSuccessful) {
-            throw IntraHttpException(putResp.code(), parseErrorMessage(putResp))
+            val failCode = putResp.code()
+            val failMsg = parseErrorMessage(putResp)
+            // If direct PUT to "Починил" hits workflow restriction (400/403), automatically transit
+            // through an allowed intermediate stage ("В работе" / "Направлен СИ") and retry.
+            val targetIsRepaired = newStatusId != null && isRepairedStatus(
+                statusId = newStatusId,
+                statusName = statusesById[newStatusId]?.name,
+                repairedIds = findRepairedStatusIds(statusesById.values)
+            )
+            if (targetIsRepaired && failCode in setOf(400, 403)) {
+                val intermediate = detailCache[taskId]?.availableTransitions
+                    ?.firstOrNull { isDirectRepairedEligibleStatus(it.name) }
+                    ?: detailCache[taskId]?.availableTransitions?.firstOrNull()
+                if (intermediate != null && intermediate.id != detailCache[taskId]?.statusId) {
+                    onStageChange("Перевод в «${intermediate.name}»...")
+                    val stepRes = transitionTicketStatus(taskId = taskId, targetStatusId = intermediate.id)
+                    if (stepRes.isSuccess) {
+                        onStageChange("Перевод в «Починил»...")
+                        val retryResp = api.updateTask(taskId = taskId, body = updateDto)
+                        if (retryResp.isSuccessful) {
+                            retryResp.body()?.close()
+                            return
+                        }
+                        throw IntraHttpException(retryResp.code(), parseErrorMessage(retryResp))
+                    }
+                }
+            }
+            throw IntraHttpException(failCode, failMsg)
         }
         putResp.body()?.close()
     }
@@ -1732,19 +1766,44 @@ class IntraRepository(
         val ALLOWED_LIST_STATUS_NAMES = setOf(
             "доведена до сп",
             "направлен си",
+            "в работе",
             "эскалация исполнителю"
+        )
+
+        val DIRECT_REPAIRED_ELIGIBLE_STATUS_NAMES = setOf(
+            "направлен си",
+            "в работе"
         )
 
         private val whitespaceRegex = Regex("\\s+")
         private const val STATUS_CACHE_TTL_MS = 15L * 60L * 1000L
 
-        fun isAllowedListStatusName(statusName: String?): Boolean {
-            val normalized = statusName
+        fun normalizeStatusKey(statusName: String?): String {
+            return statusName
                 ?.trim()
                 ?.replace(whitespaceRegex, " ")
                 ?.lowercase()
                 .orEmpty()
-            return normalized in ALLOWED_LIST_STATUS_NAMES
+        }
+
+        fun isAllowedListStatusName(statusName: String?): Boolean {
+            return normalizeStatusKey(statusName) in ALLOWED_LIST_STATUS_NAMES
+        }
+
+        fun isDirectRepairedEligibleStatus(statusName: String?): Boolean {
+            return normalizeStatusKey(statusName) in DIRECT_REPAIRED_ELIGIBLE_STATUS_NAMES
+        }
+
+        fun prioritizeTransitions(
+            transitions: List<TaskStatusSimpleViewDto>
+        ): List<TaskStatusSimpleViewDto> {
+            return transitions.sortedBy { st ->
+                when (normalizeStatusKey(st.name)) {
+                    "в работе" -> 0
+                    "направлен си" -> 1
+                    else -> 2
+                }
+            }
         }
 
         fun findAllowedListStatusIds(statuses: Iterable<TaskStatusDto>): Set<Int> {

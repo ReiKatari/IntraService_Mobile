@@ -1814,7 +1814,7 @@ private fun QuickRepairedStatusCard(
                                     )
                                     if (detail.availableTransitions.isNotEmpty()) {
                                         Text(
-                                            text = "По регламенту IntraService сначала переведите заявку на доступный промежуточный этап:",
+                                            text = "Переведите заявку в «В работе» или «Направлен СИ», чтобы открыть статус «Починил»:",
                                             color = IntraColors.TextSecondary,
                                             style = MaterialTheme.typography.bodySmall
                                         )
@@ -1823,16 +1823,25 @@ private fun QuickRepairedStatusCard(
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             detail.availableTransitions.forEach { st ->
+                                                val isPreferred = com.lantaservice.intra.data.repository.IntraRepository
+                                                    .isDirectRepairedEligibleStatus(st.name)
                                                 OutlinedButton(
                                                     onClick = { onTransitionStatus(st) },
                                                     enabled = !isTransitioningStatus && !isSaving,
                                                     shape = RoundedCornerShape(10.dp),
                                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                                    border = BorderStroke(1.dp, IntraColors.BrandPrimary)
+                                                    colors = ButtonDefaults.outlinedButtonColors(
+                                                        containerColor = if (isPreferred) IntraColors.BrandPrimary.copy(alpha = 0.10f) else Color.Transparent
+                                                    ),
+                                                    border = BorderStroke(
+                                                        if (isPreferred) 1.5.dp else 1.dp,
+                                                        IntraColors.BrandPrimary
+                                                    )
                                                 ) {
                                                     Text(
                                                         text = if (isTransitioningStatus) "Перевод..." else "Перевести в «${st.name}»",
                                                         style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = if (isPreferred) FontWeight.Bold else FontWeight.Medium,
                                                         color = IntraColors.BrandPrimary
                                                     )
                                                 }

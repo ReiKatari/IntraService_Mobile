@@ -428,7 +428,7 @@ struct TaskDetailView: View {
                         Text(reason)
                             .font(.caption.bold())
                         if !d.availableTransitions.isEmpty {
-                            Text("По регламенту IntraService переведите заявку на доступный промежуточный этап:")
+                            Text("Переведите заявку в «В работе» или «Направлен СИ», чтобы открыть статус «Починил»:")
                                 .font(.caption)
                                 .foregroundColor(IntraColors.textSecondary)
                             ForEach(d.availableTransitions) { st in
@@ -835,7 +835,8 @@ struct TaskDetailView: View {
         do {
             let loaded = try await repository.loadTicketDetail(taskId: taskId)
             detail = loaded
-            if let queued = repository.outboxEntries.first(where: { $0.taskId == taskId }) {
+            if let queued = repository.outboxEntries.first(where: { $0.taskId == taskId }),
+               pendingPhotos.isEmpty {
                 commentText = queued.userComment
                 counterValue = queued.counterValue
                 counterSourceLabel = queued.counterValue.isEmpty ? "" : "MANUAL"

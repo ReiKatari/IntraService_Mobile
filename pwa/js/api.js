@@ -1,4 +1,4 @@
-import { APP_VERSION, FIXED_BASE_URL, REPAIRED_STATUS_NAME } from './constants.js';
+import { APP_VERSION, FIXED_BASE_URL, REPAIRED_STATUS_KEYWORD, REPAIRED_STATUS_NAME } from './constants.js';
 import {
   buildDeferredPhotoName,
   buildOnlinePhotoName,
@@ -12,12 +12,14 @@ import {
   formatApiDateTime,
   formatLocalDateTime,
   isAllowedListStatusName,
+  isDirectRepairedEligibleStatus,
   isOverdueDate,
   isVpnBlockedHttpStatus,
   mergeActiveWithAppCompletedRepaired,
   parseAttachments,
   parseLifetimeEvent,
   parsePaginator,
+  prioritizeStatusTransitions,
   stripHtmlToText
 } from './formatters.js';
 import { reverseGeocodeSnapshot } from './geo.js';
@@ -233,6 +235,13 @@ export class IntraRepository {
     const activeItems = [];
     const seenIds = new Set();
 
+    const historyMap = StorageService.loadRepairedHistoryMap(this.session.userId);
+    const repairedIds = new Set(
+      allStatuses
+        .filter((s) => String(s.Name || '').toLowerCase().includes(REPAIRED_STATUS_KEYWORD))
+        .map((s) => s.Id)
+    );
+
     for (const t of allTasks) {
       if (!t || seenIds.has(t.Id)) continue;
       seenIds.add(t.Id);
@@ -244,6 +253,9 @@ export class IntraRepository {
       const attachments = parseAttachments(t);
       const rawDesc = stripHtmlToText(t.Description || '');
       const preview = rawDesc.length > 140 ? `${rawDesc.slice(0, 140)}...` : rawDesc;
+      const isCurRep = stName.toLowerCase().includes(REPAIRED_STATUS_KEYWORD) || repairedIds.has(t.StatusId);
+      const cacheKey = `${t.Id}|${String(t.Changed || '')}`;
+      const cachedHad = historyMap[cacheKey] === true;
 
       activeItems.push({
         id: t.Id,
@@ -261,14 +273,69 @@ export class IntraRepository {
         deadlineText: formatApiDateTime(t.Deadline),
         isOverdue: Boolean(t.ResolutionOverdue) || isOverdueDate(t.Deadline),
         attachmentCount: attachments.length,
-        hasHadRepairedStatus: false,
-        isLifetimeChecked: true
+        hasHadRepairedStatus: Boolean(isCurRep || cachedHad),
+        isLifetimeChecked: Boolean(isCurRep || (cacheKey in historyMap))
       });
     }
 
     StorageService.saveTicketCache(this.session.userId, activeItems);
     const completed = StorageService.loadAppCompletedRepaired(this.session.userId);
     return mergeActiveWithAppCompletedRepaired(activeItems, completed);
+  }
+
+  async resolveRepairedHistoryForTickets(items) {
+    if (!this.session || !Array.isArray(items) || items.length === 0) return null;
+    const statuses = await this._ensureStatuses();
+    const repairedIds = new Set(
+      statuses
+        .filter((s) => String(s.Name || '').toLowerCase().includes(REPAIRED_STATUS_KEYWORD))
+        .map((s) => s.Id)
+    );
+    const historyMap = StorageService.loadRepairedHistoryMap(this.session.userId);
+    const pending = items.filter((it) => !it.hasHadRepairedStatus && !it.isLifetimeChecked).slice(0, 40);
+    if (pending.length === 0) return null;
+
+    let changedAny = false;
+    const concurrency = 5;
+    for (let i = 0; i < pending.length; i += concurrency) {
+      const batch = pending.slice(i, i + concurrency);
+      await Promise.all(batch.map(async (it) => {
+        try {
+          const resp = await this._request(`api/tasklifetime?taskid=${it.id}&include=status&pagesize=100&page=1`, { timeoutMs: 8000 });
+          if (!resp.ok) return;
+          const body = await resp.json();
+          const stList = Array.isArray(body?.Statuses) ? body.Statuses : [];
+          for (const s of stList) {
+            if (String(s.Name || '').toLowerCase().includes(REPAIRED_STATUS_KEYWORD)) repairedIds.add(s.Id);
+          }
+          const rows = Array.isArray(body?.TaskLifetimes) ? body.TaskLifetimes : [];
+          const hit = rows.some((ev) => {
+            const stId = ev?.StatusId != null ? Number(ev.StatusId) : null;
+            const stN = String(ev?.StatusName || ev?.Status || '').toLowerCase();
+            return (stId != null && repairedIds.has(stId)) || stN.includes(REPAIRED_STATUS_KEYWORD);
+          });
+          historyMap[`${it.id}|${it.changedRaw || ''}`] = hit;
+          changedAny = true;
+        } catch {
+          // Non-fatal
+        }
+      }));
+    }
+    if (!changedAny) return null;
+    StorageService.saveRepairedHistoryMap(this.session.userId, historyMap);
+    const refreshed = items.map((it) => {
+      const key = `${it.id}|${it.changedRaw || ''}`;
+      if (key in historyMap) {
+        return {
+          ...it,
+          hasHadRepairedStatus: Boolean(it.hasHadRepairedStatus || historyMap[key]),
+          isLifetimeChecked: true
+        };
+      }
+      return it;
+    });
+    StorageService.saveTicketCache(this.session.userId, refreshed);
+    return refreshed;
   }
 
   async loadTicketDetail(taskId) {
@@ -303,7 +370,9 @@ export class IntraRepository {
     const canComment = !rights || (commentRight & 1) !== 0 || commentRight === 0;
 
     const statusName = String(taskObj.StatusName || statusById.get(taskObj.StatusId)?.Name || '').trim();
-    const isCurrentlyRepaired = statusName.toLowerCase().includes('починил');
+    const isCurrentlyRepaired = statusName.toLowerCase().includes(REPAIRED_STATUS_KEYWORD) ||
+      (repairedTarget != null && taskObj.StatusId === repairedTarget.Id);
+    const isEligibleDirect = isDirectRepairedEligibleStatus(statusName);
 
     let repairedUnavailableReason = null;
     if (!isCurrentlyRepaired) {
@@ -311,17 +380,24 @@ export class IntraRepository {
         repairedUnavailableReason = 'В системе не найден статус «Починил»';
       } else if (!statusEditable) {
         repairedUnavailableReason = 'У текущего пользователя нет прав на смену статуса';
-      } else if (rights && toStatuses.length > 0 && !targetFromRights) {
+      } else if (rights && toStatuses.length > 0 && !targetFromRights && !isEligibleDirect) {
         repairedUnavailableReason = `Перевод в статус «Починил» недоступен из текущего статуса «${statusName}»`;
       }
     }
 
-    const canSetRepaired = Boolean(!isCurrentlyRepaired && repairedTarget && statusEditable && !(rights && toStatuses.length > 0 && !targetFromRights));
-    const availableTransitions = toStatuses.filter((s) => (
-      s.Id !== taskObj.StatusId &&
-      !String(s.Name || '').toLowerCase().includes('починил') &&
-      String(s.Name || '').trim().length > 0
-    ));
+    const canSetRepaired = Boolean(
+      !isCurrentlyRepaired &&
+      repairedTarget &&
+      statusEditable &&
+      (isEligibleDirect || !(rights && toStatuses.length > 0 && !targetFromRights))
+    );
+    const availableTransitions = prioritizeStatusTransitions(
+      toStatuses.filter((s) => (
+        s.Id !== taskObj.StatusId &&
+        !String(s.Name || '').toLowerCase().includes(REPAIRED_STATUS_KEYWORD) &&
+        String(s.Name || '').trim().length > 0
+      ))
+    );
     const fullStatusObj = repairedTarget ? statusById.get(repairedTarget.Id) : null;
     const isCommentRequiredForRepaired = Boolean(fullStatusObj?.IsCommentRequired);
 
@@ -378,12 +454,16 @@ export class IntraRepository {
     };
   }
 
-  async transitionTicketStatus(taskId, targetStatusId) {
+  async transitionTicketStatus(taskId, targetStatusId, comment = null) {
     if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
+    const statusObj = (this.statusesCache || []).find((s) => s.Id === targetStatusId);
+    const effectiveComment = (comment && String(comment).trim())
+      ? String(comment).trim()
+      : (statusObj?.IsCommentRequired ? 'Перевод статуса инженером' : null);
     const putResp = await this._request(`api/task/${taskId}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ StatusId: targetStatusId, FileTokens: null, Comment: null }),
+      body: JSON.stringify({ StatusId: targetStatusId, FileTokens: null, Comment: effectiveComment }),
       timeoutMs: 25000
     });
     if (!putResp.ok) {
@@ -407,7 +487,7 @@ export class IntraRepository {
     return URL.createObjectURL(blob);
   }
 
-  async _uploadFilesAndPutTask({ taskId, newStatusId, commentText, photos }) {
+  async _uploadFilesAndPutTask({ taskId, newStatusId, commentText, photos, availableTransitions = [], currentStatusId = null }) {
     let fileTokens = null;
     if (Array.isArray(photos) && photos.length > 0) {
       const formData = new FormData();
@@ -450,6 +530,25 @@ export class IntraRepository {
     });
 
     if (!putResp.ok) {
+      if (newStatusId != null && [400, 403].includes(putResp.status) && Array.isArray(availableTransitions) && availableTransitions.length > 0) {
+        const prioritized = prioritizeStatusTransitions(availableTransitions);
+        const step = prioritized.find((s) => s.Id !== currentStatusId && isDirectRepairedEligibleStatus(s.Name)) ||
+          prioritized.find((s) => s.Id !== currentStatusId);
+        if (step) {
+          try {
+            await this.transitionTicketStatus(taskId, step.Id);
+            const retryResp = await this._request(`api/task/${taskId}`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+              timeoutMs: 30000
+            });
+            if (retryResp.ok) return;
+          } catch {
+            // Fall through to original error reporting
+          }
+        }
+      }
       const isRecoverable = [408, 429].includes(putResp.status) || putResp.status >= 500;
       let errMsg = `Ошибка обновления заявки (HTTP ${putResp.status})`;
       try {
@@ -529,7 +628,9 @@ export class IntraRepository {
         taskId: detail.id,
         newStatusId,
         commentText: fullComment,
-        photos: preparedPhotos
+        photos: preparedPhotos,
+        availableTransitions: detail.availableTransitions || [],
+        currentStatusId: detail.statusId ?? null
       });
       await StorageService.removeOutboxEntry(this.session.userId, detail.id);
       const moved = this._recordCompletedLocallyIfRepaired(detail, newStatusId);

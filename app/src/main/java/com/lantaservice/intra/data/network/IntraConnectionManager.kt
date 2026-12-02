@@ -18,6 +18,7 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.net.InetAddress
+import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -30,8 +31,10 @@ class VpnBlockedConnectionException(
 /**
  * Multi-path failover helper for IntraService API and web-form email login:
  * - Detects active VPN transports via standard ConnectivityManager APIs
- * - Maintains an optional cellular secondary Network handle for Wi-Fi failover
- * - Retries failed requests across non-VPN networks (Wi-Fi, Cellular) and direct verified IPv4
+ * - Discovers active non-VPN physical networks (Wi-Fi, Ethernet, Cellular) via passive + default callbacks
+ * - Forces Proxy.NO_PROXY on direct/non-VPN paths so local VPN HTTP/SOCKS proxies cannot hijack sockets
+ * - Retries via Path 1 (non-VPN interfaces + verified IPv4), Path 2 (VPN tunnel direct IPv4 without proxy),
+ *   and Path 3 (VPN tunnel system DNS + system proxy) with diagnostic error reporting
  * - Supports IntraService ASP.NET web-form login for resolving email addresses (e.g. name@domain)
  */
 class IntraConnectionManager(
@@ -45,11 +48,37 @@ class IntraConnectionManager(
     private val wifiNetworkRef = AtomicReference<Network?>(null)
     private val cellularNetworkRef = AtomicReference<Network?>(null)
     private val preferredDirectNetworkRef = AtomicReference<Network?>(null)
+    private val discoveredNonVpnNetworks = ConcurrentHashMap<String, Network>()
     private val boundClients = ConcurrentHashMap<String, OkHttpClient>()
 
     init {
+        registerLiveNonVpnDiscovery()
         registerPassiveTransportRequest(NetworkCapabilities.TRANSPORT_WIFI, wifiNetworkRef)
         registerPassiveTransportRequest(NetworkCapabilities.TRANSPORT_CELLULAR, cellularNetworkRef)
+    }
+
+    private fun registerLiveNonVpnDiscovery() {
+        runCatching {
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            connectivityManager.registerNetworkCallback(
+                req,
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        discoveredNonVpnNetworks[network.toString()] = network
+                    }
+
+                    override fun onLost(network: Network) {
+                        val key = network.toString()
+                        discoveredNonVpnNetworks.remove(key)
+                        preferredDirectNetworkRef.compareAndSet(network, null)
+                        boundClients.keys.filter { it.startsWith("$key|") }.forEach { boundClients.remove(it) }
+                    }
+                }
+            )
+        }
     }
 
     private fun registerPassiveTransportRequest(
@@ -67,12 +96,15 @@ class IntraConnectionManager(
                 object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         targetRef.set(network)
+                        discoveredNonVpnNetworks[network.toString()] = network
                     }
 
                     override fun onLost(network: Network) {
+                        val key = network.toString()
                         targetRef.compareAndSet(network, null)
+                        discoveredNonVpnNetworks.remove(key)
                         preferredDirectNetworkRef.compareAndSet(network, null)
-                        boundClients.remove(network.toString())
+                        boundClients.keys.filter { it.startsWith("$key|") }.forEach { boundClients.remove(it) }
                     }
                 }
             )
@@ -96,175 +128,255 @@ class IntraConnectionManager(
 
     fun getNonVpnCandidateNetworks(): List<Network> {
         val candidates = LinkedHashMap<String, Pair<Int, Network>>()
-        val preferred = preferredDirectNetworkRef.get()
-        if (preferred != null) {
-            val caps = runCatching { connectivityManager.getNetworkCapabilities(preferred) }.getOrNull()
-            if (caps != null &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            ) {
-                candidates[preferred.toString()] = 0 to preferred
-            } else {
-                preferredDirectNetworkRef.compareAndSet(preferred, null)
-            }
-        }
-        runCatching {
-            @Suppress("DEPRECATION")
-            connectivityManager.allNetworks.forEach { net ->
-                val caps = connectivityManager.getNetworkCapabilities(net) ?: return@forEach
+
+        fun addCandidateIfValid(net: Network, overridePriority: Int? = null) {
+            val key = net.toString()
+            if (candidates.containsKey(key)) return
+            val caps = runCatching { connectivityManager.getNetworkCapabilities(net) }.getOrNull()
+            if (caps != null) {
                 val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 val notVpn = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
                     !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                if (hasInternet && notVpn && !candidates.containsKey(net.toString())) {
-                    val priority = when {
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 2
-                        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 3
-                        else -> 4
-                    }
-                    candidates[net.toString()] = priority to net
+                if (!hasInternet || !notVpn) return
+                val priority = overridePriority ?: when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 2
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 3
+                    else -> 4
                 }
+                candidates[key] = priority to net
+            } else if (overridePriority != null) {
+                candidates[key] = overridePriority to net
             }
         }
-        wifiNetworkRef.get()?.let { wifiNet ->
-            val key = wifiNet.toString()
-            if (!candidates.containsKey(key)) {
-                candidates[key] = 1 to wifiNet
+
+        val preferred = preferredDirectNetworkRef.get()
+        if (preferred != null) {
+            addCandidateIfValid(preferred, overridePriority = 0)
+            if (!candidates.containsKey(preferred.toString())) {
+                preferredDirectNetworkRef.compareAndSet(preferred, null)
             }
         }
-        cellularNetworkRef.get()?.let { cellNet ->
-            val key = cellNet.toString()
-            if (!candidates.containsKey(key)) {
-                candidates[key] = 3 to cellNet
-            }
+
+        runCatching {
+            @Suppress("DEPRECATION")
+            connectivityManager.allNetworks.forEach { net -> addCandidateIfValid(net) }
         }
+        discoveredNonVpnNetworks.values.forEach { net -> addCandidateIfValid(net) }
+        wifiNetworkRef.get()?.let { addCandidateIfValid(it, overridePriority = 1) }
+        cellularNetworkRef.get()?.let { addCandidateIfValid(it, overridePriority = 3) }
+
         return candidates.values.sortedBy { it.first }.map { it.second }
     }
 
-    private fun getOrCreateBoundClient(network: Network, followRedirects: Boolean): OkHttpClient {
-        val key = "${network}|$followRedirects"
+    private fun getOrCreateBoundClient(
+        network: Network,
+        followRedirects: Boolean,
+        directFixedHost: Boolean
+    ): OkHttpClient {
+        val key = "$network|$followRedirects|$directFixedHost"
         return boundClients.getOrPut(key) {
-            OkHttpClient.Builder()
-                .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
-                .dns(object : Dns {
+            val dnsImpl = if (directFixedHost) {
+                IntraResilientDns.buildDirectFallbackDns(resilientDns)
+            } else {
+                object : Dns {
                     override fun lookup(hostname: String): List<InetAddress> =
                         resilientDns.lookupOnNetwork(hostname, network)
-                })
+                }
+            }
+            OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(6, 3, TimeUnit.MINUTES))
+                .proxy(Proxy.NO_PROXY)
+                .dns(dnsImpl)
                 .socketFactory(network.socketFactory)
                 .protocols(listOf(Protocol.HTTP_1_1))
                 .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.COMPATIBLE_TLS))
                 .followRedirects(followRedirects)
                 .followSslRedirects(followRedirects)
-                .connectTimeout(4, TimeUnit.SECONDS)
+                .connectTimeout(3, TimeUnit.SECONDS)
                 .readTimeout(25, TimeUnit.SECONDS)
                 .writeTimeout(45, TimeUnit.SECONDS)
                 .build()
         }
     }
 
-    /**
-     * When a device VPN is active, proactively tries pooled physical non-VPN interfaces
-     * (Wi-Fi / Cellular) before waiting on a potentially blocked VPN tunnel timeout.
-     */
-    fun tryProactiveNonVpnExecution(
-        request: Request,
-        followRedirects: Boolean = true
-    ): Response? {
-        if (!isVpnActive()) return null
-        val nonVpnNetworks = getNonVpnCandidateNetworks()
-        for (network in nonVpnNetworks) {
-            val client = getOrCreateBoundClient(network, followRedirects)
-            val attempt = runCatching { client.newCall(request).execute() }
-            if (attempt.isSuccess) {
-                val resp = attempt.getOrThrow()
-                if (!isVpnBlockedHttpResponse(resp.code, resp.header("Content-Type"), null, vpnActive = false)) {
-                    preferredDirectNetworkRef.set(network)
-                    return resp
-                }
-                resp.close()
-            }
-            if (request.url.host.equals(IntraResilientDns.FIXED_HOST, ignoreCase = true)) {
-                val directOnNetClient = buildClient(
-                    dns = IntraResilientDns.buildDirectFallbackDns(resilientDns),
-                    network = network,
-                    connectTimeoutSec = 4,
-                    followRedirects = followRedirects
-                )
-                val directAttempt = runCatching {
-                    directOnNetClient.newCall(request.newBuilder().header("Connection", "close").build()).execute()
-                }
-                if (directAttempt.isSuccess) {
-                    preferredDirectNetworkRef.set(network)
-                    return directAttempt.getOrThrow()
-                }
-            }
-        }
-        return null
+    private fun isUsableResponse(resp: Response, vpnActive: Boolean): Boolean {
+        val code = resp.code
+        if (!vpnActive || code !in VPN_SUSPECT_HTTP_CODES) return true
+        val ct = resp.header("Content-Type")
+        val preview = runCatching { resp.peekBody(512).string() }.getOrNull()
+        return !isVpnBlockedHttpResponse(code, ct, preview, vpnActive = true)
     }
 
-    fun executeFailover(
+    private fun executeOnClientCheckingBlock(
+        client: OkHttpClient,
         request: Request,
-        primaryError: IOException,
-        followRedirects: Boolean = true
-    ): Response {
-        var lastError: IOException = primaryError
-
-        val nonVpnNetworks = getNonVpnCandidateNetworks()
-        for (network in nonVpnNetworks) {
-            val client = getOrCreateBoundClient(network, followRedirects)
-            val attempt = runCatching {
-                client.newCall(request.newBuilder().header("Connection", "close").build()).execute()
+        vpnActive: Boolean,
+        closeConnection: Boolean = false
+    ): Result<Response> {
+        val req = if (closeConnection) request.newBuilder().header("Connection", "close").build() else request
+        return runCatching {
+            val resp = client.newCall(req).execute()
+            if (!isUsableResponse(resp, vpnActive)) {
+                val blockedCode = resp.code
+                resp.close()
+                throw IOException("HTTP $blockedCode (VPN/WAF)")
             }
+            resp
+        }
+    }
+
+    private fun executeViaNonVpnInterfaces(
+        request: Request,
+        followRedirects: Boolean,
+        diagnostics: MutableList<String>
+    ): Pair<Response?, IOException?> {
+        var lastError: IOException? = null
+        val isFixedHost = request.url.host.equals(IntraResilientDns.FIXED_HOST, ignoreCase = true)
+        val nonVpnNetworks = getNonVpnCandidateNetworks()
+        if (nonVpnNetworks.isEmpty()) {
+            diagnostics += "no_non_vpn_iface"
+            return null to null
+        }
+
+        for (network in nonVpnNetworks) {
+            // Try direct verified IPv4 first on fixed host: fails in <2ms on EPERM, succeeds in <250ms when allowed
+            val directFirst = isFixedHost
+            val attempt = executeOnClientCheckingBlock(
+                client = getOrCreateBoundClient(network, followRedirects, directFixedHost = directFirst),
+                request = request,
+                vpnActive = false
+            )
             if (attempt.isSuccess) {
                 preferredDirectNetworkRef.set(network)
-                return attempt.getOrThrow()
+                return attempt.getOrThrow() to null
             }
             val err = attempt.exceptionOrNull()
+            val tag = err?.let(::classifyNetworkErrorTag) ?: "err"
+            diagnostics += "direct:$tag"
             if (err is IOException) lastError = err
 
-            if (request.url.host.equals(IntraResilientDns.FIXED_HOST, ignoreCase = true)) {
-                val directOnNetClient = buildClient(
-                    dns = IntraResilientDns.buildDirectFallbackDns(resilientDns),
-                    network = network,
-                    connectTimeoutSec = 4,
-                    followRedirects = followRedirects
+            // If DNS might have rotated IP (not EPERM), try bound-network DNS resolution as secondary attempt
+            if (directFirst && tag != "EPERM") {
+                val dnsAttempt = executeOnClientCheckingBlock(
+                    client = getOrCreateBoundClient(network, followRedirects, directFixedHost = false),
+                    request = request,
+                    vpnActive = false,
+                    closeConnection = true
                 )
-                val directAttempt = runCatching {
-                    directOnNetClient.newCall(request.newBuilder().header("Connection", "close").build()).execute()
-                }
-                if (directAttempt.isSuccess) {
+                if (dnsAttempt.isSuccess) {
                     preferredDirectNetworkRef.set(network)
-                    return directAttempt.getOrThrow()
+                    return dnsAttempt.getOrThrow() to null
                 }
-                val directErr = directAttempt.exceptionOrNull()
-                if (directErr is IOException) lastError = directErr
+                val dnsErr = dnsAttempt.exceptionOrNull()
+                if (dnsErr is IOException) lastError = dnsErr
+            }
+        }
+        return null to lastError
+    }
+
+    /**
+     * Resilient execution path across normal and VPN-active networks:
+     * - When VPN is active:
+     *   Path 1: Non-VPN physical interfaces (Wi-Fi/Cellular) with Proxy.NO_PROXY and verified IPv4
+     *   Path 2: VPN tunnel with Proxy.NO_PROXY and verified public IPv4 (bypasses Fake-IP & broken VPN proxy)
+     *   Path 3: VPN tunnel via system DNS + system proxy (supports Fake-IP / local proxy VPNs)
+     */
+    fun executeWithVpnResilience(
+        request: Request,
+        followRedirects: Boolean = true,
+        primaryProceed: () -> Response
+    ): Response {
+        val isCancelledNow = {
+            Thread.currentThread().isInterrupted
+        }
+        if (!isVpnActive()) {
+            try {
+                return primaryProceed()
+            } catch (io: IOException) {
+                val isCancelled = isCancelledNow() ||
+                    io.message?.contains("Canceled", ignoreCase = true) == true
+                if (isCancelled) throw io
+
+                val diag = mutableListOf<String>()
+                val (ifaceResp, ifaceErr) = executeViaNonVpnInterfaces(request, followRedirects, diag)
+                if (ifaceResp != null) return ifaceResp
+
+                if (request.url.host.equals(IntraResilientDns.FIXED_HOST, ignoreCase = true)) {
+                    val directClient = buildClient(
+                        dns = IntraResilientDns.buildDirectFallbackDns(resilientDns),
+                        network = null,
+                        connectTimeoutSec = 5,
+                        followRedirects = followRedirects,
+                        useSystemProxy = false
+                    )
+                    val directAttempt = executeOnClientCheckingBlock(
+                        directClient,
+                        request,
+                        vpnActive = false,
+                        closeConnection = true
+                    )
+                    if (directAttempt.isSuccess) return directAttempt.getOrThrow()
+                    val directErr = directAttempt.exceptionOrNull()
+                    if (directErr is IOException) throw directErr
+                }
+                throw ifaceErr ?: io
             }
         }
 
-        if (request.url.host.equals(IntraResilientDns.FIXED_HOST, ignoreCase = true)) {
-            val directClient = buildClient(
+        val diagnostics = mutableListOf<String>()
+        var lastError: IOException? = null
+
+        // Path 1: Non-VPN physical interfaces (allowBypass / per-app exclusion / unaffected interface)
+        val (nonVpnResp, nonVpnErr) = executeViaNonVpnInterfaces(request, followRedirects, diagnostics)
+        if (nonVpnResp != null) return nonVpnResp
+        if (nonVpnErr != null) lastError = nonVpnErr
+
+        val isFixedHost = request.url.host.equals(IntraResilientDns.FIXED_HOST, ignoreCase = true)
+
+        // Path 2: Inside VPN tunnel without system proxy, using verified public IPv4 (avoids Fake-IP & dead local HTTP proxy)
+        if (isFixedHost && !isCancelledNow()) {
+            val vpnDirectIpClient = buildClient(
                 dns = IntraResilientDns.buildDirectFallbackDns(resilientDns),
                 network = null,
-                connectTimeoutSec = 5,
-                followRedirects = followRedirects
+                connectTimeoutSec = 10,
+                followRedirects = followRedirects,
+                useSystemProxy = false
             )
-            val directAttempt = runCatching {
-                directClient.newCall(request.newBuilder().header("Connection", "close").build()).execute()
-            }
-            if (directAttempt.isSuccess) return directAttempt.getOrThrow()
-            val err = directAttempt.exceptionOrNull()
-            if (err is IOException) lastError = err
+            val p2 = executeOnClientCheckingBlock(vpnDirectIpClient, request, vpnActive = true, closeConnection = true)
+            if (p2.isSuccess) return p2.getOrThrow()
+            val err2 = p2.exceptionOrNull()
+            diagnostics += "vpn_ip:${err2?.let(::classifyNetworkErrorTag) ?: "err"}"
+            if (err2 is IOException) lastError = err2
         }
 
-        if (isVpnActive()) {
-            throw VpnBlockedConnectionException(
-                "Сервер intra.lantaservice.com не отвечает через активный VPN. " +
-                    "Добавьте IntraService Mobile в исключения VPN или отключите VPN.",
-                lastError
+        // Path 3: Standard VPN tunnel honoring system DNS (including Fake-IP) & system proxy (Clash/Sing-box/etc.)
+        if (!isCancelledNow()) {
+            val vpnSystemClient = buildClient(
+                dns = Dns.SYSTEM,
+                network = null,
+                connectTimeoutSec = 12,
+                followRedirects = followRedirects,
+                useSystemProxy = true
             )
+            val p3 = executeOnClientCheckingBlock(vpnSystemClient, request, vpnActive = true)
+            if (p3.isSuccess) return p3.getOrThrow()
+            val err3 = p3.exceptionOrNull()
+            diagnostics += "vpn_sys:${err3?.let(::classifyNetworkErrorTag) ?: "err"}"
+            if (err3 is IOException) lastError = err3
         }
-        throw lastError
+
+        val hasEperm = diagnostics.any { it.endsWith(":EPERM") }
+        val hintText = if (hasEperm) {
+            "Сервер intra.lantaservice.com недоступен через активный VPN (VPN блокирует прямой доступ к сети). " +
+                "Добавьте IntraService Mobile в исключения VPN или отключите VPN."
+        } else {
+            "Сервер intra.lantaservice.com не отвечает через активный VPN. " +
+                "Добавьте IntraService Mobile или домен intra.lantaservice.com в исключения VPN или отключите VPN."
+        }
+        val reasonSuffix = diagnostics.distinct().take(3).joinToString(", ")
+        val finalMsg = if (reasonSuffix.isNotEmpty()) "$hintText ($reasonSuffix)" else hintText
+        throw VpnBlockedConnectionException(finalMsg, lastError)
     }
 
     /**
@@ -329,21 +441,15 @@ class IntraConnectionManager(
     }
 
     private fun executeWithDirectOrFailover(request: Request, followRedirects: Boolean): Response {
-        tryProactiveNonVpnExecution(request, followRedirects = followRedirects)?.let { return it }
-
         val primaryClient = buildClient(
             dns = resilientDns,
             network = null,
-            connectTimeoutSec = 7,
-            followRedirects = followRedirects
+            connectTimeoutSec = 10,
+            followRedirects = followRedirects,
+            useSystemProxy = true
         )
-        return try {
+        return executeWithVpnResilience(request, followRedirects = followRedirects) {
             primaryClient.newCall(request).execute()
-        } catch (io: IOException) {
-            val isCancelled = Thread.currentThread().isInterrupted ||
-                io.message?.contains("Canceled", ignoreCase = true) == true
-            if (isCancelled) throw io
-            executeFailover(request, io, followRedirects = followRedirects)
         }
     }
 
@@ -351,11 +457,15 @@ class IntraConnectionManager(
         dns: Dns,
         network: Network?,
         connectTimeoutSec: Long,
-        followRedirects: Boolean
+        followRedirects: Boolean,
+        useSystemProxy: Boolean = false
     ): OkHttpClient {
         return OkHttpClient.Builder()
             .dns(dns)
             .apply {
+                if (!useSystemProxy) {
+                    proxy(Proxy.NO_PROXY)
+                }
                 if (network != null) {
                     socketFactory(network.socketFactory)
                 }
@@ -371,6 +481,21 @@ class IntraConnectionManager(
     }
 
     companion object {
+        private val VPN_SUSPECT_HTTP_CODES = setOf(403, 451, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526)
+
+        fun classifyNetworkErrorTag(t: Throwable): String {
+            val msg = t.message.orEmpty()
+            val low = msg.lowercase()
+            return when {
+                low.contains("eperm") || low.contains("operation not permitted") || low.contains("permission denied") -> "EPERM"
+                low.contains("timeout") || t is java.net.SocketTimeoutException -> "TIMEOUT"
+                low.contains("http ") -> msg.take(16)
+                t is java.net.UnknownHostException -> "DNS"
+                t is javax.net.ssl.SSLException -> "TLS"
+                t is java.net.ConnectException -> "CONN"
+                else -> t.javaClass.simpleName.ifBlank { "IO" }
+            }
+        }
         fun isVpnBlockedHttpResponse(
             code: Int,
             contentType: String?,

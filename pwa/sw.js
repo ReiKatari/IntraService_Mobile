@@ -1,10 +1,10 @@
-const CACHE_NAME = 'intra-pwa-2.3.9';
+const CACHE_NAME = 'intra-pwa-2.4.0';
 
 const PRECACHE_URLS = [
   './',
   './index.html',
-  './manifest.webmanifest',
-  './css/app.css',
+  './manifest.webmanifest?v=2.4.0',
+  './css/app.css?v=2.4.0',
   './js/constants.js',
   './js/icons.js',
   './js/formatters.js',
@@ -13,7 +13,7 @@ const PRECACHE_URLS = [
   './js/geo.js',
   './js/api.js',
   './js/cameraAndScan.js',
-  './js/app.js',
+  './js/app.js?v=2.4.0',
   './icons/apple-touch-icon-180.png',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -41,13 +41,35 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+async function networkFirstWithTimeout(req, timeoutMs = 4000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(req, { cache: 'no-cache', signal: controller.signal });
+    clearTimeout(timer);
+    if (resp && resp.ok && resp.type === 'basic') {
+      const clone = resp.clone();
+      caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+    }
+    return resp;
+  } catch {
+    clearTimeout(timer);
+    const cached = await caches.match(req, { ignoreSearch: true });
+    if (cached) return cached;
+    if (req.mode === 'navigate') {
+      return (await caches.match('./index.html', { ignoreSearch: true })) || Response.error();
+    }
+    return Response.error();
+  }
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
 
-  // Never cache live API, geocoders, or external CDNs via cache-first
+  // Never cache live API, geocoders, or external CDNs
   if (
     url.hostname.includes('lantaservice.com') ||
     url.hostname.includes('openstreetmap.org') ||
@@ -58,14 +80,23 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Only handle same-origin app shell assets with cache-first + background refresh
   if (url.origin !== self.location.origin) {
     return;
   }
 
+  const isAppShellCode = req.mode === 'navigate' ||
+    url.pathname.endsWith('/') ||
+    /\.(html|css|js|mjs|webmanifest)$/i.test(url.pathname);
+
+  if (isAppShellCode) {
+    event.respondWith(networkFirstWithTimeout(req, 4000));
+    return;
+  }
+
+  // Static image icons use cache-first with background refresh
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const networkPromise = fetch(req)
+    caches.match(req, { ignoreSearch: true }).then((cached) => {
+      const networkPromise = fetch(req, { cache: 'no-cache' })
         .then((resp) => {
           if (resp && resp.ok && resp.type === 'basic') {
             const clone = resp.clone();
@@ -79,7 +110,7 @@ self.addEventListener('fetch', (event) => {
         event.waitUntil(networkPromise);
         return cached;
       }
-      return networkPromise.then((resp) => resp || caches.match('./index.html'));
+      return networkPromise.then((resp) => resp || caches.match('./index.html', { ignoreSearch: true }));
     })
   );
 });

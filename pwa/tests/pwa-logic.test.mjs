@@ -1,18 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   PhotoDocumentTypeLock,
   TaskSaveValidator,
   buildSubmissionComment,
+  compareSerialWithTicket,
   encodeBasicAuth,
   enrichToStatuses,
   extractFileTokensFromRaw,
   extractTicketAddress,
   findBestRepairedTarget,
   isAllowedListStatusName,
+  isDirectRepairedEligibleStatus,
   isVpnBlockedHttpStatus,
   mergeActiveWithAppCompletedRepaired,
-  parsePaginator
+  parsePaginator,
+  prioritizeStatusTransitions,
+  statusPillVariant
 } from '../js/formatters.js';
 import {
   clusterBoxesIntoRows,
@@ -29,9 +36,10 @@ test('UTF-8 Basic Auth encodes Cyrillic passwords safely', () => {
   assert.equal(decoded, 'инженер:Пароль123');
 });
 
-test('Status whitelist keeps only 3 allowed statuses', () => {
+test('Status whitelist keeps 4 allowed statuses including В работе', () => {
   assert.equal(isAllowedListStatusName('Доведена до СП'), true);
   assert.equal(isAllowedListStatusName('Направлен СИ'), true);
+  assert.equal(isAllowedListStatusName('В работе'), true);
   assert.equal(isAllowedListStatusName('Эскалация Исполнителю'), true);
   assert.equal(isAllowedListStatusName('Починил'), false);
   assert.equal(isAllowedListStatusName('Закрыта'), false);
@@ -171,4 +179,36 @@ test('enrichToStatuses resolves blank names and isVpnBlockedHttpStatus detects W
   assert.equal(isVpnBlockedHttpStatus(503, 'text/html'), true);
   assert.equal(isVpnBlockedHttpStatus(403, 'application/json; charset=utf-8'), false);
   assert.equal(isVpnBlockedHttpStatus(401, 'application/json'), false);
+});
+
+test('2.4.0 workflow eligibility, status prioritization, S/N mismatch check, and SW cache busting', () => {
+  assert.equal(isDirectRepairedEligibleStatus('Направлен СИ'), true);
+  assert.equal(isDirectRepairedEligibleStatus('В работе'), true);
+  assert.equal(isDirectRepairedEligibleStatus('Доведена до СП'), false);
+
+  const ordered = prioritizeStatusTransitions([
+    { Id: 30, Name: 'Приостановлена' },
+    { Id: 12, Name: 'Направлен СИ' },
+    { Id: 22, Name: 'В работе' }
+  ]);
+  assert.deepEqual(ordered.map((x) => x.Name), ['В работе', 'Направлен СИ', 'Приостановлена']);
+
+  assert.equal(statusPillVariant('Починил', true), 'emerald');
+  assert.equal(statusPillVariant('В работе', true), 'red');
+  assert.equal(statusPillVariant('Ожидание запчасти', false), 'amber');
+  assert.equal(statusPillVariant('Направлен СИ', false), 'sky');
+
+  const snMatch = compareSerialWithTicket('E75411G1N65997O', 'МФУ Brother', 'S/N: E75411G1N659970');
+  assert.equal(snMatch.matchesTicket, true);
+  const snMismatch = compareSerialWithTicket('CNG9D4V0G3', 'МФУ Brother', 'S/N: E75411G1N659970');
+  assert.equal(snMismatch.matchesTicket, false);
+  assert.equal(snMismatch.expectedSerial, 'E75411G1N659970');
+
+  const pwaDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
+  const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
+  assert.ok(indexHtml.includes('content="light only"'));
+  assert.ok(indexHtml.includes('?v=2.4.0'));
+  assert.ok(swJs.includes("'intra-pwa-2.4.0'"));
+  assert.ok(swJs.includes("cache: 'no-cache'"));
 });
