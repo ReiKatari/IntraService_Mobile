@@ -364,7 +364,7 @@ struct GeoAddressSnapshot: Codable, Equatable {
     var entrance: String
 
     func formatCoordinates() -> String {
-        String(format: Locale(identifier: "en_US_POSIX"), "%.6f, %.6f", latitude, longitude)
+        String(format: "%.6f, %.6f", locale: Locale(identifier: "en_US_POSIX"), latitude, longitude)
     }
 
     func accuracyQualityLabel() -> String {

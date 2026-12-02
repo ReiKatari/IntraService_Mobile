@@ -329,7 +329,7 @@ final class IntraRepository: ObservableObject {
                 lastError: err.localizedDescription,
                 photos: refs
             )
-            OfflineStore.shared.stageAndSaveOutboxEntry(entry, sourcePhotoURLs: pendingPhotos.map(\.fileURL))
+            _ = OfflineStore.shared.stageAndSaveOutboxEntry(entry, sourcePhotoURLs: pendingPhotos.map(\.fileURL))
             let moved = recordCompletedLocallyIfRepaired(detail: detail, newStatusId: newStatusId, userId: session.userId)
             tickets = mergedCachedTickets(userId: session.userId)
             refreshOutboxState()
