@@ -301,6 +301,11 @@ struct TicketLifetimeEvent: Identifiable, Equatable {
     let removedFiles: [String]
 }
 
+struct AvailableStatusTransition: Identifiable, Equatable, Hashable {
+    let id: Int
+    let name: String
+}
+
 struct TicketDetail: Identifiable, Equatable {
     let id: Int
     let name: String
@@ -328,6 +333,7 @@ struct TicketDetail: Identifiable, Equatable {
     let attachments: [TaskAttachment]
     let history: [TicketLifetimeEvent]
     let addressText: String
+    let availableTransitions: [AvailableStatusTransition]
 }
 
 struct PendingPhoto: Identifiable, Equatable {

@@ -3,6 +3,7 @@ import { MAX_APP_COMPLETED_REPAIRED, MAX_GEO_CACHE_ENTRIES } from './constants.j
 const LS_KEYS = {
   REMEMBERED_CREDS: 'intra_pwa_remembered_creds',
   SESSION: 'intra_pwa_session',
+  AUTH_HINT_PREFIX: 'intra_pwa_auth_hint_',
   LAST_GEO: 'intra_pwa_last_good_geo',
   GEO_CACHE: 'intra_pwa_geo_address_cache',
   TICKET_CACHE_PREFIX: 'intra_pwa_tickets_user_',
@@ -50,6 +51,19 @@ export const StorageService = {
 
   saveSession(session) {
     writeJson(LS_KEYS.SESSION, session);
+  },
+
+  loadAuthHint(rawLogin) {
+    const clean = String(rawLogin || '').trim().toLowerCase();
+    if (!clean) return null;
+    return readJson(`${LS_KEYS.AUTH_HINT_PREFIX}${clean}`, null);
+  },
+
+  saveAuthHint(rawLogin, effectiveLogin) {
+    const clean = String(rawLogin || '').trim().toLowerCase();
+    const eff = String(effectiveLogin || '').trim();
+    if (!clean || !eff || clean === eff.toLowerCase()) return;
+    writeJson(`${LS_KEYS.AUTH_HINT_PREFIX}${clean}`, eff);
   },
 
   clearSession() {

@@ -19,7 +19,7 @@ on:
           - adhoc
           - appstore
       attach_to_release:
-        description: 'Attach .ipa to existing GitHub release v2.3.8'
+        description: 'Attach .ipa to existing GitHub release v2.3.9'
         required: false
         default: true
         type: boolean
@@ -35,8 +35,8 @@ jobs:
   build-ipa:
     runs-on: macos-15
     env:
-      APP_VERSION: '2.3.8'
-      IPA_NAME: 'IntraService-Mobile-iOS-2.3.8.ipa'
+      APP_VERSION: '2.3.9'
+      IPA_NAME: 'IntraService-Mobile-iOS-2.3.9.ipa'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -180,11 +180,11 @@ jobs:
       - name: Upload .ipa workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: IntraService-Mobile-iOS-2.3.8
+          name: IntraService-Mobile-iOS-2.3.9
           path: ${{ env.IPA_NAME }}
           if-no-files-found: error
 
-      - name: Attach .ipa to GitHub Release v2.3.8
+      - name: Attach .ipa to GitHub Release v2.3.9
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.attach_to_release }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

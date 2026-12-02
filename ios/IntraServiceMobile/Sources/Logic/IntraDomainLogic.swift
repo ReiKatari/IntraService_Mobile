@@ -124,6 +124,28 @@ enum IntraDomainLogic {
         })
     }
 
+    static func enrichToStatuses(_ toStatuses: [TaskStatusSimpleViewDto], statusById: [Int: TaskStatusDto]) -> [(id: Int, name: String)] {
+        toStatuses.map { item in
+            let explicitName = (item.Name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !explicitName.isEmpty {
+                return (item.Id, explicitName)
+            }
+            let catName = (statusById[item.Id]?.Name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (item.Id, catName)
+        }
+    }
+
+    static func isVpnBlockedHttpResponse(statusCode: Int, contentType: String?, vpnActive: Bool) -> Bool {
+        guard vpnActive else { return false }
+        if [451, 502, 503, 504].contains(statusCode) || (520...526).contains(statusCode) {
+            return true
+        }
+        if statusCode == 403, let ct = contentType?.lowercased(), ct.contains("text/html") {
+            return true
+        }
+        return false
+    }
+
     static func buildBasicAuthHeader(login: String, password: String) -> String {
         let data = Data("\(login):\(password)".utf8)
         return "Basic \(data.base64EncodedString())"

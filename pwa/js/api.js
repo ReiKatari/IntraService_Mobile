@@ -4,6 +4,7 @@ import {
   buildOnlinePhotoName,
   buildSubmissionComment,
   encodeBasicAuth,
+  enrichToStatuses,
   extractFileTokensFromRaw,
   extractRawTaskAddress,
   extractTicketAddress,
@@ -12,6 +13,7 @@ import {
   formatLocalDateTime,
   isAllowedListStatusName,
   isOverdueDate,
+  isVpnBlockedHttpStatus,
   mergeActiveWithAppCompletedRepaired,
   parseAttachments,
   parseLifetimeEvent,
@@ -22,11 +24,12 @@ import { reverseGeocodeSnapshot } from './geo.js';
 import { StorageService } from './storage.js';
 
 export class IntraApiError extends Error {
-  constructor(message, { status = 0, isNetwork = false, isUnauthorized = false } = {}) {
+  constructor(message, { status = 0, isNetwork = false, isUnauthorized = false, isVpnSuspected = false } = {}) {
     super(message);
     this.status = status;
     this.isNetwork = isNetwork;
     this.isUnauthorized = isUnauthorized;
+    this.isVpnSuspected = isVpnSuspected;
   }
 }
 
@@ -54,34 +57,62 @@ export class IntraRepository {
     };
   }
 
-  async _request(path, { method = 'GET', explicitAuth = null, body = null, headers = {}, timeoutMs = 20000 } = {}) {
+  async _request(path, { method = 'GET', explicitAuth = null, body = null, headers = {}, timeoutMs = 10000 } = {}) {
     const url = `${FIXED_BASE_URL}/${path.replace(/^\/+/, '')}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const resp = await fetch(url, {
-        method,
-        mode: 'cors',
-        credentials: 'omit',
-        headers: this._headers(explicitAuth, headers),
-        body,
-        signal: controller.signal
-      });
-      if (resp.status === 401 && !explicitAuth && this.session) {
-        this.logoutImmediate();
-        if (this.onUnauthorized) this.onUnauthorized();
-        throw new IntraApiError('Сессия истекла (401). Войдите повторно.', { status: 401, isUnauthorized: true });
+    const canRetry = !(body instanceof FormData);
+    const maxAttempts = canRetry ? 2 : 1;
+    let lastErr = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const controller = new AbortController();
+      const attemptTimeout = attempt === 1 ? timeoutMs : Math.max(timeoutMs, 14000);
+      const timer = setTimeout(() => controller.abort(), attemptTimeout);
+      try {
+        const resp = await fetch(url, {
+          method,
+          mode: 'cors',
+          credentials: 'omit',
+          cache: 'no-store',
+          headers: this._headers(explicitAuth, headers),
+          body,
+          signal: controller.signal
+        });
+        if (resp.status === 401 && !explicitAuth && this.session) {
+          this.logoutImmediate();
+          if (this.onUnauthorized) this.onUnauthorized();
+          throw new IntraApiError('Сессия истекла (401). Войдите повторно.', { status: 401, isUnauthorized: true });
+        }
+        const ct = resp.headers.get('Content-Type') || '';
+        if (isVpnBlockedHttpStatus(resp.status, ct)) {
+          if (attempt < maxAttempts) continue;
+          throw new IntraApiError(
+            `Сервер ${FIXED_BASE_URL} заблокирован или недоступен (HTTP ${resp.status}). Проверьте VPN (добавьте intra.lantaservice.com в исключения).`,
+            { status: resp.status, isNetwork: true, isVpnSuspected: true }
+          );
+        }
+        return resp;
+      } catch (err) {
+        if (err instanceof IntraApiError) {
+          lastErr = err;
+          if (!err.isNetwork || attempt >= maxAttempts) throw err;
+          continue;
+        }
+        if (attempt < maxAttempts && navigator.onLine !== false) {
+          lastErr = err;
+          continue;
+        }
+        if (navigator.onLine === false) {
+          throw new IntraApiError('Нет подключения к интернету', { isNetwork: true });
+        }
+        throw new IntraApiError(
+          'Сервер intra.lantaservice.com не отвечает. Если включён VPN, добавьте домен intra.lantaservice.com в исключения VPN или временно отключите VPN.',
+          { isNetwork: true, isVpnSuspected: true }
+        );
+      } finally {
+        clearTimeout(timer);
       }
-      return resp;
-    } catch (err) {
-      if (err instanceof IntraApiError) throw err;
-      const msg = navigator.onLine === false
-        ? 'Нет подключения к интернету'
-        : 'Сервер IntraService недоступен или блокирует соединение';
-      throw new IntraApiError(msg, { isNetwork: true });
-    } finally {
-      clearTimeout(timer);
     }
+    throw lastErr || new IntraApiError('Ошибка сети', { isNetwork: true });
   }
 
   async login(rawLogin, password, rememberMe = true) {
@@ -90,17 +121,22 @@ export class IntraRepository {
       throw new IntraApiError('Укажите логин или E-mail и пароль');
     }
 
-    const candidates = [cleanLogin];
+    const candidates = [];
+    const hinted = StorageService.loadAuthHint(cleanLogin);
+    if (hinted && hinted !== cleanLogin) {
+      candidates.push({ login: hinted, isEmailFallback: false });
+    }
+    candidates.push({ login: cleanLogin, isEmailFallback: false });
     if (cleanLogin.includes('@')) {
       const localPart = cleanLogin.split('@')[0].trim();
-      if (localPart && !candidates.includes(localPart)) {
-        candidates.push(localPart);
+      if (localPart && !candidates.some((c) => c.login === localPart)) {
+        candidates.push({ login: localPart, isEmailFallback: true });
       }
     }
 
     let lastStatus = 0;
-    for (let i = 0; i < candidates.length; i += 1) {
-      const candidate = candidates[i];
+    for (const candidateObj of candidates) {
+      const candidate = candidateObj.login;
       const auth = encodeBasicAuth(candidate, password);
       const resp = await this._request('api/user?getcurrentuserinfo=true', { explicitAuth: auth });
       lastStatus = resp.status;
@@ -109,10 +145,11 @@ export class IntraRepository {
         if (user.IsArchive) {
           throw new IntraApiError('Учётная запись заблокирована (архивная)');
         }
-        if (i > 0 && user.Email && user.Email.trim().toLowerCase() !== cleanLogin.toLowerCase()) {
+        if (candidateObj.isEmailFallback && user.Email && user.Email.trim().toLowerCase() !== cleanLogin.toLowerCase()) {
           throw new IntraApiError('Неверный логин или пароль', { status: 401 });
         }
         const effectiveLogin = (user.Login && String(user.Login).trim()) ? String(user.Login).trim() : candidate;
+        StorageService.saveAuthHint(cleanLogin, effectiveLogin);
         const session = {
           userId: user.Id,
           login: effectiveLogin,
@@ -253,11 +290,12 @@ export class IntraRepository {
 
     const statusById = new Map(statuses.map((s) => [s.Id, s]));
     const rights = rawDetail?.UserTaskRights || null;
-    const toStatuses = Array.isArray(rights?.ToStatuses) ? rights.ToStatuses : [];
+    const rawToStatuses = Array.isArray(rights?.ToStatuses) ? rights.ToStatuses : [];
+    const toStatuses = enrichToStatuses(rawToStatuses, statusById);
 
-    const repairedTarget = toStatuses.length > 0
-      ? findBestRepairedTarget(toStatuses)
-      : findBestRepairedTarget(statuses);
+    const targetFromRights = toStatuses.length > 0 ? findBestRepairedTarget(toStatuses) : null;
+    const targetFromCatalog = findBestRepairedTarget(statuses);
+    const repairedTarget = targetFromRights || targetFromCatalog;
 
     const statusEditable = rights ? (Number(rights.Status || 0) & 1) !== 0 : true;
     const canAttachFiles = rights ? (Number(rights.Files || 0) & 1) !== 0 : true;
@@ -268,13 +306,22 @@ export class IntraRepository {
     const isCurrentlyRepaired = statusName.toLowerCase().includes('починил');
 
     let repairedUnavailableReason = null;
-    if (!statusEditable) {
-      repairedUnavailableReason = 'Нет прав на изменение статуса';
-    } else if (!repairedTarget && !isCurrentlyRepaired) {
-      repairedUnavailableReason = `Статус «${REPAIRED_STATUS_NAME}» недоступен из текущего статуса`;
+    if (!isCurrentlyRepaired) {
+      if (!repairedTarget) {
+        repairedUnavailableReason = 'В системе не найден статус «Починил»';
+      } else if (!statusEditable) {
+        repairedUnavailableReason = 'У текущего пользователя нет прав на смену статуса';
+      } else if (rights && toStatuses.length > 0 && !targetFromRights) {
+        repairedUnavailableReason = `Перевод в статус «Починил» недоступен из текущего статуса «${statusName}»`;
+      }
     }
 
-    const canSetRepaired = Boolean(statusEditable && !isCurrentlyRepaired && repairedTarget != null);
+    const canSetRepaired = Boolean(!isCurrentlyRepaired && repairedTarget && statusEditable && !(rights && toStatuses.length > 0 && !targetFromRights));
+    const availableTransitions = toStatuses.filter((s) => (
+      s.Id !== taskObj.StatusId &&
+      !String(s.Name || '').toLowerCase().includes('починил') &&
+      String(s.Name || '').trim().length > 0
+    ));
     const fullStatusObj = repairedTarget ? statusById.get(repairedTarget.Id) : null;
     const isCommentRequiredForRepaired = Boolean(fullStatusObj?.IsCommentRequired);
 
@@ -326,8 +373,27 @@ export class IntraRepository {
       canComment,
       attachments: parseAttachments(taskObj),
       history,
-      addressText
+      addressText,
+      availableTransitions
     };
+  }
+
+  async transitionTicketStatus(taskId, targetStatusId) {
+    if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
+    const putResp = await this._request(`api/task/${taskId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ StatusId: targetStatusId, FileTokens: null, Comment: null }),
+      timeoutMs: 25000
+    });
+    if (!putResp.ok) {
+      let errMsg = `Не удалось сменить статус (HTTP ${putResp.status})`;
+      try {
+        const errJson = await putResp.json();
+        if (errJson?.Message) errMsg = errJson.Message;
+      } catch {}
+      throw new IntraApiError(errMsg, { status: putResp.status });
+    }
   }
 
   async fetchAttachmentBlobUrl(fileId) {

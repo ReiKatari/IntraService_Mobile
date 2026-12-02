@@ -2089,4 +2089,68 @@ class IntraLogicTest {
         assertEquals(1, uiState.countWithoutRepaired)
         assertEquals(2, uiState.countHadRepaired)
     }
+
+    @Test
+    fun vpnBlockedHttpResponseDetectsHtml403And5xxOnlyUnderVpn() {
+        assertTrue(
+            IntraConnectionManager.isVpnBlockedHttpResponse(
+                code = 403,
+                contentType = "text/html; charset=utf-8",
+                bodyPreview = "<html><body>Cloudflare Access Denied</body></html>",
+                vpnActive = true
+            )
+        )
+        assertTrue(
+            IntraConnectionManager.isVpnBlockedHttpResponse(
+                code = 502,
+                contentType = "text/html",
+                bodyPreview = null,
+                vpnActive = true
+            )
+        )
+        assertFalse(
+            IntraConnectionManager.isVpnBlockedHttpResponse(
+                code = 403,
+                contentType = "application/json; charset=utf-8",
+                bodyPreview = "{\"Message\":\"Forbidden\"}",
+                vpnActive = true
+            )
+        )
+        assertFalse(
+            IntraConnectionManager.isVpnBlockedHttpResponse(
+                code = 502,
+                contentType = "text/html",
+                bodyPreview = null,
+                vpnActive = false
+            )
+        )
+    }
+
+    @Test
+    fun enrichToStatusesResolvesBlankNamesFromCatalogForRepairedMatching() {
+        val catalog = mapOf(
+            21 to TaskStatusDto(id = 21, name = "Починил"),
+            22 to TaskStatusDto(id = 22, name = "В работе")
+        )
+        val enriched = IntraRepository.enrichToStatuses(
+            listOf(
+                TaskStatusSimpleViewDto(id = 22, name = ""),
+                TaskStatusSimpleViewDto(id = 21, name = "")
+            ),
+            catalog
+        )
+        assertEquals("В работе", enriched[0].name)
+        assertEquals("Починил", enriched[1].name)
+        assertEquals(21, IntraRepository.findBestRepairedTarget(enriched)?.id)
+    }
+
+    @Test
+    fun taskDetailUiStateDefaultsInfoStatusDocsExpandedAndHistoryGeoCollapsed() {
+        val state = com.lantaservice.intra.ui.detail.TaskDetailUiState(taskId = 123)
+        assertTrue(state.isInfoExpanded)
+        assertTrue(state.isStatusExpanded)
+        assertTrue(state.isDocsExpanded)
+        assertFalse(state.isHistoryExpanded)
+        assertFalse(state.isGeoExpanded)
+    }
 }

@@ -11,6 +11,7 @@ struct LoginView: View {
     @State private var showPassword: Bool = false
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
+    @State private var showVpnHint: Bool = false
 
     var body: some View {
         ScrollView {
@@ -128,13 +129,31 @@ struct LoginView: View {
                     }
 
                     if let errorMessage {
-                        Text(errorMessage)
-                            .font(.footnote.weight(.medium))
-                            .foregroundColor(IntraColors.errorRed)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(IntraColors.errorTint)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(errorMessage)
+                                .font(.footnote.weight(.medium))
+                                .foregroundColor(IntraColors.errorRed)
+                            if showVpnHint {
+                                HStack(spacing: 8) {
+                                    Button("Скопировать домен") {
+                                        UIPasteboard.general.string = IntraConfig.serverDisplayHost
+                                    }
+                                    .font(.caption.bold())
+                                    .buttonStyle(.bordered)
+                                    Button("Настройки iPhone") {
+                                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                                            UIApplication.shared.open(url)
+                                        }
+                                    }
+                                    .font(.caption.bold())
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(IntraColors.errorTint)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
 
                     Button {
@@ -178,6 +197,7 @@ struct LoginView: View {
     private func submitLogin() {
         isLoading = true
         errorMessage = nil
+        showVpnHint = false
         Task {
             do {
                 _ = try await repository.login(rawLogin: login, password: password, rememberMe: rememberMe)
@@ -186,6 +206,7 @@ struct LoginView: View {
                 await MainActor.run {
                     isLoading = false
                     errorMessage = error.localizedDescription
+                    showVpnHint = (error as? IntraApiError)?.isVpnBlocked == true
                 }
             }
         }

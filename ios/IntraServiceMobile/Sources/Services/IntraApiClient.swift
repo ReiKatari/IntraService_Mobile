@@ -1,8 +1,11 @@
+import CFNetwork
+import Darwin
 import Foundation
 import UIKit
 
 enum IntraApiError: LocalizedError {
     case unauthorized(String)
+    case vpnBlocked(String)
     case http(Int, String)
     case network(String)
     case invalidPayload(String)
@@ -10,6 +13,7 @@ enum IntraApiError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .unauthorized(let msg),
+             .vpnBlocked(let msg),
              .http(_, let msg),
              .network(let msg),
              .invalidPayload(let msg):
@@ -17,12 +21,48 @@ enum IntraApiError: LocalizedError {
         }
     }
 
+    var isVpnBlocked: Bool {
+        if case .vpnBlocked = self { return true }
+        return false
+    }
+
     var isRecoverableOffline: Bool {
         switch self {
-        case .network: return true
+        case .network, .vpnBlocked: return true
         case .http(let code, _): return code == 408 || code == 429 || code >= 500
         default: return false
         }
+    }
+}
+
+enum VpnNetworkDetector {
+    static func isVpnActive() -> Bool {
+        if let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any],
+           let scoped = settings["__SCOPED__"] as? [String: Any] {
+            for key in scoped.keys {
+                let low = key.lowercased()
+                if low.hasPrefix("utun") || low.hasPrefix("ipsec") || low.hasPrefix("ppp") || low.hasPrefix("tun") || low.hasPrefix("tap") {
+                    return true
+                }
+            }
+        }
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return false }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUpAndRunning = (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)
+            if isUpAndRunning, let cName = current.pointee.ifa_name {
+                let name = String(cString: cName).lowercased()
+                if name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("ppp") || name.hasPrefix("tun") || name.hasPrefix("tap") {
+                    return true
+                }
+            }
+            ptr = current.pointee.ifa_next
+        }
+        return false
     }
 }
 
@@ -40,6 +80,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
 
 final class IntraApiClient {
     private let session: URLSession
+    private let directSession: URLSession
     private let noRedirectSession: URLSession
     private let baseURL = URL(string: IntraConfig.fixedBaseURL)!
     private let decoder = JSONDecoder()
@@ -49,14 +90,24 @@ final class IntraApiClient {
 
     init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 60
+        cfg.timeoutIntervalForRequest = 14
+        cfg.timeoutIntervalForResource = 45
         cfg.httpShouldSetCookies = false
         self.session = URLSession(configuration: cfg)
 
+        // Direct no-proxy session bypasses HTTP/SOCKS VPN proxy apps on iOS automatically
+        let directCfg = URLSessionConfiguration.ephemeral
+        directCfg.timeoutIntervalForRequest = 10
+        directCfg.timeoutIntervalForResource = 40
+        directCfg.httpShouldSetCookies = false
+        directCfg.waitsForConnectivity = false
+        directCfg.connectionProxyDictionary = [:]
+        self.directSession = URLSession(configuration: directCfg)
+
         let nrCfg = URLSessionConfiguration.ephemeral
-        nrCfg.timeoutIntervalForRequest = 15
+        nrCfg.timeoutIntervalForRequest = 12
         nrCfg.httpShouldSetCookies = false
+        nrCfg.connectionProxyDictionary = [:]
         self.noRedirectSession = URLSession(configuration: nrCfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
 
@@ -102,22 +153,44 @@ final class IntraApiClient {
     }
 
     private func perform(_ req: URLRequest, allowUnauthorizedCallback: Bool = true) async throws -> (Data, HTTPURLResponse) {
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: req)
-        } catch {
-            throw IntraApiError.network(error.localizedDescription)
-        }
-        guard let http = response as? HTTPURLResponse else {
-            throw IntraApiError.network("Некорректный ответ сервера")
-        }
-        if http.statusCode == 401 && allowUnauthorizedCallback && currentCredentials != nil {
-            DispatchQueue.main.async { [weak self] in
-                self?.onUnauthorized?()
+        let vpnActive = VpnNetworkDetector.isVpnActive()
+        let sessionsToTry: [URLSession] = vpnActive ? [directSession, session] : [session, directSession]
+        var lastError: Error?
+        var blockedHttpCode: Int?
+
+        for activeSession in sessionsToTry {
+            do {
+                let (data, response) = try await activeSession.data(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    lastError = IntraApiError.network("Некорректный ответ сервера")
+                    continue
+                }
+                if http.statusCode == 401 && allowUnauthorizedCallback && currentCredentials != nil {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onUnauthorized?()
+                    }
+                    throw IntraApiError.unauthorized("Сессия истекла (401). Войдите заново.")
+                }
+                let ct = http.value(forHTTPHeaderField: "Content-Type")
+                if IntraDomainLogic.isVpnBlockedHttpResponse(statusCode: http.statusCode, contentType: ct, vpnActive: vpnActive) {
+                    blockedHttpCode = http.statusCode
+                    continue
+                }
+                return (data, http)
+            } catch let apiErr as IntraApiError {
+                throw apiErr
+            } catch {
+                lastError = error
             }
-            throw IntraApiError.unauthorized("Сессия истекла (401). Войдите заново.")
         }
-        return (data, http)
+
+        if vpnActive {
+            let codeSuffix = blockedHttpCode.map { " (HTTP \($0))" } ?? ""
+            throw IntraApiError.vpnBlocked(
+                "Сервер intra.lantaservice.com не отвечает через активный VPN\(codeSuffix). Добавьте домен intra.lantaservice.com в исключения VPN или отключите VPN."
+            )
+        }
+        throw IntraApiError.network(lastError?.localizedDescription ?? "Некорректный ответ сервера")
     }
 
     func login(rawLogin: String, password: String) async throws -> UserSession {
@@ -126,13 +199,23 @@ final class IntraApiClient {
             throw IntraApiError.unauthorized("Укажите логин или E-mail и пароль")
         }
 
-        var candidates = [cleanLogin]
-        if cleanLogin.contains("@"), let local = cleanLogin.split(separator: "@").first.map({ String($0).trimmingCharacters(in: .whitespaces) }), !local.isEmpty {
-            if !candidates.contains(local) { candidates.append(local) }
+        let hintKey = "intra_auth_hint_\(cleanLogin.lowercased())"
+        var candidates: [(login: String, isEmailFallback: Bool)] = []
+        if let hinted = UserDefaults.standard.string(forKey: hintKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hinted.isEmpty, hinted.caseInsensitiveCompare(cleanLogin) != .orderedSame {
+            candidates.append((hinted, false))
+        }
+        candidates.append((cleanLogin, false))
+        if cleanLogin.contains("@"),
+           let local = cleanLogin.split(separator: "@").first.map({ String($0).trimmingCharacters(in: .whitespaces) }),
+           !local.isEmpty,
+           !candidates.contains(where: { $0.login == local }) {
+            candidates.append((local, true))
         }
 
         var lastCode = 0
-        for (idx, candidate) in candidates.enumerated() {
+        for item in candidates {
+            let candidate = item.login
             let auth = IntraDomainLogic.buildBasicAuthHeader(login: candidate, password: password)
             let req = try buildRequest(path: "api/user?getcurrentuserinfo=true", explicitAuth: auth)
             let (data, http) = try await perform(req, allowUnauthorizedCallback: false)
@@ -141,12 +224,15 @@ final class IntraApiClient {
                 if user.IsArchive == true {
                     throw IntraApiError.unauthorized("Учётная запись заблокирована (архивная)")
                 }
-                if idx > 0, let mail = user.Email, !mail.isEmpty, mail.caseInsensitiveCompare(cleanLogin) != .orderedSame {
+                if item.isEmailFallback, let mail = user.Email, !mail.isEmpty, mail.caseInsensitiveCompare(cleanLogin) != .orderedSame {
                     throw IntraApiError.unauthorized("Неверный логин или пароль")
                 }
                 let effectiveLogin = (user.Login?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                     ? user.Login!.trimmingCharacters(in: .whitespacesAndNewlines)
                     : candidate
+                if effectiveLogin.caseInsensitiveCompare(cleanLogin) != .orderedSame {
+                    UserDefaults.standard.set(effectiveLogin, forKey: hintKey)
+                }
                 return UserSession(
                     baseUrl: IntraConfig.fixedBaseURL,
                     login: effectiveLogin,

@@ -154,7 +154,8 @@ class IntraResilientDns(context: Context) : Dns {
 
         val dohUrls = listOf(
             "https://8.8.8.8/resolve?name=$hostname&type=A",
-            "https://1.1.1.1/dns-query?name=$hostname&type=A"
+            "https://1.1.1.1/dns-query?name=$hostname&type=A",
+            "https://9.9.9.9:5053/dns-query?name=$hostname&type=A"
         )
         for (url in dohUrls) {
             val ips = runCatching {
@@ -203,8 +204,19 @@ class IntraResilientDns(context: Context) : Dns {
 
         private val PUBLIC_DNS_IPV4 = listOf(
             "77.88.8.8",
+            "1.1.1.1",
             "8.8.8.8"
         )
+
+        fun buildDirectFallbackDns(fallbackDns: Dns): Dns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                return if (hostname.equals(FIXED_HOST, ignoreCase = true)) {
+                    listOf(InetAddress.getByAddress(hostname, VERIFIED_FALLBACK_IPV4))
+                } else {
+                    fallbackDns.lookup(hostname)
+                }
+            }
+        }
 
         private val dohJson = Json { ignoreUnknownKeys = true }
 

@@ -24,8 +24,13 @@ struct TaskDetailView: View {
     @State private var serialNumber = ""
     @State private var geoSnapshot: GeoAddressSnapshot?
 
+    @State private var isInfoExpanded = true
+    @State private var isStatusExpanded = true
+    @State private var isDocsExpanded = true
     @State private var isHistoryExpanded = false
     @State private var isGeoExpanded = false
+    @State private var isTransitioningStatus = false
+    @State private var pendingTransitionTarget: AvailableStatusTransition?
     @State private var isSaving = false
     @State private var actionError: String?
 
@@ -192,6 +197,24 @@ struct TaskDetailView: View {
             }
             Button("Отмена", role: .cancel) {}
         }
+        .alert(
+            "Перевести статус?",
+            isPresented: Binding(
+                get: { pendingTransitionTarget != nil },
+                set: { presented in if !presented { pendingTransitionTarget = nil } }
+            ),
+            presenting: pendingTransitionTarget
+        ) { target in
+            Button("Перевести в «\(target.name)»") {
+                pendingTransitionTarget = nil
+                transitionToStatus(target)
+            }
+            Button("Отмена", role: .cancel) {
+                pendingTransitionTarget = nil
+            }
+        } message: { target in
+            Text("Заявка будет переведена в статус «\(target.name)», после чего станет доступен статус «Починил».")
+        }
     }
 
     private var topBar: some View {
@@ -277,42 +300,60 @@ struct TaskDetailView: View {
     }
 
     private func ticketInfoCard(_ d: TicketDetail) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                IntraPill(text: d.statusName)
-                if !d.priorityName.isEmpty {
-                    IntraPill(text: d.priorityName, fg: IntraColors.textSecondary, bg: IntraColors.backgroundIce)
-                }
-            }
-            Text(d.name).font(.headline).foregroundColor(IntraColors.textPrimary)
-            if !d.description.isEmpty {
-                Text(d.description).font(.subheadline).foregroundColor(IntraColors.textSecondary)
-            }
-            Divider()
-            if !d.addressText.isEmpty {
-                HStack(alignment: .center) {
-                    Text("Адрес").font(.caption).foregroundColor(IntraColors.textTertiary)
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                isInfoExpanded.toggle()
+            } label: {
+                HStack {
+                    Image(systemName: "info.circle.fill").foregroundColor(IntraColors.brandPrimary)
+                    Text(isInfoExpanded ? "Информация о заявке" : d.name)
+                        .font(.headline)
+                        .foregroundColor(IntraColors.textPrimary)
+                        .lineLimit(1)
                     Spacer()
-                    Text(d.addressText).font(.caption.weight(.semibold)).multilineTextAlignment(.trailing)
-                    Button("На карте") {
-                        let enc = d.addressText.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
-                        if let url = URL(string: "http://maps.apple.com/?q=\(enc)") {
-                            UIApplication.shared.open(url)
-                        }
-                    }
-                    .font(.caption.bold())
-                    .buttonStyle(.bordered)
+                    Image(systemName: isInfoExpanded ? "chevron.up" : "chevron.down")
+                        .foregroundColor(IntraColors.textSecondary)
                 }
             }
-            kvRow("Сервис", d.serviceName)
-            kvRow("Заявитель", d.creatorName)
-            if let phone = d.creatorPhone, !phone.isEmpty {
-                kvRow("Телефон", phone)
+            .buttonStyle(.plain)
+
+            if isInfoExpanded {
+                HStack {
+                    IntraPill(text: d.statusName)
+                    if !d.priorityName.isEmpty {
+                        IntraPill(text: d.priorityName, fg: IntraColors.textSecondary, bg: IntraColors.backgroundIce)
+                    }
+                }
+                Text(d.name).font(.headline).foregroundColor(IntraColors.textPrimary)
+                if !d.description.isEmpty {
+                    Text(d.description).font(.subheadline).foregroundColor(IntraColors.textSecondary)
+                }
+                Divider()
+                if !d.addressText.isEmpty {
+                    HStack(alignment: .center) {
+                        Text("Адрес").font(.caption).foregroundColor(IntraColors.textTertiary)
+                        Spacer()
+                        Text(d.addressText).font(.caption.weight(.semibold)).multilineTextAlignment(.trailing)
+                        Button("На карте") {
+                            let enc = d.addressText.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+                            if let url = URL(string: "http://maps.apple.com/?q=\(enc)") {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                        .font(.caption.bold())
+                        .buttonStyle(.bordered)
+                    }
+                }
+                kvRow("Сервис", d.serviceName)
+                kvRow("Заявитель", d.creatorName)
+                if let phone = d.creatorPhone, !phone.isEmpty {
+                    kvRow("Телефон", phone)
+                }
+                kvRow("Создана", d.createdText)
+                kvRow("Изменена", d.changedText)
+                kvRow("Срок", d.deadlineText, highlightRed: d.isOverdue)
+                kvRow("Исполнители", d.executors)
             }
-            kvRow("Создана", d.createdText)
-            kvRow("Изменена", d.changedText)
-            kvRow("Срок", d.deadlineText, highlightRed: d.isOverdue)
-            kvRow("Исполнители", d.executors)
         }
         .intraCard(borderColor: d.isOverdue ? IntraColors.errorRed.opacity(0.6) : IntraColors.subtleBorder)
     }
@@ -333,62 +374,92 @@ struct TaskDetailView: View {
 
     private func quickRepairedStatusCard(_ d: TicketDetail) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Выполнение и статус").font(.headline)
+            Button {
+                isStatusExpanded.toggle()
+            } label: {
+                HStack {
+                    Image(systemName: "wrench.and.screwdriver.fill").foregroundColor(IntraColors.brandPrimary)
+                    Text("Выполнение и статус").font(.headline).foregroundColor(IntraColors.textPrimary)
+                    Spacer()
+                    Image(systemName: isStatusExpanded ? "chevron.up" : "chevron.down")
+                        .foregroundColor(IntraColors.textSecondary)
+                }
+            }
+            .buttonStyle(.plain)
 
-            if d.isCurrentlyRepaired {
-                Text("Статус «\(d.repairedStatusName)» уже установлен")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundColor(IntraColors.emeraldDeep)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(IntraColors.emeraldTint)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
-            } else if d.canSetRepaired {
-                Button {
-                    markAsRepaired.toggle()
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(markAsRepaired ? "Выбран статус: \(d.repairedStatusName)" : "Поставить статус «\(d.repairedStatusName)»")
-                                .font(.subheadline.bold())
-                            Text(markAsRepaired ? "После сохранения заявка перейдёт на вкладку «Выполнено»" : "Нажмите, чтобы отметить работу выполненной")
-                                .font(.caption)
-                                .opacity(0.88)
+            if isStatusExpanded {
+                if d.isCurrentlyRepaired {
+                    Text("Статус «\(d.repairedStatusName)» уже установлен")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(IntraColors.emeraldDeep)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(IntraColors.emeraldTint)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                } else if d.canSetRepaired {
+                    Button {
+                        markAsRepaired.toggle()
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(markAsRepaired ? "Выбран статус: \(d.repairedStatusName)" : "Поставить статус «\(d.repairedStatusName)»")
+                                    .font(.subheadline.bold())
+                                Text(markAsRepaired ? "После сохранения заявка перейдёт на вкладку «Выполнено»" : "Нажмите, чтобы отметить работу выполненной")
+                                    .font(.caption)
+                                    .opacity(0.88)
+                            }
+                            Spacer()
+                            if markAsRepaired {
+                                Image(systemName: "checkmark.circle.fill").font(.title3)
+                            }
                         }
-                        Spacer()
-                        if markAsRepaired {
-                            Image(systemName: "checkmark.circle.fill").font(.title3)
+                        .foregroundColor(markAsRepaired ? .white : IntraColors.textPrimary)
+                        .padding(14)
+                        .background(markAsRepaired ? IntraColors.emeraldSuccess : IntraColors.backgroundIce)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(markAsRepaired ? IntraColors.emeraldDeep : IntraColors.subtleBorder, lineWidth: 1.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                } else if let reason = d.repairedUnavailableReason {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(reason)
+                            .font(.caption.bold())
+                        if !d.availableTransitions.isEmpty {
+                            Text("По регламенту IntraService переведите заявку на доступный промежуточный этап:")
+                                .font(.caption)
+                                .foregroundColor(IntraColors.textSecondary)
+                            ForEach(d.availableTransitions) { st in
+                                Button {
+                                    pendingTransitionTarget = st
+                                } label: {
+                                    Text(isTransitioningStatus ? "Перевод..." : "Перевести в «\(st.name)»")
+                                        .font(.caption.bold())
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(isTransitioningStatus || isSaving)
+                            }
                         }
                     }
-                    .foregroundColor(markAsRepaired ? .white : IntraColors.textPrimary)
-                    .padding(14)
-                    .background(markAsRepaired ? IntraColors.emeraldSuccess : IntraColors.backgroundIce)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(markAsRepaired ? IntraColors.emeraldDeep : IntraColors.subtleBorder, lineWidth: 1.5)
-                    )
-                }
-                .buttonStyle(.plain)
-            } else if let reason = d.repairedUnavailableReason {
-                Text(reason)
-                    .font(.caption.weight(.medium))
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(IntraColors.warningTint)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
-            }
+                }
 
-            if d.canComment {
-                Text(markAsRepaired && d.isCommentRequiredForRepaired ? "Комментарий (обязательно)" : "Комментарий к заявке (необязательно)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(IntraColors.textSecondary)
-                TextEditor(text: $commentText)
-                    .frame(minHeight: 74)
-                    .padding(6)
-                    .background(IntraColors.surfaceMuted)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
+                if d.canComment {
+                    Text(markAsRepaired && d.isCommentRequiredForRepaired ? "Комментарий (обязательно)" : "Комментарий к заявке (необязательно)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(IntraColors.textSecondary)
+                    TextEditor(text: $commentText)
+                        .frame(minHeight: 74)
+                        .padding(6)
+                        .background(IntraColors.surfaceMuted)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
+                }
             }
         }
         .intraCard()
@@ -397,44 +468,54 @@ struct TaskDetailView: View {
     private func attachmentsCard(_ d: TicketDetail) -> some View {
         let otherAtts = d.attachments.filter { PhotoDocumentTypeLock.detectTypeFromFileName($0.name) == nil }
         return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Документы и фотоотчёт").font(.headline)
-                Spacer()
-                IntraPill(text: "\(pendingPhotos.count + d.attachments.count)", fg: IntraColors.textSecondary, bg: IntraColors.backgroundIce)
-            }
-
-            if d.canAttachFiles {
-                HStack(spacing: 8) {
-                    Button {
-                        openCapture(for: nil)
-                    } label: {
-                        Label("Сделать фото", systemImage: "camera.fill").frame(maxWidth: .infinity).frame(height: 44)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(IntraColors.brandPrimary)
-
-                    Button {
-                        preselectedDocType = nil
-                        showPhotoPicker = true
-                    } label: {
-                        Label("Галерея", systemImage: "photo").frame(maxWidth: .infinity).frame(height: 44)
-                    }
-                    .buttonStyle(.bordered)
+            Button {
+                isDocsExpanded.toggle()
+            } label: {
+                HStack {
+                    Image(systemName: "paperclip").foregroundColor(IntraColors.brandPrimary)
+                    Text("Документы и фотоотчёт").font(.headline).foregroundColor(IntraColors.textPrimary)
+                    Spacer()
+                    IntraPill(text: "\(pendingPhotos.count + d.attachments.count)", fg: IntraColors.textSecondary, bg: IntraColors.backgroundIce)
+                    Image(systemName: isDocsExpanded ? "chevron.up" : "chevron.down")
+                        .foregroundColor(IntraColors.textSecondary)
                 }
             }
+            .buttonStyle(.plain)
 
-            ForEach(PhotoDocumentType.allCases) { dt in
-                photoCategoryBox(dt, detail: d)
-            }
-
-            if !otherAtts.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Прочие вложения в заявке (\(otherAtts.count))").font(.caption.bold())
-                    ForEach(otherAtts) { att in
+            if isDocsExpanded {
+                if d.canAttachFiles {
+                    HStack(spacing: 8) {
                         Button {
-                            openServerAttachment(att)
+                            openCapture(for: nil)
                         } label: {
-                            Label(att.name, systemImage: "paperclip").font(.caption)
+                            Label("Сделать фото", systemImage: "camera.fill").frame(maxWidth: .infinity).frame(height: 44)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(IntraColors.brandPrimary)
+
+                        Button {
+                            preselectedDocType = nil
+                            showPhotoPicker = true
+                        } label: {
+                            Label("Галерея", systemImage: "photo").frame(maxWidth: .infinity).frame(height: 44)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+
+                ForEach(PhotoDocumentType.allCases) { dt in
+                    photoCategoryBox(dt, detail: d)
+                }
+
+                if !otherAtts.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Прочие вложения в заявке (\(otherAtts.count))").font(.caption.bold())
+                        ForEach(otherAtts) { att in
+                            Button {
+                                openServerAttachment(att)
+                            } label: {
+                                Label(att.name, systemImage: "paperclip").font(.caption)
+                            }
                         }
                     }
                 }
@@ -715,7 +796,7 @@ struct TaskDetailView: View {
             if let actionError {
                 Text(actionError).font(.caption.bold()).foregroundColor(IntraColors.errorRed)
             }
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 IntraPill(text: (readiness.hasAvr ? "✓ " : "! ") + "АВР", fg: readiness.hasAvr ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasAvr ? IntraColors.emeraldTint : IntraColors.warningTint)
                 IntraPill(text: (readiness.hasTestList ? "✓ " : "! ") + "Тест-лист", fg: readiness.hasTestList ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasTestList ? IntraColors.emeraldTint : IntraColors.warningTint)
                 IntraPill(
@@ -723,8 +804,8 @@ struct TaskDetailView: View {
                     fg: readiness.hasValidCounter ? IntraColors.emeraldDeep : IntraColors.warningAmber,
                     bg: readiness.hasValidCounter ? IntraColors.emeraldTint : IntraColors.warningTint
                 )
-                Spacer()
             }
+            .frame(maxWidth: .infinity, alignment: .center)
             Button {
                 saveTicket(d)
             } label: {
@@ -876,6 +957,23 @@ struct TaskDetailView: View {
             } catch {
                 await MainActor.run {
                     isSaving = false
+                    actionError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func transitionToStatus(_ target: AvailableStatusTransition) {
+        isTransitioningStatus = true
+        actionError = nil
+        Task {
+            do {
+                try await repository.transitionTicketStatus(taskId: taskId, targetStatusId: target.id)
+                await loadDetailAsync()
+                await MainActor.run { isTransitioningStatus = false }
+            } catch {
+                await MainActor.run {
+                    isTransitioningStatus = false
                     actionError = error.localizedDescription
                 }
             }

@@ -170,10 +170,10 @@ final class IntraRepository: ObservableObject {
 
         let rights = form.UserTaskRights
         let toStatuses = rights?.ToStatuses ?? []
-        let targetTuples: [(id: Int, name: String)] = toStatuses.isEmpty
-            ? statuses.map { ($0.Id, $0.Name) }
-            : toStatuses.map { ($0.Id, $0.Name ?? "") }
-        let repairedTarget = IntraDomainLogic.findBestRepairedTarget(in: targetTuples)
+        let enrichedToStatuses = IntraDomainLogic.enrichToStatuses(toStatuses, statusById: statusById)
+        let targetFromRights = enrichedToStatuses.isEmpty ? nil : IntraDomainLogic.findBestRepairedTarget(in: enrichedToStatuses)
+        let targetFromCatalog = IntraDomainLogic.findBestRepairedTarget(in: statuses.map { ($0.Id, $0.Name) })
+        let repairedTarget = targetFromRights ?? targetFromCatalog
 
         let statusEditable = rights.map { (($0.Status ?? 0) & 1) != 0 } ?? true
         let canAttachFiles = rights.map { (($0.Files ?? 0) & 1) != 0 } ?? true
@@ -182,12 +182,22 @@ final class IntraRepository: ObservableObject {
         let statusName = (t.StatusName ?? t.StatusId.flatMap { statusById[$0]?.Name } ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let isCurrentlyRepaired = statusName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword)
         var reason: String? = nil
-        if !statusEditable {
-            reason = "Нет прав на изменение статуса"
-        } else if repairedTarget == nil && !isCurrentlyRepaired {
-            reason = "Статус «\(IntraConfig.repairedStatusName)» недоступен из текущего статуса"
+        if !isCurrentlyRepaired {
+            if repairedTarget == nil {
+                reason = "В системе не найден статус «Починил»"
+            } else if !statusEditable {
+                reason = "У текущего пользователя нет прав на изменение статуса"
+            } else if rights != nil && !enrichedToStatuses.isEmpty && targetFromRights == nil {
+                reason = "Перевод в статус «Починил» недоступен из текущего статуса «\(statusName)»"
+            }
         }
-        let canSetRepaired = statusEditable && !isCurrentlyRepaired && repairedTarget != nil
+        let canSetRepaired = statusEditable && !isCurrentlyRepaired && repairedTarget != nil && !(rights != nil && !enrichedToStatuses.isEmpty && targetFromRights == nil)
+        let availableTransitions: [AvailableStatusTransition] = enrichedToStatuses.compactMap { st in
+            guard st.id != t.StatusId,
+                  !st.name.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword),
+                  !st.name.isEmpty else { return nil }
+            return AvailableStatusTransition(id: st.id, name: st.name)
+        }
         let isCommentReq = repairedTarget.flatMap { statusById[$0.id]?.IsCommentRequired } ?? false
 
         var history: [TicketLifetimeEvent] = []
@@ -248,8 +258,16 @@ final class IntraRepository: ObservableObject {
             canComment: canComment,
             attachments: IntraDomainLogic.parseAttachments(fileIdsRaw: t.FileIds, fileNamesRaw: t.FileNames, filesRaw: t.Files),
             history: history,
-            addressText: addressText
+            addressText: addressText,
+            availableTransitions: availableTransitions
         )
+    }
+
+    func transitionTicketStatus(taskId: Int, targetStatusId: Int) async throws {
+        guard currentSession != nil else {
+            throw IntraApiError.unauthorized("Требуется авторизация")
+        }
+        try await api.updateTask(taskId: taskId, statusId: targetStatusId, fileTokens: nil, comment: nil)
     }
 
     func saveTicketChanges(

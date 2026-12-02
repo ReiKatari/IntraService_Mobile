@@ -53,9 +53,13 @@ data class TaskDetailUiState(
     val counterPromptReason: String? = null,
     val equipmentScan: EquipmentScanResult? = null,
     val isProcessingPhoto: Boolean = false,
+    val isTransitioningStatus: Boolean = false,
     val isSaving: Boolean = false,
     val savingStage: String = "",
     val actionMessage: String? = null,
+    val isInfoExpanded: Boolean = true,
+    val isStatusExpanded: Boolean = true,
+    val isDocsExpanded: Boolean = true,
     val isHistoryExpanded: Boolean = false,
     val isGeoExpanded: Boolean = false,
     val viewerPhoto: ViewerPhoto? = null
@@ -234,12 +238,44 @@ class TaskDetailViewModel(
         _uiState.update { it.copy(commentText = value, actionMessage = null) }
     }
 
+    fun toggleInfoExpanded() {
+        _uiState.update { it.copy(isInfoExpanded = !it.isInfoExpanded) }
+    }
+
+    fun toggleStatusExpanded() {
+        _uiState.update { it.copy(isStatusExpanded = !it.isStatusExpanded) }
+    }
+
+    fun toggleDocsExpanded() {
+        _uiState.update { it.copy(isDocsExpanded = !it.isDocsExpanded) }
+    }
+
     fun toggleHistoryExpanded() {
         _uiState.update { it.copy(isHistoryExpanded = !it.isHistoryExpanded) }
     }
 
     fun toggleGeoExpanded() {
         _uiState.update { it.copy(isGeoExpanded = !it.isGeoExpanded) }
+    }
+
+    fun transitionToIntermediateStatus(status: com.lantaservice.intra.data.model.TaskStatusSimpleViewDto) {
+        val state = _uiState.value
+        if (state.isTransitioningStatus || state.isSaving) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTransitioningStatus = true, actionMessage = null) }
+            val result = repository.transitionTicketStatus(taskId = taskId, targetStatusId = status.id)
+            result.onSuccess {
+                _uiState.update { it.copy(isTransitioningStatus = false) }
+                loadDetail()
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isTransitioningStatus = false,
+                        actionMessage = err.message ?: "Не удалось перевести заявку в статус «${status.name}»"
+                    )
+                }
+            }
+        }
     }
 
     fun openPhotoViewer(photo: ViewerPhoto) {

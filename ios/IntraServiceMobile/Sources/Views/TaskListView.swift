@@ -13,6 +13,7 @@ struct TaskListView: View {
     @State private var searchQuery: String = ""
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
+    @State private var showVpnHint: Bool = false
     @State private var showLogoutConfirm = false
     @State private var selectedTaskId: Int?
 
@@ -228,10 +229,19 @@ struct TaskListView: View {
                 }
 
                 if let errorMessage {
-                    HStack {
-                        Text(errorMessage).font(.footnote).foregroundColor(IntraColors.errorRed)
-                        Spacer()
-                        Button("Повторить") { refresh() }.font(.footnote.bold())
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(errorMessage).font(.footnote).foregroundColor(IntraColors.errorRed)
+                            Spacer()
+                            Button("Повторить") { refresh() }.font(.footnote.bold())
+                        }
+                        if showVpnHint {
+                            Button("Скопировать \(IntraConfig.serverDisplayHost) для исключений VPN") {
+                                UIPasteboard.general.string = IntraConfig.serverDisplayHost
+                            }
+                            .font(.caption.bold())
+                            .buttonStyle(.bordered)
+                        }
                     }
                     .padding(12)
                     .background(IntraColors.errorTint)
@@ -335,6 +345,7 @@ struct TaskListView: View {
     private func reloadAsync() async {
         isLoading = true
         errorMessage = nil
+        showVpnHint = false
         if !repository.outboxEntries.isEmpty {
             await repository.syncPendingOutboxNow()
         }
@@ -342,6 +353,7 @@ struct TaskListView: View {
             try await repository.loadOpenTickets()
         } catch {
             errorMessage = error.localizedDescription
+            showVpnHint = (error as? IntraApiError)?.isVpnBlocked == true
         }
         isLoading = false
     }

@@ -110,6 +110,24 @@ export function findBestRepairedTarget(statuses) {
   ) || null;
 }
 
+export function enrichToStatuses(toStatuses, statusById) {
+  if (!Array.isArray(toStatuses)) return [];
+  return toStatuses.map((s) => {
+    const existingName = String(s?.Name ?? s?.name ?? '').trim();
+    if (existingName) return { ...s, Name: existingName };
+    const cat = statusById?.get ? statusById.get(s?.Id) : null;
+    const catName = String(cat?.Name ?? cat?.name ?? '').trim();
+    return { ...s, Name: catName };
+  });
+}
+
+export function isVpnBlockedHttpStatus(status, contentType = '') {
+  if (status === 451 || status === 502 || status === 503 || status === 504) return true;
+  if (status >= 520 && status <= 526) return true;
+  if (status === 403 && String(contentType || '').toLowerCase().includes('text/html')) return true;
+  return false;
+}
+
 export const PhotoDocumentTypeLock = {
   LOCK_DURATION_MS,
   canChangeType(createdAtEpochMs, nowEpochMs = Date.now()) {

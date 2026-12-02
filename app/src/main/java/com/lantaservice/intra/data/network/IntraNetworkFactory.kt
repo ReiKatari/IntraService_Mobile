@@ -105,7 +105,16 @@ object IntraNetworkFactory {
             }
 
             val authedRequest = builder.build()
-            val response = try {
+            val proactiveDirect = if (
+                authedRequest.body?.isOneShot() != true &&
+                connectionManager.isVpnActive()
+            ) {
+                connectionManager.tryProactiveNonVpnExecution(authedRequest)
+            } else {
+                null
+            }
+
+            var response = proactiveDirect ?: try {
                 chain.proceed(authedRequest)
             } catch (io: IOException) {
                 val isCancelled = Thread.currentThread().isInterrupted ||
@@ -114,6 +123,21 @@ object IntraNetworkFactory {
                     throw io
                 }
                 connectionManager.executeFailover(authedRequest, io)
+            }
+
+            val vpnActive = connectionManager.isVpnActive()
+            val isOneShot = authedRequest.body?.isOneShot() == true
+            if (!isOneShot && vpnActive && response.code in setOf(403, 451, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526)) {
+                val ct = response.header("Content-Type")
+                val preview = runCatching { response.peekBody(512).string() }.getOrNull()
+                if (IntraConnectionManager.isVpnBlockedHttpResponse(response.code, ct, preview, vpnActive = true)) {
+                    val blockedCode = response.code
+                    response.close()
+                    response = connectionManager.executeFailover(
+                        authedRequest,
+                        IOException("VPN/WAF HTTP $blockedCode")
+                    )
+                }
             }
 
             if (response.code == 401 && explicitAuth.isNullOrBlank() && session != null) {

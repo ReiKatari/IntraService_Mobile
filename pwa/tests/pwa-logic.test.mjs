@@ -5,10 +5,12 @@ import {
   TaskSaveValidator,
   buildSubmissionComment,
   encodeBasicAuth,
+  enrichToStatuses,
   extractFileTokensFromRaw,
   extractTicketAddress,
   findBestRepairedTarget,
   isAllowedListStatusName,
+  isVpnBlockedHttpStatus,
   mergeActiveWithAppCompletedRepaired,
   parsePaginator
 } from '../js/formatters.js';
@@ -153,4 +155,20 @@ test('buildSubmissionComment formats Android-compatible sections and merges repa
     extractTicketAddress('', 'Адрес объекта: г. Москва, ул. Тверская, д. 1', ''),
     'г. Москва, ул. Тверская, д. 1'
   );
+});
+
+test('enrichToStatuses resolves blank names and isVpnBlockedHttpStatus detects WAF HTML blocks', () => {
+  const catalog = new Map([
+    [21, { Id: 21, Name: 'Починил' }],
+    [22, { Id: 22, Name: 'В работе' }]
+  ]);
+  const enriched = enrichToStatuses([{ Id: 22, Name: '' }, { Id: 21, Name: '' }], catalog);
+  assert.equal(enriched[0].Name, 'В работе');
+  assert.equal(enriched[1].Name, 'Починил');
+  assert.equal(findBestRepairedTarget(enriched)?.Id, 21);
+
+  assert.equal(isVpnBlockedHttpStatus(403, 'text/html; charset=utf-8'), true);
+  assert.equal(isVpnBlockedHttpStatus(503, 'text/html'), true);
+  assert.equal(isVpnBlockedHttpStatus(403, 'application/json; charset=utf-8'), false);
+  assert.equal(isVpnBlockedHttpStatus(401, 'application/json'), false);
 });

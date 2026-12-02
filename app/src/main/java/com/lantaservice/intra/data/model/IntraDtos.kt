@@ -301,7 +301,8 @@ data class TicketDetail(
     val canComment: Boolean,
     val attachments: List<TaskAttachment>,
     val history: List<TicketLifetimeEvent>,
-    val addressText: String = ""
+    val addressText: String = "",
+    val availableTransitions: List<TaskStatusSimpleViewDto> = emptyList()
 )
 
 @Immutable

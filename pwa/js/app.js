@@ -25,6 +25,12 @@ import {
   recognizeCounterInCropRect,
   runAvrOcrAnalysis
 } from './cameraAndScan.js';
+import {
+  headerWaveRibbonSvg,
+  loginWaveRibbonSvg,
+  shieldBadgeSvg,
+  svgIcon
+} from './icons.js';
 
 function esc(raw) {
   return String(raw ?? '')
@@ -57,7 +63,7 @@ const repo = new IntraRepository();
 
 const state = {
   screen: repo.session ? 'LIST' : 'LOGIN',
-  locationStatus: 'PROMPT', // 'READY' | 'DENIED' | 'PROMPT' | 'UNSUPPORTED'
+  locationStatus: 'PROMPT',
   forcedLogoutMessage: null,
 
   // Login
@@ -67,15 +73,17 @@ const state = {
   showPassword: false,
   loginLoading: false,
   loginError: null,
+  loginVpnHint: false,
 
   // List
   tickets: repo.getCachedTickets(),
   listLoading: false,
   listRefreshing: false,
-  selectedTab: 'WITHOUT_REPAIRED', // 'WITHOUT_REPAIRED' | 'HAD_REPAIRED'
+  selectedTab: 'WITHOUT_REPAIRED',
   searchQuery: '',
   lastUpdatedTime: '',
   listError: null,
+  listVpnHint: false,
   outboxCount: 0,
   outboxByTaskId: new Map(),
   isSyncingOutbox: false,
@@ -86,21 +94,24 @@ const state = {
   detailError: null,
   detail: null,
   markAsRepaired: false,
+  isTransitioningStatus: false,
   commentText: '',
-  pendingPhotos: [], // { id, blob, url, nameWithoutExt, sizeBytes, documentType, createdAtEpochMs, ocrStatus }
+  pendingPhotos: [],
   counterValue: '',
-  counterSourceLabel: '', // '' | 'AUTO' | 'MANUAL' | 'CROP'
+  counterSourceLabel: '',
   serialNumber: '',
   serialSourceLabel: '',
   geoSnapshot: StorageService.loadLastGoodGeo(),
   geoLoading: false,
   geoError: null,
+  isInfoExpanded: true,
+  isStatusExpanded: true,
+  isDocsExpanded: true,
   isHistoryExpanded: false,
   isGeoExpanded: false,
   isSaving: false,
   saveActionMessage: null,
 
-  // Modal state
   modal: null
 };
 
@@ -119,6 +130,15 @@ function showToast(text, kind = 'info') {
   setTimeout(() => {
     el.remove();
   }, 3400);
+}
+
+async function copyDomainToClipboard() {
+  try {
+    await navigator.clipboard.writeText(SERVER_HOST_DISPLAY);
+    showToast(`Скопировано: ${SERVER_HOST_DISPLAY}`, 'success');
+  } catch {
+    showToast(`Домен для исключений VPN: ${SERVER_HOST_DISPLAY}`, 'info');
+  }
 }
 
 async function refreshOutboxState() {
@@ -171,6 +191,7 @@ async function handleLoginSubmit(ev) {
   }
   state.loginLoading = true;
   state.loginError = null;
+  state.loginVpnHint = false;
   state.forcedLogoutMessage = null;
   render();
   try {
@@ -184,6 +205,7 @@ async function handleLoginSubmit(ev) {
   } catch (err) {
     state.loginLoading = false;
     state.loginError = err.message || 'Не удалось выполнить вход';
+    state.loginVpnHint = Boolean(err.isVpnSuspected);
     render();
   }
 }
@@ -196,6 +218,7 @@ async function loadTickets(isRefresh = false) {
     state.listLoading = true;
   }
   state.listError = null;
+  state.listVpnHint = false;
   render();
 
   if (state.outboxCount > 0 && navigator.onLine !== false) {
@@ -207,8 +230,10 @@ async function loadTickets(isRefresh = false) {
     state.tickets = items;
     state.lastUpdatedTime = formatLocalDateTime();
     state.listError = null;
+    state.listVpnHint = false;
   } catch (err) {
     state.listError = err.message || 'Не удалось загрузить заявки';
+    state.listVpnHint = Boolean(err.isVpnSuspected);
   } finally {
     state.listLoading = false;
     state.listRefreshing = false;
@@ -240,23 +265,36 @@ async function openTicketDetail(taskId) {
   state.detailError = null;
   state.detail = null;
   state.markAsRepaired = false;
+  state.isTransitioningStatus = false;
   state.commentText = '';
   state.pendingPhotos = [];
   state.counterValue = '';
   state.counterSourceLabel = '';
   state.serialNumber = '';
   state.serialSourceLabel = '';
+  state.isInfoExpanded = true;
+  state.isStatusExpanded = true;
+  state.isDocsExpanded = true;
   state.isHistoryExpanded = false;
   state.isGeoExpanded = false;
   state.saveActionMessage = null;
   render();
 
   refreshDetailGeo();
+  await reloadDetailPreservingEdits();
+}
+
+async function reloadDetailPreservingEdits() {
+  const taskId = state.currentTaskId;
+  if (!taskId) return;
+  state.detailLoading = state.detail == null;
+  render();
   try {
     const detail = await repo.loadTicketDetail(taskId);
     state.detail = detail;
+    if (!detail.canSetRepaired) state.markAsRepaired = false;
     const queued = state.outboxByTaskId.get(taskId);
-    if (queued) {
+    if (queued && state.pendingPhotos.length === 0) {
       state.commentText = queued.userComment || '';
       state.counterValue = queued.counterValue || '';
       state.counterSourceLabel = queued.counterValue ? 'MANUAL' : '';
@@ -283,6 +321,23 @@ async function openTicketDetail(taskId) {
   }
 }
 
+async function performIntermediateTransition(statusId, statusName) {
+  if (state.isTransitioningStatus || state.isSaving || !state.detail) return;
+  state.isTransitioningStatus = true;
+  state.saveActionMessage = null;
+  render();
+  try {
+    await repo.transitionTicketStatus(state.detail.id, statusId);
+    showToast(`Статус обновлён: ${statusName}`, 'success');
+    await reloadDetailPreservingEdits();
+  } catch (err) {
+    showToast(err.message || `Не удалось перевести в «${statusName}»`, 'error');
+  } finally {
+    state.isTransitioningStatus = false;
+    render();
+  }
+}
+
 async function refreshDetailGeo() {
   state.geoLoading = true;
   state.geoError = null;
@@ -303,8 +358,6 @@ function revokePendingUrls() {
     if (p.url) URL.revokeObjectURL(p.url);
   }
 }
-
-// ---------- Capture & Document Variant / Type Modals ----------
 
 function triggerPhotoInput({ preferCamera = true, preselectedType = null }) {
   const input = document.createElement('input');
@@ -443,7 +496,7 @@ async function openSerialCameraScanner() {
 
   if (!navigator.mediaDevices?.getUserMedia) {
     if (state.modal?.kind === 'SERIAL_SCANNER') {
-      state.modal.statusText = 'Живая камера недоступна - сфотографируйте наклейку';
+      state.modal.statusText = 'Живая камера недоступна - введите S/N вручную';
       renderModal();
     }
     return;
@@ -482,7 +535,7 @@ async function openSerialCameraScanner() {
     }
   } catch {
     if (state.modal?.kind === 'SERIAL_SCANNER') {
-      state.modal.statusText = 'Нет доступа к камере. Введите S/N вручную или выберите фото.';
+      state.modal.statusText = 'Нет доступа к камере. Введите S/N вручную.';
       renderModal();
     }
   }
@@ -629,26 +682,30 @@ function renderLogin() {
 
   return `
     <div class="wave-bg">
+      ${loginWaveRibbonSvg()}
       <div class="login-wrap">
         <div class="login-hero">
-          <img src="./icons/logo-mark.png" alt="IntraService" class="login-hero-logo">
+          <div class="login-hero-logo-box">
+            <img src="./icons/logo-mark.png" alt="IntraService" class="login-hero-logo">
+          </div>
           <h1 class="login-hero-title">IntraService Mobile</h1>
-          <span class="pill pill-sky">Мобильное рабочее место инженера</span>
+          <span class="pill-frosted">Мобильное рабочее место инженера</span>
         </div>
 
         ${state.forcedLogoutMessage ? `
           <div class="banner banner-error">${esc(state.forcedLogoutMessage)}</div>
         ` : ''}
 
-        <form class="card" id="login-form">
+        <form class="login-card" id="login-form">
           <div class="card-header-row">
-            <img src="./icons/logo-mark.png" alt="" style="width:28px;height:28px;border-radius:8px">
+            ${shieldBadgeSvg(28)}
             <div class="card-title">Авторизация</div>
           </div>
 
           <div class="field-group">
             <label class="field-label" for="login-input">Логин или E-mail</label>
             <div class="input-box">
+              <span class="input-ico">${svgIcon('person', 18)}</span>
               <input id="login-input" type="text" autocomplete="username" autocapitalize="none"
                 placeholder="ivanov или ivanov@lantaservice.com" value="${esc(state.loginInput)}">
             </div>
@@ -657,10 +714,11 @@ function renderLogin() {
           <div class="field-group">
             <label class="field-label" for="password-input">Пароль</label>
             <div class="input-box">
+              <span class="input-ico">${svgIcon('lock', 18)}</span>
               <input id="password-input" type="${state.showPassword ? 'text' : 'password'}" autocomplete="current-password"
                 placeholder="Введите пароль" value="${esc(state.passwordInput)}">
-              <button type="button" id="toggle-pw-btn" style="color:var(--text-secondary);font-size:12px;font-weight:600;padding:4px 6px;">
-                ${state.showPassword ? 'Скрыть' : 'Показать'}
+              <button type="button" id="toggle-pw-btn" style="color:var(--text-secondary);padding:6px;" title="Показать пароль">
+                ${svgIcon(state.showPassword ? 'eyeOff' : 'eye', 18)}
               </button>
             </div>
           </div>
@@ -674,15 +732,24 @@ function renderLogin() {
           </div>
 
           ${geoBlocked ? `
-            <div class="banner banner-warn" style="margin:8px 0 12px;">
+            <div class="banner banner-warn" style="margin:6px 0 12px;">
               <strong>${esc(bannerTitle)}</strong>
               <span>Без активной геолокации вход в IntraService Mobile заблокирован.</span>
-              <button type="button" class="btn btn-amber btn-sm" id="grant-geo-btn">${esc(bannerBtn)}</button>
+              <button type="button" class="btn btn-amber btn-sm" id="grant-geo-btn">
+                ${svgIcon('location', 16)} ${esc(bannerBtn)}
+              </button>
             </div>
           ` : ''}
 
           ${state.loginError ? `
-            <div class="banner banner-error" style="margin:8px 0 12px;">${esc(state.loginError)}</div>
+            <div class="banner banner-error" style="margin:6px 0 12px;">
+              <div>${esc(state.loginError)}</div>
+              ${state.loginVpnHint ? `
+                <button type="button" class="btn btn-outline-neutral btn-sm" id="copy-vpn-host-login">
+                  ${svgIcon('vpn', 15)} Скопировать ${esc(SERVER_HOST_DISPLAY)} для VPN
+                </button>
+              ` : ''}
+            </div>
           ` : ''}
 
           <button type="submit" class="btn btn-primary btn-lg btn-full" id="login-submit-btn"
@@ -694,13 +761,13 @@ function renderLogin() {
         ${showInstallHint ? `
           <div class="install-ios-banner">
             <strong>Установка на iPhone как приложение:</strong><br>
-            Нажмите в Safari кнопку <strong>«Поделиться»</strong> -> <strong>«На экран "Домой"»</strong>. Будет работать на весь экран и без слётов каждые 7 дней.
+            Нажмите в Safari кнопку <strong>«Поделиться»</strong> -> <strong>«На экран "Домой"»</strong>. Будет работать как нативное приложение без слётов каждые 7 дней.
           </div>
         ` : ''}
 
         <div class="footer-pills">
-          <span class="pill pill-neutral">${esc(SERVER_HOST_DISPLAY)}</span>
-          <span class="pill pill-neutral">Версия ${esc(APP_VERSION)}</span>
+          <span class="pill-frosted">${esc(SERVER_HOST_DISPLAY)}</span>
+          <span class="pill-frosted">Версия ${esc(APP_VERSION)}</span>
         </div>
       </div>
     </div>
@@ -739,6 +806,13 @@ function getFilteredTickets() {
   };
 }
 
+function priorityDotClass(priorityName) {
+  const low = String(priorityName || '').toLowerCase();
+  if (low.includes('высок') || low.includes('крит') || low.includes('сроч')) return 'high';
+  if (low.includes('сред')) return 'mid';
+  return '';
+}
+
 function renderList() {
   const user = repo.session;
   const { totalWithout, totalHad, visible } = getFilteredTickets();
@@ -746,6 +820,7 @@ function renderList() {
 
   return `
     <header class="intra-header">
+      ${headerWaveRibbonSvg()}
       <div class="header-row">
         <div class="header-left">
           <div class="avatar-circle">
@@ -758,9 +833,15 @@ function renderList() {
           </div>
         </div>
         <div class="header-actions">
-          <span class="gps-header-pill ${state.locationStatus === 'READY' ? '' : 'warn'}">GPS</span>
-          <button type="button" class="icon-btn-header" id="list-refresh-btn" title="Обновить">↻</button>
-          <button type="button" class="icon-btn-header" id="logout-btn" title="Выйти">⎋</button>
+          <span class="gps-header-pill ${state.locationStatus === 'READY' ? '' : 'warn'}">
+            ${svgIcon('location', 13)} GPS
+          </span>
+          <button type="button" class="icon-btn-header" id="list-refresh-btn" title="Обновить">
+            ${svgIcon('refresh', 20)}
+          </button>
+          <button type="button" class="icon-btn-header" id="logout-btn" title="Выйти">
+            ${svgIcon('logout', 20)}
+          </button>
         </div>
       </div>
     </header>
@@ -768,7 +849,7 @@ function renderList() {
     <section class="controls-panel">
       <div class="controls-inner">
         <div class="input-box">
-          <span style="color:var(--text-tertiary)">🔍</span>
+          <span class="input-ico">${svgIcon('search', 18)}</span>
           <input id="search-input" type="search" placeholder="Поиск по номеру, названию, сервису..." value="${esc(state.searchQuery)}">
         </div>
 
@@ -805,12 +886,19 @@ function renderList() {
       ${state.listError ? `
         <div class="banner banner-error">
           <div>${esc(state.listError)}</div>
-          <div><button type="button" class="btn btn-soft-danger btn-sm" id="retry-list-btn">Повторить</button></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-soft-danger btn-sm" id="retry-list-btn">Повторить</button>
+            ${state.listVpnHint ? `
+              <button type="button" class="btn btn-outline-neutral btn-sm" id="copy-vpn-host-list">
+                ${svgIcon('vpn', 15)} Скопировать ${esc(SERVER_HOST_DISPLAY)}
+              </button>
+            ` : ''}
+          </div>
         </div>
       ` : ''}
 
       ${visible.length === 0 ? `
-        <div class="card" style="text-align:center;padding:28px 16px;color:var(--text-secondary);">
+        <div class="card" style="text-align:center;padding:30px 16px;color:var(--text-secondary);">
           ${state.listLoading ? 'Загрузка списка заявок...' : 'Нет заявок в выбранной вкладке'}
         </div>
       ` : visible.map((t) => {
@@ -820,9 +908,14 @@ function renderList() {
             <div class="ticket-top-row">
               <div class="ticket-id-group">
                 <span class="ticket-id">#${t.id}</span>
-                ${t.priorityName ? `<span class="pill pill-neutral">${esc(t.priorityName)}</span>` : ''}
+                ${t.priorityName ? `
+                  <span style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-secondary);font-weight:600;">
+                    <span class="priority-dot ${priorityDotClass(t.priorityName)}"></span>
+                    ${esc(t.priorityName)}
+                  </span>
+                ` : ''}
               </div>
-              <span class="pill pill-sky">${esc(t.statusName)}</span>
+              <span class="pill ${t.isOverdue ? 'pill-red' : 'pill-sky'}">${esc(t.statusName)}</span>
             </div>
 
             <div class="ticket-title">${esc(t.name)}</div>
@@ -834,7 +927,7 @@ function renderList() {
                 ${t.creatorName ? `<div>Заявитель: ${esc(t.creatorName)}</div>` : ''}
               </div>
               <div class="badges-row">
-                ${t.attachmentCount > 0 ? `<span class="pill pill-neutral">📎 ${t.attachmentCount}</span>` : ''}
+                ${t.attachmentCount > 0 ? `<span class="pill pill-neutral">${svgIcon('paperclip', 13)} ${t.attachmentCount}</span>` : ''}
                 ${queued ? `<span class="pill pill-amber">В очереди: ${esc(queued.recordedAtText)}</span>` : ''}
                 ${t.hasHadRepairedStatus ? `<span class="pill pill-emerald">${REPAIRED_STATUS_NAME}</span>` : ''}
               </div>
@@ -868,8 +961,8 @@ function renderPhotoCategoryBlock(docKey, d) {
         <div class="avr-metric-top">
           <span class="avr-metric-label">Счётчик копий</span>
           <div class="avr-metric-actions">
-            ${pendingOfType.length > 0 ? `<button type="button" class="btn btn-soft btn-sm" id="avr-crop-btn">Область</button>` : ''}
-            <button type="button" class="btn btn-outline-neutral btn-sm" id="avr-counter-edit-btn">${hasCounter ? 'Изменить' : 'Ввести'}</button>
+            ${pendingOfType.length > 0 ? `<button type="button" class="btn btn-soft btn-sm" id="avr-crop-btn">${svgIcon('crop', 15)} Область</button>` : ''}
+            <button type="button" class="btn btn-outline-neutral btn-sm" id="avr-counter-edit-btn">${svgIcon('edit', 14)} ${hasCounter ? 'Изменить' : 'Ввести'}</button>
           </div>
         </div>
         <div class="avr-metric-value">${hasCounter ? esc(groupThousands(state.counterValue)) : 'Не распознан'}</div>
@@ -884,8 +977,8 @@ function renderPhotoCategoryBlock(docKey, d) {
         <div class="avr-metric-top">
           <span class="avr-metric-label">Серийный номер (S/N)</span>
           <div class="avr-metric-actions">
-            <button type="button" class="btn btn-soft btn-sm" id="serial-scan-btn">Сканировать</button>
-            <button type="button" class="btn btn-outline-neutral btn-sm" id="serial-edit-btn">${hasSerial ? 'Изменить' : 'Ввести'}</button>
+            <button type="button" class="btn btn-soft btn-sm" id="serial-scan-btn">${svgIcon('qrScanner', 15)} Сканировать</button>
+            <button type="button" class="btn btn-outline-neutral btn-sm" id="serial-edit-btn">${svgIcon('edit', 14)} ${hasSerial ? 'Изменить' : 'Ввести'}</button>
           </div>
         </div>
         <div class="avr-metric-value">${hasSerial ? esc(state.serialNumber) : 'Не указан'}</div>
@@ -908,7 +1001,7 @@ function renderPhotoCategoryBlock(docKey, d) {
         </div>
         ${d.canAttachFiles ? `
           <button type="button" class="btn ${meta.isRequired ? 'btn-emerald' : 'btn-primary'} btn-sm" data-capture-type="${docKey}">
-            📷 ${esc(meta.captureButtonLabel)}
+            ${svgIcon('camera', 16)} ${esc(meta.captureButtonLabel)}
           </button>
         ` : ''}
       </div>
@@ -922,7 +1015,7 @@ function renderPhotoCategoryBlock(docKey, d) {
                 <div class="photo-thumb-wrap" data-preview-pending="${p.id}">
                   <img src="${esc(p.url)}" alt="${esc(p.nameWithoutExt)}">
                   <span class="thumb-size-badge">${formatKb(p.sizeBytes)}</span>
-                  <button type="button" class="thumb-del-btn" data-remove-pending="${p.id}" title="Удалить">✕</button>
+                  <button type="button" class="thumb-del-btn" data-remove-pending="${p.id}" title="Удалить">${svgIcon('close', 13)}</button>
                 </div>
                 ${canChange
                   ? `<button type="button" class="btn btn-soft btn-sm" style="font-size:11px;min-height:28px;padding:3px 6px;" data-cycle-type="${p.id}">
@@ -954,16 +1047,21 @@ function renderDetail() {
 
   return `
     <header class="intra-header">
+      ${headerWaveRibbonSvg()}
       <div class="header-row">
         <div class="header-left">
-          <button type="button" class="icon-btn-header" id="detail-back-btn" title="Назад">←</button>
+          <button type="button" class="icon-btn-header" id="detail-back-btn" title="Назад">
+            ${svgIcon('arrowBack', 20)}
+          </button>
           <div class="header-title-wrap">
             <div class="header-title">Заявка #${esc(state.currentTaskId)}</div>
             <div class="header-subtitle">${esc(d?.statusName || 'Загрузка...')}</div>
           </div>
         </div>
         <div class="header-actions">
-          <button type="button" class="icon-btn-header" id="detail-refresh-btn" title="Обновить">↻</button>
+          <button type="button" class="icon-btn-header" id="detail-refresh-btn" title="Обновить">
+            ${svgIcon('refresh', 20)}
+          </button>
         </div>
       </div>
     </header>
@@ -1004,95 +1102,151 @@ function renderDetailBody(d, queued) {
         </div>
       ` : ''}
 
-      <!-- 1. TicketInfoCard -->
+      <!-- 1. TicketInfoCard (collapsible, expanded by default) -->
       <section class="card ${d.isOverdue ? 'card-overdue' : ''}">
-        <div class="badges-row" style="margin-bottom:8px;">
-          <span class="pill pill-sky">${esc(d.statusName)}</span>
-          ${d.priorityName ? `<span class="pill pill-neutral">${esc(d.priorityName)}</span>` : ''}
-        </div>
-        <div style="font-size:17px;font-weight:700;margin-bottom:6px;">${esc(d.name)}</div>
-        ${d.description ? `<div style="font-size:14px;color:var(--text-secondary);white-space:pre-line;">${esc(d.description)}</div>` : ''}
+        <button type="button" class="collapse-header" id="toggle-info-btn">
+          <span class="card-title-row">
+            <span class="section-ico">${svgIcon('info', 20)}</span>
+            <span class="card-title">${state.isInfoExpanded ? 'Информация о заявке' : esc(d.name)}</span>
+          </span>
+          <span class="collapse-chevron">${svgIcon(state.isInfoExpanded ? 'chevronUp' : 'chevronDown', 20)}</span>
+        </button>
 
-        <div class="kv-table">
-          ${d.addressText ? `
-            <div class="kv-row" style="align-items:center;">
-              <span class="kv-key">Адрес</span>
-              <div style="flex:1;display:flex;justify-content:flex-end;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span style="text-align:right;font-weight:600;">${esc(d.addressText)}</span>
-                <a class="btn btn-outline btn-sm" style="text-decoration:none;min-height:30px;padding:4px 10px;font-size:12px;"
-                  href="https://maps.google.com/?q=${encodeURIComponent(d.addressText)}" target="_blank" rel="noopener">
-                  На карте
-                </a>
-              </div>
+        ${state.isInfoExpanded ? `
+          <div class="card-collapse-body">
+            <div class="badges-row" style="justify-content:space-between;">
+              <span class="pill ${d.isOverdue ? 'pill-red' : 'pill-sky'}">${esc(d.statusName)}</span>
+              ${d.priorityName ? `<span class="pill pill-neutral">${esc(d.priorityName)}</span>` : ''}
             </div>
-          ` : ''}
-          ${d.serviceName ? `<div class="kv-row"><span class="kv-key">Сервис</span><span class="kv-val">${esc(d.serviceName)}</span></div>` : ''}
-          ${d.creatorName ? `<div class="kv-row"><span class="kv-key">Заявитель</span><span class="kv-val">${esc(d.creatorName)}</span></div>` : ''}
-          ${d.creatorPhone ? `<div class="kv-row"><span class="kv-key">Телефон</span><span class="kv-val"><a href="tel:${esc(d.creatorPhone)}" style="color:var(--brand-primary);font-weight:600;">${esc(d.creatorPhone)}</a></span></div>` : ''}
-          ${d.createdText ? `<div class="kv-row"><span class="kv-key">Создана</span><span class="kv-val">${esc(d.createdText)}</span></div>` : ''}
-          ${d.changedText ? `<div class="kv-row"><span class="kv-key">Изменена</span><span class="kv-val">${esc(d.changedText)}</span></div>` : ''}
-          ${d.deadlineText ? `<div class="kv-row"><span class="kv-key">Срок</span><span class="kv-val" style="color:${d.isOverdue ? 'var(--red)' : 'inherit'};font-weight:${d.isOverdue ? '700' : '400'};">${esc(d.deadlineText)}</span></div>` : ''}
-          ${d.executors ? `<div class="kv-row"><span class="kv-key">Исполнители</span><span class="kv-val">${esc(d.executors)}</span></div>` : ''}
-        </div>
-      </section>
+            <div style="font-size:18px;font-weight:700;color:var(--text-primary);">${esc(d.name)}</div>
+            ${d.description ? `<div style="font-size:14px;color:var(--text-secondary);white-space:pre-line;">${esc(d.description)}</div>` : ''}
 
-      <!-- 2. QuickRepairedStatusCard -->
-      <section class="card">
-        <div class="card-title" style="margin-bottom:10px;">Выполнение и статус</div>
-        ${d.isCurrentlyRepaired ? `
-          <div class="banner banner-emerald" style="margin-bottom:10px;">Статус «${esc(d.repairedStatusName)}» уже установлен</div>
-        ` : d.canSetRepaired ? `
-          <button type="button" id="toggle-repaired-btn" class="repaired-toggle-card ${state.markAsRepaired ? 'checked' : 'unchecked'}" style="margin-bottom:10px;">
-            <div>
-              <div style="font-weight:700;font-size:15px;">
-                ${state.markAsRepaired ? `Выбран статус: ${esc(d.repairedStatusName)}` : `Поставить статус «${esc(d.repairedStatusName)}»`}
-              </div>
-              <div style="font-size:12px;opacity:0.88;margin-top:2px;">
-                ${state.markAsRepaired ? 'После сохранения заявка перейдёт на вкладку «Выполнено»' : 'Нажмите, чтобы отметить работу выполненной'}
-              </div>
-            </div>
-            ${state.markAsRepaired ? '<span style="font-size:20px;font-weight:800;">✓</span>' : ''}
-          </button>
-        ` : d.repairedUnavailableReason ? `
-          <div class="banner banner-warn" style="margin-bottom:10px;">${esc(d.repairedUnavailableReason)}</div>
-        ` : ''}
-
-        ${d.canComment ? `
-          <div class="field-group" style="margin-bottom:0;">
-            <label class="field-label" for="comment-textarea">
-              ${state.markAsRepaired && d.isCommentRequiredForRepaired ? 'Комментарий (обязательно)' : 'Комментарий к заявке (необязательно)'}
-            </label>
-            <div class="textarea-box">
-              <textarea id="comment-textarea" placeholder="Опишите выполненные работы...">${esc(state.commentText)}</textarea>
+            <div class="kv-table">
+              <div class="kv-row"><span class="kv-key">Сервис</span><span class="kv-val">${esc(d.serviceName || 'Не указан')}</span></div>
+              <div class="kv-row"><span class="kv-key">Заявитель</span><span class="kv-val">${esc(d.creatorName)}</span></div>
+              ${d.addressText ? `
+                <div class="kv-row">
+                  <span class="kv-key">Адрес</span>
+                  <div style="flex:1;display:flex;flex-direction:column;gap:6px;">
+                    <span style="font-weight:600;">${esc(d.addressText)}</span>
+                    <div>
+                      <a class="btn btn-outline btn-sm" style="text-decoration:none;min-height:32px;padding:4px 10px;font-size:12px;"
+                        href="https://maps.google.com/?q=${encodeURIComponent(d.addressText)}" target="_blank" rel="noopener">
+                        ${svgIcon('map', 14)} На карте
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              ` : ''}
+              ${d.creatorPhone ? `
+                <div class="kv-row">
+                  <span class="kv-key">Телефон</span>
+                  <span class="kv-val">
+                    <a href="tel:${esc(d.creatorPhone)}" style="color:var(--brand-primary);font-weight:600;text-decoration:none;display:inline-flex;align-items:center;gap:5px;">
+                      ${svgIcon('phone', 15)} ${esc(d.creatorPhone)}
+                    </a>
+                  </span>
+                </div>
+              ` : ''}
+              ${d.createdText ? `<div class="kv-row"><span class="kv-key">Создана</span><span class="kv-val">${esc(d.createdText)}</span></div>` : ''}
+              ${d.changedText ? `<div class="kv-row"><span class="kv-key">Изменена</span><span class="kv-val">${esc(d.changedText)}</span></div>` : ''}
+              ${d.deadlineText ? `<div class="kv-row"><span class="kv-key">Срок</span><span class="kv-val" style="color:${d.isOverdue ? 'var(--red)' : 'inherit'};font-weight:${d.isOverdue ? '700' : '400'};">${esc(d.deadlineText)}</span></div>` : ''}
+              ${d.executors ? `<div class="kv-row"><span class="kv-key">Исполнители</span><span class="kv-val">${esc(d.executors)}</span></div>` : ''}
             </div>
           </div>
         ` : ''}
       </section>
 
-      <!-- 3. AttachmentsCard -->
+      <!-- 2. QuickRepairedStatusCard (collapsible, expanded by default) -->
       <section class="card">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
-          <div class="card-title">Документы и фотоотчёт</div>
-          <span class="pill pill-neutral">${state.pendingPhotos.length + d.attachments.length}</span>
-        </div>
+        <button type="button" class="collapse-header" id="toggle-status-btn">
+          <span class="card-title-row">
+            <span class="section-ico">${svgIcon('build', 20)}</span>
+            <span class="card-title">Выполнение и статус</span>
+          </span>
+          <span class="collapse-chevron">${svgIcon(state.isStatusExpanded ? 'chevronUp' : 'chevronDown', 20)}</span>
+        </button>
 
-        ${d.canAttachFiles ? `
-          <div class="doc-buttons-grid">
-            <button type="button" class="btn btn-primary" id="take-photo-btn">📷 Сделать фото</button>
-            <button type="button" class="btn btn-outline" id="pick-gallery-btn">🖼 Галерея</button>
+        ${state.isStatusExpanded ? `
+          <div class="card-collapse-body">
+            ${d.isCurrentlyRepaired ? `
+              <div class="banner banner-emerald">Статус «${esc(d.repairedStatusName)}» уже установлен</div>
+            ` : d.canSetRepaired ? `
+              <button type="button" id="toggle-repaired-btn" class="repaired-toggle-card ${state.markAsRepaired ? 'checked' : 'unchecked'}">
+                <div>
+                  <div style="font-weight:700;font-size:15px;">
+                    ${state.markAsRepaired ? `Выбран статус: ${esc(d.repairedStatusName)}` : `Поставить статус «${esc(d.repairedStatusName)}»`}
+                  </div>
+                  <div style="font-size:12px;opacity:0.88;margin-top:2px;">
+                    ${state.markAsRepaired ? 'После сохранения заявка перейдёт на вкладку «Выполнено»' : 'Нажмите, чтобы отметить работу выполненной'}
+                  </div>
+                </div>
+                ${state.markAsRepaired ? svgIcon('checkCircle', 24) : ''}
+              </button>
+            ` : d.repairedUnavailableReason ? `
+              <div class="banner banner-warn">
+                <strong>${esc(d.repairedUnavailableReason)}</strong>
+                ${d.availableTransitions?.length > 0 ? `
+                  <span style="color:var(--text-secondary);">По регламенту IntraService переведите заявку на доступный этап, чтобы открыть статус «Починил»:</span>
+                  <div class="badges-row">
+                    ${d.availableTransitions.map((st) => `
+                      <button type="button" class="btn btn-outline btn-sm" data-transition-id="${st.Id}" data-transition-name="${esc(st.Name)}" ${state.isTransitioningStatus ? 'disabled' : ''}>
+                        ${state.isTransitioningStatus ? 'Перевод...' : `Перевести в «${esc(st.Name)}»`}
+                      </button>
+                    `).join('')}
+                  </div>
+                ` : ''}
+              </div>
+            ` : ''}
+
+            ${d.canComment ? `
+              <div class="field-group" style="margin-bottom:0;">
+                <label class="field-label" for="comment-textarea">
+                  ${state.markAsRepaired && d.isCommentRequiredForRepaired ? 'Комментарий (обязательно)' : 'Комментарий к заявке (необязательно)'}
+                </label>
+                <div class="textarea-box">
+                  <textarea id="comment-textarea" placeholder="Опишите выполненные работы...">${esc(state.commentText)}</textarea>
+                </div>
+              </div>
+            ` : ''}
           </div>
         ` : ''}
+      </section>
 
-        ${renderPhotoCategoryBlock('AVR', d)}
-        ${renderPhotoCategoryBlock('TEST_LIST', d)}
-        ${renderPhotoCategoryBlock('CONFIG_LIST', d)}
+      <!-- 3. AttachmentsCard (collapsible, expanded by default) -->
+      <section class="card">
+        <button type="button" class="collapse-header" id="toggle-docs-btn">
+          <span class="card-title-row">
+            <span class="section-ico">${svgIcon('attachFile', 20)}</span>
+            <span class="card-title">Документы и фотоотчёт</span>
+          </span>
+          <span style="display:inline-flex;align-items:center;gap:6px;">
+            <span class="pill pill-neutral">${state.pendingPhotos.length + d.attachments.length}</span>
+            <span class="collapse-chevron">${svgIcon(state.isDocsExpanded ? 'chevronUp' : 'chevronDown', 20)}</span>
+          </span>
+        </button>
 
-        ${otherAtts.length > 0 ? `
-          <div style="margin-top:8px;">
-            <div style="font-size:13px;font-weight:700;margin-bottom:6px;">Прочие вложения в заявке (${otherAtts.length})</div>
-            <div class="badges-row">
-              ${otherAtts.map((a) => `<button type="button" class="pill pill-neutral" data-open-att="${esc(a.id)}">📎 ${esc(a.name)}</button>`).join('')}
-            </div>
+        ${state.isDocsExpanded ? `
+          <div class="card-collapse-body">
+            ${d.canAttachFiles ? `
+              <div class="doc-buttons-grid">
+                <button type="button" class="btn btn-primary" id="take-photo-btn">${svgIcon('camera', 18)} Сделать фото</button>
+                <button type="button" class="btn btn-outline" id="pick-gallery-btn">${svgIcon('gallery', 18)} Галерея</button>
+              </div>
+            ` : ''}
+
+            ${renderPhotoCategoryBlock('AVR', d)}
+            ${renderPhotoCategoryBlock('TEST_LIST', d)}
+            ${renderPhotoCategoryBlock('CONFIG_LIST', d)}
+
+            ${otherAtts.length > 0 ? `
+              <div>
+                <div style="font-size:13px;font-weight:700;margin-bottom:6px;">Прочие вложения в заявке (${otherAtts.length})</div>
+                <div class="badges-row">
+                  ${otherAtts.map((a) => `<button type="button" class="pill pill-neutral" data-open-att="${esc(a.id)}">${svgIcon('paperclip', 13)} ${esc(a.name)}</button>`).join('')}
+                </div>
+              </div>
+            ` : ''}
           </div>
         ` : ''}
       </section>
@@ -1101,11 +1255,14 @@ function renderDetailBody(d, queued) {
       ${d.history.length > 0 ? `
         <section class="card">
           <button type="button" class="collapse-header" id="toggle-history-btn">
-            <span class="card-title">История (${d.history.length})</span>
-            <span style="color:var(--text-secondary);font-weight:700;">${state.isHistoryExpanded ? '▲' : '▼'}</span>
+            <span class="card-title-row">
+              <span class="section-ico">${svgIcon('history', 20)}</span>
+              <span class="card-title">История (${d.history.length})</span>
+            </span>
+            <span class="collapse-chevron">${svgIcon(state.isHistoryExpanded ? 'chevronUp' : 'chevronDown', 20)}</span>
           </button>
           ${state.isHistoryExpanded ? `
-            <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px;">
+            <div class="card-collapse-body">
               ${d.history.map((h) => `
                 <div class="history-item">
                   <div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--text-tertiary);">
@@ -1122,26 +1279,31 @@ function renderDetailBody(d, queued) {
         </section>
       ` : ''}
 
-      <!-- 5. GeolocationCard (collapsed by default, NO Координаты / На карте action buttons) -->
+      <!-- 5. GeolocationCard (collapsed by default) -->
       <section class="card">
         <div class="collapse-header">
-          <button type="button" id="toggle-geo-btn" style="flex:1;display:flex;align-items:center;justify-content:space-between;text-align:left;gap:8px;">
-            <div>
-              <div class="card-title">Геолокация на объекте</div>
-              <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">
-                ${state.geoLoading ? 'Определение координат...' : (geo?.fullAddress || 'Нажмите для просмотра адреса и источника')}
-              </div>
-            </div>
-            <span style="color:var(--text-secondary);font-weight:700;">${state.isGeoExpanded ? '▲' : '▼'}</span>
+          <button type="button" id="toggle-geo-btn" style="flex:1;display:flex;align-items:center;justify-content:space-between;text-align:left;gap:8px;min-width:0;">
+            <span class="card-title-row">
+              <span class="section-ico">${svgIcon('location', 20)}</span>
+              <span style="min-width:0;">
+                <span class="card-title" style="display:block;">Геолокация на объекте</span>
+                <span style="font-size:12px;color:var(--text-secondary);display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                  ${state.geoLoading ? 'Определение координат...' : (geo?.fullAddress || 'Нажмите для просмотра адреса и источника')}
+                </span>
+              </span>
+            </span>
+            <span class="collapse-chevron">${svgIcon(state.isGeoExpanded ? 'chevronUp' : 'chevronDown', 20)}</span>
           </button>
-          <button type="button" class="btn btn-soft btn-sm" id="refresh-geo-btn" title="Обновить гео">↻</button>
+          <button type="button" class="btn btn-soft btn-sm" style="min-height:34px;padding:4px 8px;" id="refresh-geo-btn" title="Обновить гео">
+            ${svgIcon('refresh', 17)}
+          </button>
         </div>
 
         ${state.isGeoExpanded ? `
-          <div style="margin-top:10px;">
+          <div class="card-collapse-body">
             ${state.geoError ? `<div class="banner banner-error">${esc(state.geoError)}</div>` : ''}
             ${geo ? `
-              <div class="banner banner-sky" style="margin-bottom:8px;">
+              <div class="banner banner-sky">
                 <strong>${esc(geo.placeName || 'Адрес объекта')}</strong>
                 <span>${esc(geo.fullAddress || 'Адрес не определён (координаты сохранены)')}</span>
               </div>
@@ -1173,20 +1335,20 @@ function renderDetailBody(d, queued) {
       </section>
     </main>
 
-    <!-- Bottom Sticky Readiness & Save Bar -->
+    <!-- Centered Bottom Sticky Readiness & Save Bar -->
     <div class="sticky-save-bar">
       <div class="sticky-save-inner">
-        ${state.saveActionMessage ? `<div style="font-size:12px;color:var(--red);font-weight:600;">${esc(state.saveActionMessage)}</div>` : ''}
+        ${state.saveActionMessage ? `<div style="font-size:12px;color:var(--red);font-weight:600;text-align:center;">${esc(state.saveActionMessage)}</div>` : ''}
         <div class="readiness-row">
-          <span class="pill ${readiness.hasAvr ? 'pill-emerald' : 'pill-amber'}">${readiness.hasAvr ? '✓' : '!'} АВР</span>
-          <span class="pill ${readiness.hasTestList ? 'pill-emerald' : 'pill-amber'}">${readiness.hasTestList ? '✓' : '!'} Тест-лист</span>
-          <span class="pill ${readiness.hasValidCounter ? 'pill-emerald' : 'pill-amber'}">
-            ${readiness.hasValidCounter ? `✓ Счётчик: ${esc(groupThousands(state.counterValue))}` : '! Счётчик'}
+          <span class="req-pill ${readiness.hasAvr ? 'ok' : 'miss'}">${svgIcon(readiness.hasAvr ? 'checkCircle' : 'warning', 14)} АВР</span>
+          <span class="req-pill ${readiness.hasTestList ? 'ok' : 'miss'}">${svgIcon(readiness.hasTestList ? 'checkCircle' : 'warning', 14)} Тест-лист</span>
+          <span class="req-pill ${readiness.hasValidCounter ? 'ok' : 'miss'}">
+            ${svgIcon(readiness.hasValidCounter ? 'checkCircle' : 'warning', 14)} ${readiness.hasValidCounter ? `Счётчик: ${esc(groupThousands(state.counterValue))}` : 'Счётчик'}
           </span>
         </div>
         <button type="button" id="save-ticket-btn" class="btn btn-lg btn-full ${state.markAsRepaired ? 'btn-emerald' : 'btn-primary'}"
           ${(!readiness.isReadyToSave || state.isSaving) ? 'disabled' : ''}>
-          ${state.isSaving ? 'Сохранение...' : (queued ? 'Обновить очередь' : 'Сохранить')}
+          ${svgIcon('save', 18)} ${state.isSaving ? 'Сохранение...' : (queued ? 'Обновить очередь' : 'Сохранить')}
         </button>
       </div>
     </div>
@@ -1200,6 +1362,63 @@ function renderModal() {
     return;
   }
 
+  if (m.kind === 'LOGOUT_CONFIRM') {
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:17px;">Выйти из аккаунта?</strong>
+            <button type="button" id="close-logout-modal" style="padding:4px;">${svgIcon('close', 20)}</button>
+          </div>
+          <div style="font-size:14px;color:var(--text-secondary);">Текущая сессия будет завершена.</div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button type="button" class="btn btn-outline-neutral" id="cancel-logout-btn">Отмена</button>
+            <button type="button" class="btn btn-amber" id="confirm-logout-btn">Выйти</button>
+          </div>
+        </div>
+      </div>
+    `;
+    modalRoot.querySelector('#close-logout-modal').onclick =
+      modalRoot.querySelector('#cancel-logout-btn').onclick = () => { state.modal = null; renderModal(); };
+    modalRoot.querySelector('#confirm-logout-btn').onclick = () => {
+      state.modal = null;
+      renderModal();
+      repo.logoutImmediate();
+      state.screen = 'LOGIN';
+      render();
+    };
+    return;
+  }
+
+  if (m.kind === 'TRANSITION_CONFIRM') {
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:17px;">Сменить этап заявки?</strong>
+            <button type="button" id="close-tr-modal" style="padding:4px;">${svgIcon('close', 20)}</button>
+          </div>
+          <div style="font-size:14px;color:var(--text-secondary);">
+            Перевести заявку в статус <strong>«${esc(m.statusName)}»</strong>, чтобы затем открыть статус «Починил»?
+          </div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button type="button" class="btn btn-outline-neutral" id="cancel-tr-btn">Отмена</button>
+            <button type="button" class="btn btn-primary" id="confirm-tr-btn">Перевести</button>
+          </div>
+        </div>
+      </div>
+    `;
+    modalRoot.querySelector('#close-tr-modal').onclick =
+      modalRoot.querySelector('#cancel-tr-btn').onclick = () => { state.modal = null; renderModal(); };
+    modalRoot.querySelector('#confirm-tr-btn').onclick = () => {
+      const { statusId, statusName } = m;
+      state.modal = null;
+      renderModal();
+      performIntermediateTransition(statusId, statusName);
+    };
+    return;
+  }
+
   if (m.kind === 'PHOTO_REVIEW') {
     const imgUrl = m.previewUrls[m.selectedVariant];
     modalRoot.innerHTML = `
@@ -1207,7 +1426,7 @@ function renderModal() {
         <div class="modal-sheet">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong style="font-size:17px;">Проверка скана и выбор формата</strong>
-            <button type="button" id="modal-cancel-photo" style="font-size:20px;padding:4px;">✕</button>
+            <button type="button" id="modal-cancel-photo" style="padding:4px;">${svgIcon('close', 20)}</button>
           </div>
           <img src="${esc(imgUrl)}" alt="Предпросмотр" style="width:100%;max-height:38dvh;object-fit:contain;border-radius:12px;background:#0F172A;">
           <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;">
@@ -1221,7 +1440,7 @@ function renderModal() {
               <button type="button" class="btn btn-sm ${m.selectedDocType === meta.key ? 'btn-emerald' : 'btn-outline-neutral'}"
                 style="justify-content:space-between;" data-choose-doctype="${meta.key}">
                 <span>${esc(meta.shortTitle)} - ${esc(meta.fullTitle)}</span>
-                <span>${m.selectedDocType === meta.key ? '✓' : ''}</span>
+                <span>${m.selectedDocType === meta.key ? svgIcon('checkCircle', 16) : ''}</span>
               </button>
             `).join('')}
           </div>
@@ -1252,7 +1471,7 @@ function renderModal() {
         <div class="modal-sheet">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong style="font-size:17px;">Счётчик копий (АВР)</strong>
-            <button type="button" id="close-counter-modal" style="font-size:20px;">✕</button>
+            <button type="button" id="close-counter-modal">${svgIcon('close', 20)}</button>
           </div>
           ${m.hint ? `<div class="banner banner-warn">${esc(m.hint)}</div>` : ''}
           <div class="input-box">
@@ -1287,7 +1506,7 @@ function renderModal() {
         <div class="modal-sheet">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong style="font-size:17px;">Область счётчика на АВР</strong>
-            <button type="button" id="close-crop-modal" style="font-size:20px;">✕</button>
+            <button type="button" id="close-crop-modal">${svgIcon('close', 20)}</button>
           </div>
           <div style="font-size:13px;color:var(--text-secondary);">Проведите пальцем по фото, чтобы выделить строку со счётчиком.</div>
           <div class="crop-stage" id="crop-stage">
@@ -1360,14 +1579,14 @@ function renderModal() {
         <div class="modal-sheet">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong style="font-size:17px;">Серийный номер (S/N)</strong>
-            <button type="button" id="close-sn-modal" style="font-size:20px;">✕</button>
+            <button type="button" id="close-sn-modal">${svgIcon('close', 20)}</button>
           </div>
           <div style="font-size:12px;color:var(--text-secondary);">Буквы O автоматически заменяются на цифру 0.</div>
           <div class="input-box">
             <input id="manual-sn-input" type="text" autocapitalize="characters" placeholder="Например: CNG9D4V0G3" value="${esc(m.value)}">
           </div>
           <div style="display:flex;gap:8px;justify-content:flex-end;">
-            <button type="button" class="btn btn-soft" id="open-sn-scanner-from-manual">Сканер</button>
+            <button type="button" class="btn btn-soft" id="open-sn-scanner-from-manual">${svgIcon('qrScanner', 16)} Сканер</button>
             <button type="button" class="btn btn-primary" id="save-sn-btn">Сохранить</button>
           </div>
         </div>
@@ -1393,7 +1612,7 @@ function renderModal() {
         <div class="modal-sheet">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong style="font-size:17px;">Сканировать серийный номер</strong>
-            <button type="button" id="close-scan-modal" style="font-size:20px;">✕</button>
+            <button type="button" id="close-scan-modal">${svgIcon('close', 20)}</button>
           </div>
           <div class="camera-video-wrap">
             <video id="serial-scan-video" playsinline muted></video>
@@ -1440,7 +1659,7 @@ function renderModal() {
         <div class="modal-sheet">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong style="font-size:15px;">${esc(m.title)}</strong>
-            <button type="button" id="close-preview-modal" style="font-size:20px;">✕</button>
+            <button type="button" id="close-preview-modal">${svgIcon('close', 20)}</button>
           </div>
           <img src="${esc(m.url)}" alt="${esc(m.title)}" style="width:100%;max-height:70dvh;object-fit:contain;border-radius:10px;background:#0F172A;">
         </div>
@@ -1472,6 +1691,7 @@ function bindEvents() {
       render();
     });
     document.getElementById('grant-geo-btn')?.addEventListener('click', requestGeoOnLogin);
+    document.getElementById('copy-vpn-host-login')?.addEventListener('click', copyDomainToClipboard);
     form?.addEventListener('submit', handleLoginSubmit);
     return;
   }
@@ -1498,13 +1718,11 @@ function bindEvents() {
 
     document.getElementById('list-refresh-btn')?.addEventListener('click', () => loadTickets(true));
     document.getElementById('retry-list-btn')?.addEventListener('click', () => loadTickets(true));
+    document.getElementById('copy-vpn-host-list')?.addEventListener('click', copyDomainToClipboard);
     document.getElementById('sync-outbox-btn')?.addEventListener('click', syncOutboxWithUi);
     document.getElementById('logout-btn')?.addEventListener('click', () => {
-      if (confirm('Выйти из аккаунта IntraService?')) {
-        repo.logoutImmediate();
-        state.screen = 'LOGIN';
-        render();
-      }
+      state.modal = { kind: 'LOGOUT_CONFIRM' };
+      renderModal();
     });
 
     document.querySelectorAll('[data-task-id]').forEach((card) => {
@@ -1525,14 +1743,37 @@ function bindEvents() {
     document.getElementById('detail-refresh-btn')?.addEventListener('click', () => openTicketDetail(state.currentTaskId));
     document.getElementById('detail-retry-btn')?.addEventListener('click', () => openTicketDetail(state.currentTaskId));
 
+    document.getElementById('toggle-info-btn')?.addEventListener('click', () => {
+      state.isInfoExpanded = !state.isInfoExpanded;
+      render();
+    });
+    document.getElementById('toggle-status-btn')?.addEventListener('click', () => {
+      state.isStatusExpanded = !state.isStatusExpanded;
+      render();
+    });
+    document.getElementById('toggle-docs-btn')?.addEventListener('click', () => {
+      state.isDocsExpanded = !state.isDocsExpanded;
+      render();
+    });
+
     document.getElementById('toggle-repaired-btn')?.addEventListener('click', () => {
       state.markAsRepaired = !state.markAsRepaired;
       render();
     });
 
+    document.querySelectorAll('[data-transition-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.modal = {
+          kind: 'TRANSITION_CONFIRM',
+          statusId: Number(btn.dataset.transitionId),
+          statusName: btn.dataset.transitionName
+        };
+        renderModal();
+      });
+    });
+
     document.getElementById('comment-textarea')?.addEventListener('input', (e) => {
       state.commentText = e.target.value;
-      // Update Save button enablement dynamically without re-rendering textarea
       const saveBtn = document.getElementById('save-ticket-btn');
       if (saveBtn && state.detail) {
         const ready = TaskSaveValidator.evaluate({
@@ -1634,7 +1875,9 @@ function render() {
 
 async function bootstrap() {
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      reg.update().catch(() => {});
+    }).catch(() => {});
   }
 
   repo.onUnauthorized = () => {
@@ -1661,7 +1904,6 @@ async function bootstrap() {
     loadTickets(false);
   } else {
     if (repo.session && state.locationStatus !== 'READY') {
-      // Prompt fresh geo check once
       state.screen = 'LOGIN';
     }
     render();

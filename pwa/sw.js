@@ -1,4 +1,4 @@
-const CACHE_NAME = 'intra-pwa-2.3.8';
+const CACHE_NAME = 'intra-pwa-2.3.9';
 
 const PRECACHE_URLS = [
   './',
@@ -6,6 +6,7 @@ const PRECACHE_URLS = [
   './manifest.webmanifest',
   './css/app.css',
   './js/constants.js',
+  './js/icons.js',
   './js/formatters.js',
   './js/ocrParsers.js',
   './js/storage.js',

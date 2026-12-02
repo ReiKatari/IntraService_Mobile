@@ -926,7 +926,7 @@ class IntraRepository(
             }
 
             val rights = form.userTaskRights
-            val toStatuses = rights?.toStatuses.orEmpty()
+            val toStatuses = enrichToStatuses(rights?.toStatuses.orEmpty(), statusesById)
             val targetFromRights = findBestRepairedTarget(toStatuses)
             val targetFromCatalog = allStatuses
                 .firstOrNull { it.name.trim().equals(REPAIRED_STATUS_NAME, ignoreCase = true) }
@@ -945,6 +945,11 @@ class IntraRepository(
                 rights != null && toStatuses.isNotEmpty() && targetFromRights == null ->
                     false to "Перевод в статус «Починил» недоступен из текущего статуса «$currentStatusName»"
                 else -> true to null
+            }
+            val availableTransitions = toStatuses.filter { st ->
+                st.id != task.statusId &&
+                    !isRepairedStatus(st.id, st.name, allRepairedIds) &&
+                    st.name.isNotBlank()
             }
 
             val isCommentRequired = repairedTargetId?.let { statusesById[it]?.isCommentRequired } ?: false
@@ -1010,7 +1015,8 @@ class IntraRepository(
                 canComment = canComment,
                 attachments = attachments,
                 history = historyEvents,
-                addressText = resolvedTicketAddress
+                addressText = resolvedTicketAddress,
+                availableTransitions = availableTransitions
             )
             detailCache[task.id] = detail
             appCompletedRepairedTickets[task.id]?.let { existingCompleted ->
@@ -1044,6 +1050,35 @@ class IntraRepository(
                     return@withContext Result.success(cached)
                 }
             }
+            Result.failure(toIntraException(t))
+        }
+    }
+
+    /**
+     * Performs an immediate status transition (used to advance workflow into a state
+     * from which "Починил" becomes allowed, e.g. В работе / Принята).
+     */
+    suspend fun transitionTicketStatus(
+        taskId: Int,
+        targetStatusId: Int
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            credentialsProvider.currentSession()
+                ?: return@withContext Result.failure(IllegalStateException("Требуется авторизация"))
+            val putResp = api.updateTask(
+                taskId = taskId,
+                body = UpdateTaskRequestDto(
+                    statusId = targetStatusId,
+                    fileTokens = null,
+                    comment = null
+                )
+            )
+            if (!putResp.isSuccessful) {
+                throw IntraHttpException(putResp.code(), parseErrorMessage(putResp))
+            }
+            putResp.body()?.close()
+            Result.success(Unit)
+        } catch (t: Throwable) {
             Result.failure(toIntraException(t))
         }
     }
@@ -1858,6 +1893,20 @@ class IntraRepository(
             return all.filter { it.name.contains(REPAIRED_STATUS_KEYWORD, ignoreCase = true) }
                 .map { it.id }
                 .toSet()
+        }
+
+        fun enrichToStatuses(
+            toStatuses: List<TaskStatusSimpleViewDto>,
+            statusesById: Map<Int, TaskStatusDto>
+        ): List<TaskStatusSimpleViewDto> {
+            return toStatuses.map { item ->
+                if (item.name.isNotBlank()) {
+                    item
+                } else {
+                    val resolvedName = statusesById[item.id]?.name?.trim().orEmpty()
+                    if (resolvedName.isNotEmpty()) item.copy(name = resolvedName) else item
+                }
+            }
         }
 
         fun findBestRepairedTarget(toStatuses: List<TaskStatusSimpleViewDto>): TaskStatusSimpleViewDto? {

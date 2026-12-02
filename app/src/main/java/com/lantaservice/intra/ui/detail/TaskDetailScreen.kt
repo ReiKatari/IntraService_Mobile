@@ -72,6 +72,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FactCheck
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Map
@@ -569,6 +570,8 @@ fun TaskDetailScreen(
                         item {
                             TicketInfoCard(
                                 detail = detail,
+                                expanded = state.isInfoExpanded,
+                                onToggleExpand = viewModel::toggleInfoExpanded,
                                 onCallPhone = { phone ->
                                     val dialIntent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone"))
                                     runCatching { context.startActivity(dialIntent) }
@@ -595,13 +598,17 @@ fun TaskDetailScreen(
                         item {
                             QuickRepairedStatusCard(
                                 detail = detail,
+                                expanded = state.isStatusExpanded,
+                                onToggleExpand = viewModel::toggleStatusExpanded,
                                 markAsRepaired = state.markAsRepaired,
                                 commentText = state.commentText,
                                 isSaving = state.isSaving,
+                                isTransitioningStatus = state.isTransitioningStatus,
                                 onToggleRepaired = {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     viewModel.toggleMarkAsRepaired()
                                 },
+                                onTransitionStatus = viewModel::transitionToIntermediateStatus,
                                 onCommentChange = viewModel::onCommentChange
                             )
                         }
@@ -609,6 +616,8 @@ fun TaskDetailScreen(
                         item {
                             AttachmentsCard(
                                 detail = detail,
+                                expanded = state.isDocsExpanded,
+                                onToggleExpand = viewModel::toggleDocsExpanded,
                                 pendingPhotos = state.pendingPhotos,
                                 nowEpochMs = nowEpochMs,
                                 counterValue = state.counterValue,
@@ -1421,6 +1430,8 @@ private fun CounterInputDialog(
 @Composable
 private fun TicketInfoCard(
     detail: TicketDetail,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
     onCallPhone: (String) -> Unit,
     onOpenAddressOnMap: (String) -> Unit
 ) {
@@ -1435,136 +1446,179 @@ private fun TicketInfoCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onToggleExpand),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                StatusPill(
-                    text = detail.statusName,
-                    isRepaired = detail.isCurrentlyRepaired,
-                    isOverdue = detail.isOverdue && !detail.isCurrentlyRepaired
-                )
-                if (detail.priorityName.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = null,
+                        tint = IntraColors.BrandPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = detail.priorityName,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = IntraColors.TextSecondary,
-                        modifier = Modifier.align(Alignment.CenterVertically)
+                        text = if (expanded) "Информация о заявке" else detail.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = IntraColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
+                Spacer(modifier = Modifier.width(8.dp))
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                    tint = IntraColors.TextSecondary
+                )
             }
 
-            Text(
-                text = detail.name,
-                style = MaterialTheme.typography.titleLarge,
-                color = IntraColors.TextPrimary
-            )
-
-            Text(
-                text = detail.description,
-                style = MaterialTheme.typography.bodyMedium,
-                color = IntraColors.TextSecondary
-            )
-
-            HorizontalDivider(color = IntraColors.SubtleBorder)
-
-            DetailMetaRow(label = "Сервис", value = detail.serviceName.ifBlank { "Не указан" })
-            DetailMetaRow(label = "Заявитель", value = detail.creatorName)
-            if (detail.addressText.isNotBlank()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Адрес",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = IntraColors.TextTertiary,
-                        modifier = Modifier.width(104.dp)
-                    )
-                    Column(
-                        modifier = Modifier.weight(1f),
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = detail.addressText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = IntraColors.TextPrimary,
-                            fontWeight = FontWeight.SemiBold
+                        StatusPill(
+                            text = detail.statusName,
+                            isRepaired = detail.isCurrentlyRepaired,
+                            isOverdue = detail.isOverdue && !detail.isCurrentlyRepaired
                         )
-                        OutlinedButton(
-                            onClick = { onOpenAddressOnMap(detail.addressText) },
-                            modifier = Modifier.height(34.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, IntraColors.BrandPrimary.copy(alpha = 0.45f))
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Map,
-                                contentDescription = null,
-                                tint = IntraColors.BrandPrimary,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
+                        if (detail.priorityName.isNotBlank()) {
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "На карте",
+                                text = detail.priorityName,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = IntraColors.BrandPrimary,
-                                fontWeight = FontWeight.SemiBold
+                                color = IntraColors.TextSecondary,
+                                modifier = Modifier.align(Alignment.CenterVertically)
                             )
                         }
                     }
-                }
-            }
-            if (!detail.creatorPhone.isNullOrBlank()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onCallPhone(detail.creatorPhone) }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+
                     Text(
-                        text = "Телефон",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = IntraColors.TextTertiary,
-                        modifier = Modifier.width(104.dp)
+                        text = detail.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = IntraColors.TextPrimary
                     )
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Phone,
-                            contentDescription = null,
-                            tint = IntraColors.BrandPrimary,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = detail.creatorPhone,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = IntraColors.BrandPrimary,
-                            fontWeight = FontWeight.SemiBold
-                        )
+
+                    Text(
+                        text = detail.description,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = IntraColors.TextSecondary
+                    )
+
+                    HorizontalDivider(color = IntraColors.SubtleBorder)
+
+                    DetailMetaRow(label = "Сервис", value = detail.serviceName.ifBlank { "Не указан" })
+                    DetailMetaRow(label = "Заявитель", value = detail.creatorName)
+                    if (detail.addressText.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Адрес",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = IntraColors.TextTertiary,
+                                modifier = Modifier.width(104.dp)
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = detail.addressText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = IntraColors.TextPrimary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                OutlinedButton(
+                                    onClick = { onOpenAddressOnMap(detail.addressText) },
+                                    modifier = Modifier.height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, IntraColors.BrandPrimary.copy(alpha = 0.45f))
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Map,
+                                        contentDescription = null,
+                                        tint = IntraColors.BrandPrimary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "На карте",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = IntraColors.BrandPrimary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
                     }
+                    if (!detail.creatorPhone.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onCallPhone(detail.creatorPhone) }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Телефон",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = IntraColors.TextTertiary,
+                                modifier = Modifier.width(104.dp)
+                            )
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Phone,
+                                    contentDescription = null,
+                                    tint = IntraColors.BrandPrimary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = detail.creatorPhone,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = IntraColors.BrandPrimary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                    if (detail.createdText.isNotBlank()) {
+                        DetailMetaRow(label = "Создана", value = detail.createdText)
+                    }
+                    if (detail.changedText.isNotBlank()) {
+                        DetailMetaRow(label = "Изменена", value = detail.changedText)
+                    }
+                    DetailMetaRow(
+                        label = "Срок",
+                        value = detail.deadlineText,
+                        valueColor = if (detail.isOverdue) IntraColors.ErrorRed else IntraColors.TextPrimary
+                    )
+                    DetailMetaRow(label = "Исполнители", value = detail.executors)
                 }
             }
-            if (detail.createdText.isNotBlank()) {
-                DetailMetaRow(label = "Создана", value = detail.createdText)
-            }
-            if (detail.changedText.isNotBlank()) {
-                DetailMetaRow(label = "Изменена", value = detail.changedText)
-            }
-            DetailMetaRow(
-                label = "Срок",
-                value = detail.deadlineText,
-                valueColor = if (detail.isOverdue) IntraColors.ErrorRed else IntraColors.TextPrimary
-            )
-            DetailMetaRow(label = "Исполнители", value = detail.executors)
         }
     }
 }
@@ -1599,10 +1653,14 @@ private fun DetailMetaRow(
 @Composable
 private fun QuickRepairedStatusCard(
     detail: TicketDetail,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
     markAsRepaired: Boolean,
     commentText: String,
     isSaving: Boolean,
+    isTransitioningStatus: Boolean,
     onToggleRepaired: () -> Unit,
+    onTransitionStatus: (com.lantaservice.intra.data.model.TaskStatusSimpleViewDto) -> Unit,
     onCommentChange: (String) -> Unit
 ) {
     val toggleBg by animateColorAsState(
@@ -1627,137 +1685,191 @@ private fun QuickRepairedStatusCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Rounded.Build,
-                    contentDescription = null,
-                    tint = IntraColors.BrandPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "Выполнение и статус",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = IntraColors.TextPrimary
-                )
-            }
-
-            when {
-                detail.isCurrentlyRepaired -> {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        color = IntraColors.EmeraldTint
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = null,
-                                tint = IntraColors.EmeraldDeep
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = "Статус «${detail.statusName}» уже установлен",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = IntraColors.EmeraldDeep
-                            )
-                        }
-                    }
-                }
-                detail.canSetRepaired -> {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable(enabled = !isSaving, onClick = onToggleRepaired),
-                        shape = RoundedCornerShape(16.dp),
-                        color = toggleBg,
-                        border = BorderStroke(
-                            1.dp,
-                            if (markAsRepaired) IntraColors.EmeraldDeep else IntraColors.SubtleBorder
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (markAsRepaired) {
-                                        "Выбран статус: ${detail.repairedStatusName}"
-                                    } else {
-                                        "Поставить статус «${detail.repairedStatusName}»"
-                                    },
-                                    color = toggleFg,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = if (markAsRepaired) {
-                                        "После сохранения заявка перейдет на вкладку «Выполнено»"
-                                    } else {
-                                        "Нажмите, чтобы отметить работу выполненной"
-                                    },
-                                    color = if (markAsRepaired) toggleFg.copy(alpha = 0.88f) else IntraColors.TextSecondary,
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            }
-                            if (markAsRepaired) {
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-                !detail.repairedUnavailableReason.isNullOrBlank() -> {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        color = IntraColors.WarningTint
-                    ) {
-                        Text(
-                            text = detail.repairedUnavailableReason,
-                            color = IntraColors.WarningAmber,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(12.dp)
-                        )
-                    }
-                }
-            }
-
-            if (detail.canComment) {
-                val commentRequired = markAsRepaired && detail.isCommentRequiredForRepaired
-                OutlinedTextField(
-                    value = commentText,
-                    onValueChange = onCommentChange,
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !isSaving,
-                    minLines = 2,
-                    maxLines = 4,
-                    label = {
-                        Text(
-                            if (commentRequired) {
-                                "Комментарий (обязательно)"
-                            } else {
-                                "Комментарий к заявке (необязательно)"
-                            }
-                        )
-                    },
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = IntraColors.BrandPrimary,
-                        unfocusedBorderColor = IntraColors.SubtleBorder
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onToggleExpand),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Build,
+                        contentDescription = null,
+                        tint = IntraColors.BrandPrimary,
+                        modifier = Modifier.size(20.dp)
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Выполнение и статус",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = IntraColors.TextPrimary
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                    tint = IntraColors.TextSecondary
                 )
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    when {
+                        detail.isCurrentlyRepaired -> {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                color = IntraColors.EmeraldTint
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = IntraColors.EmeraldDeep
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = "Статус «${detail.statusName}» уже установлен",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = IntraColors.EmeraldDeep
+                                    )
+                                }
+                            }
+                        }
+                        detail.canSetRepaired -> {
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable(enabled = !isSaving && !isTransitioningStatus, onClick = onToggleRepaired),
+                                shape = RoundedCornerShape(16.dp),
+                                color = toggleBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (markAsRepaired) IntraColors.EmeraldDeep else IntraColors.SubtleBorder
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (markAsRepaired) {
+                                                "Выбран статус: ${detail.repairedStatusName}"
+                                            } else {
+                                                "Поставить статус «${detail.repairedStatusName}»"
+                                            },
+                                            color = toggleFg,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = if (markAsRepaired) {
+                                                "После сохранения заявка перейдет на вкладку «Выполнено»"
+                                            } else {
+                                                "Нажмите, чтобы отметить работу выполненной"
+                                            },
+                                            color = if (markAsRepaired) toggleFg.copy(alpha = 0.88f) else IntraColors.TextSecondary,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                    if (markAsRepaired) {
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(28.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        !detail.repairedUnavailableReason.isNullOrBlank() -> {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp),
+                                color = IntraColors.WarningTint
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = detail.repairedUnavailableReason,
+                                        color = IntraColors.WarningAmber,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (detail.availableTransitions.isNotEmpty()) {
+                                        Text(
+                                            text = "По регламенту IntraService сначала переведите заявку на доступный промежуточный этап:",
+                                            color = IntraColors.TextSecondary,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            detail.availableTransitions.forEach { st ->
+                                                OutlinedButton(
+                                                    onClick = { onTransitionStatus(st) },
+                                                    enabled = !isTransitioningStatus && !isSaving,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                    border = BorderStroke(1.dp, IntraColors.BrandPrimary)
+                                                ) {
+                                                    Text(
+                                                        text = if (isTransitioningStatus) "Перевод..." else "Перевести в «${st.name}»",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = IntraColors.BrandPrimary
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (detail.canComment) {
+                        val commentRequired = markAsRepaired && detail.isCommentRequiredForRepaired
+                        OutlinedTextField(
+                            value = commentText,
+                            onValueChange = onCommentChange,
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !isSaving,
+                            minLines = 2,
+                            maxLines = 4,
+                            label = {
+                                Text(
+                                    if (commentRequired) {
+                                        "Комментарий (обязательно)"
+                                    } else {
+                                        "Комментарий к заявке (необязательно)"
+                                    }
+                                )
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = IntraColors.BrandPrimary,
+                                unfocusedBorderColor = IntraColors.SubtleBorder
+                            )
+                        )
+                    }
+                }
             }
         }
     }
@@ -1766,6 +1878,8 @@ private fun QuickRepairedStatusCard(
 @Composable
 private fun AttachmentsCard(
     detail: TicketDetail,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
     pendingPhotos: List<PendingPhoto>,
     nowEpochMs: Long,
     counterValue: String,
@@ -1798,11 +1912,14 @@ private fun AttachmentsCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onToggleExpand),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Icon(
                         imageVector = Icons.Rounded.AttachFile,
                         contentDescription = null,
@@ -1816,12 +1933,26 @@ private fun AttachmentsCard(
                         color = IntraColors.TextPrimary
                     )
                 }
-                Text(
-                    text = "${detail.attachments.size + pendingPhotos.size}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = IntraColors.TextSecondary
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "${detail.attachments.size + pendingPhotos.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = IntraColors.TextSecondary
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                        tint = IntraColors.TextSecondary
+                    )
+                }
             }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
 
             if (detail.canAttachFiles) {
                 Row(
@@ -2013,6 +2144,8 @@ private fun AttachmentsCard(
                             )
                         }
                     }
+                }
+            }
                 }
             }
         }

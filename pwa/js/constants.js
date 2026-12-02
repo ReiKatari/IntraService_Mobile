@@ -1,7 +1,7 @@
 export const FIXED_BASE_URL = 'https://intra.lantaservice.com';
 export const SERVER_HOST_DISPLAY = 'intra.lantaservice.com';
-export const APP_VERSION = '2.3.8';
-export const APP_BUILD = 25;
+export const APP_VERSION = '2.3.9';
+export const APP_BUILD = 26;
 
 export const ALLOWED_LIST_STATUS_NAMES = [
   'доведена до сп',

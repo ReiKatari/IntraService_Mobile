@@ -114,4 +114,23 @@ final class IntraLogicTests: XCTestCase {
         XCTAssertTrue(comment.contains("подъезд 2"))
         XCTAssertTrue(comment.contains("[Отложенная отправка: попытка от 02.12.2026 10:05]"))
     }
+
+    func testEnrichToStatusesAndVpnBlockedHttpDetection() {
+        let catalog: [Int: TaskStatusDto] = [
+            21: TaskStatusDto(Id: 21, Name: "Починил", IsInitial: false, IsCommentRequired: false, IsFinal: false),
+            22: TaskStatusDto(Id: 22, Name: "В работе", IsInitial: false, IsCommentRequired: false, IsFinal: false)
+        ]
+        let enriched = IntraDomainLogic.enrichToStatuses([
+            TaskStatusSimpleViewDto(Id: 22, Name: ""),
+            TaskStatusSimpleViewDto(Id: 21, Name: nil)
+        ], statusById: catalog)
+        XCTAssertEqual(enriched.first?.name, "В работе")
+        XCTAssertEqual(enriched.last?.name, "Починил")
+        XCTAssertEqual(IntraDomainLogic.findBestRepairedTarget(in: enriched)?.id, 21)
+
+        XCTAssertTrue(IntraDomainLogic.isVpnBlockedHttpResponse(statusCode: 403, contentType: "text/html", vpnActive: true))
+        XCTAssertTrue(IntraDomainLogic.isVpnBlockedHttpResponse(statusCode: 502, contentType: nil, vpnActive: true))
+        XCTAssertFalse(IntraDomainLogic.isVpnBlockedHttpResponse(statusCode: 403, contentType: "application/json", vpnActive: true))
+        XCTAssertFalse(IntraDomainLogic.isVpnBlockedHttpResponse(statusCode: 502, contentType: nil, vpnActive: false))
+    }
 }
