@@ -1,0 +1,69 @@
+name: Deploy IntraService Mobile PWA
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'pwa/**'
+      - '.github/workflows/deploy-pwa.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-pwa
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run PWA unit tests
+        run: node --test pwa/tests/pwa-logic.test.mjs
+
+      - name: Check zero forbidden dashes in PWA
+        run: |
+          python3 -c '
+          import pathlib
+          bad = ["\u2014", "\u2013", "\u2012", "\u2015"]
+          hits = []
+          for p in pathlib.Path("pwa").rglob("*"):
+              if p.is_file() and p.suffix in {".html", ".css", ".js", ".mjs", ".json", ".webmanifest"}:
+                  txt = p.read_text("utf-8", errors="ignore")
+                  for ch in bad:
+                      if ch in txt:
+                          hits.append(f"{p}: {repr(ch)}")
+          assert not hits, f"Forbidden dashes found: {hits}"
+          print("Zero forbidden dashes check passed.")
+          '
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: 'pwa'
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    needs: test-and-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

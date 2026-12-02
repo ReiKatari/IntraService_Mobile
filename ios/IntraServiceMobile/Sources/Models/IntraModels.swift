@@ -1,0 +1,437 @@
+import Foundation
+
+enum IntraConfig {
+    static let fixedBaseURL = "https://intra.lantaservice.com"
+    static let serverDisplayHost = "intra.lantaservice.com"
+    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.3.8"
+    static let allowedListStatusNames: Set<String> = [
+        "доведена до сп",
+        "направлен си",
+        "эскалация исполнителю"
+    ]
+    static let repairedStatusName = "Починил"
+    static let repairedStatusKeyword = "починил"
+}
+
+// MARK: - API DTOs
+
+struct CurrentUserDto: Codable {
+    let Id: Int
+    let Login: String?
+    let Name: String?
+    let Email: String?
+    let Phone: String?
+    let MobilePhone: String?
+    let Position: String?
+    let CompanyId: Int?
+    let RoleId: Int?
+    let RoleType: Int?
+    let IsArchive: Bool?
+}
+
+struct TaskStatusDto: Codable {
+    let Id: Int
+    let Name: String
+    let IsInitial: Bool?
+    let IsCommentRequired: Bool?
+    let IsFinal: Bool?
+}
+
+struct PaginatorDto: Codable {
+    let Count: Int?
+    let Page: Int?
+    let PageCount: Int?
+    let PageSize: Int?
+    let CountOnPage: Int?
+}
+
+/// IntraService may return Paginator either as an object or a 1-element array.
+enum PaginatorContainer: Codable {
+    case single(PaginatorDto)
+    case list([PaginatorDto])
+
+    var value: PaginatorDto? {
+        switch self {
+        case .single(let d): return d
+        case .list(let arr): return arr.first
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let single = try? container.decode(PaginatorDto.self) {
+            self = .single(single)
+        } else if let arr = try? container.decode([PaginatorDto].self) {
+            self = .list(arr)
+        } else {
+            self = .list([])
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .single(let d): try container.encode(d)
+        case .list(let arr): try container.encode(arr)
+        }
+    }
+}
+
+struct TaskSummaryDto: Codable {
+    let Id: Int
+    let Name: String?
+    let Description: String?
+    let StatusId: Int?
+    let StatusName: String?
+    let StatusIsFinal: Bool?
+    let PriorityId: Int?
+    let PriorityName: String?
+    let ServiceId: Int?
+    let ServiceName: String?
+    let Created: String?
+    let Changed: String?
+    let Deadline: String?
+    let Closed: String?
+    let Creator: String?
+    let CreatorPhone: String?
+    let CreatorMobilePhone: String?
+    let Executors: String?
+    let FileIds: String?
+    let FileNames: String?
+    let Files: String?
+    let ResolutionOverdue: Bool?
+}
+
+struct TaskListResponseDto: Codable {
+    let Tasks: [TaskSummaryDto]?
+    let Statuses: [TaskStatusDto]?
+    let Paginator: PaginatorContainer?
+}
+
+struct TaskStatusSimpleViewDto: Codable {
+    let Id: Int
+    let Name: String?
+}
+
+struct UserTaskRightsDto: Codable {
+    let Status: Int?
+    let Files: Int?
+    let Comment: Int?
+    let ToStatuses: [TaskStatusSimpleViewDto]?
+}
+
+struct TaskFormDto: Codable {
+    let Task: TaskSummaryDto?
+    let Statuses: [TaskStatusDto]?
+    let UserTaskRights: UserTaskRightsDto?
+}
+
+struct TaskLifetimeResponseDto: Codable {
+    let TaskLifetimes: [[String: AnyCodableValue]]?
+    let Statuses: [TaskStatusDto]?
+}
+
+struct UpdateTaskRequestDto: Codable {
+    let StatusId: Int?
+    let FileTokens: String?
+    let Comment: String?
+}
+
+enum AnyCodableValue: Codable {
+    case string(String)
+    case int(Int)
+    case double(Double)
+    case bool(Bool)
+    case null
+    case other
+
+    var stringValue: String? {
+        switch self {
+        case .string(let s): return s
+        case .int(let i): return String(i)
+        case .double(let d): return String(d)
+        case .bool(let b): return b ? "true" : "false"
+        case .null, .other: return nil
+        }
+    }
+
+    var intValue: Int? {
+        switch self {
+        case .int(let i): return i
+        case .string(let s): return Int(s)
+        case .double(let d): return Int(d)
+        default: return nil
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let i = try? container.decode(Int.self) {
+            self = .int(i)
+        } else if let d = try? container.decode(Double.self) {
+            self = .double(d)
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else {
+            self = .other
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try container.encode(s)
+        case .int(let i): try container.encode(i)
+        case .double(let d): try container.encode(d)
+        case .bool(let b): try container.encode(b)
+        case .null, .other: try container.encodeNil()
+        }
+    }
+}
+
+// MARK: - Domain Models
+
+struct UserSession: Codable, Equatable {
+    let baseUrl: String
+    let login: String
+    let password: String
+    let authCookieHeader: String?
+    let userId: Int
+    let displayName: String
+    let email: String?
+    let phone: String?
+    let position: String?
+    let roleType: Int?
+}
+
+enum PhotoDocumentType: String, Codable, CaseIterable, Identifiable {
+    case avr = "AVR"
+    case testList = "TEST_LIST"
+    case configList = "CONFIG_LIST"
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .avr: return "АВР"
+        case .testList: return "Тест-лист"
+        case .configList: return "Лист конфигурации"
+        }
+    }
+
+    var fullTitle: String {
+        switch self {
+        case .avr: return "Акт выполненных работ"
+        case .testList: return "Тест-лист печати"
+        case .configList: return "Лист конфигурации"
+        }
+    }
+
+    var descriptionText: String {
+        switch self {
+        case .avr: return "Обязательно. Счётчик копий на бланке определяется автоматически"
+        case .testList: return "Обязательно. Подтверждение качества печати после работ"
+        case .configList: return "При необходимости. Сетевые и системные параметры устройства"
+        }
+    }
+
+    var filePrefix: String {
+        switch self {
+        case .avr: return "AVR"
+        case .testList: return "TestList"
+        case .configList: return "ConfigList"
+        }
+    }
+
+    var isRequired: Bool {
+        switch self {
+        case .avr, .testList: return true
+        case .configList: return false
+        }
+    }
+
+    var captureButtonLabel: String {
+        switch self {
+        case .avr: return "Снять АВР"
+        case .testList: return "Снять ТЛ"
+        case .configList: return "Снять ЛК"
+        }
+    }
+}
+
+struct TaskAttachment: Identifiable, Codable, Equatable {
+    let id: String
+    let name: String
+    let isImage: Bool
+    let url: String
+}
+
+struct TicketItem: Identifiable, Codable, Equatable {
+    let id: Int
+    let name: String
+    let descriptionPreview: String
+    let statusId: Int?
+    let statusName: String
+    let priorityId: Int?
+    let priorityName: String
+    let serviceName: String
+    let creatorName: String
+    let createdText: String
+    let changedText: String
+    let changedRaw: String
+    let deadlineText: String
+    let isOverdue: Bool
+    let attachmentCount: Int
+    let hasHadRepairedStatus: Bool
+    let isLifetimeChecked: Bool
+}
+
+struct TicketLifetimeEvent: Identifiable, Equatable {
+    let id = UUID()
+    let dateText: String
+    let editorName: String
+    let statusId: Int?
+    let statusName: String
+    let comment: String
+    let addedFiles: [String]
+    let removedFiles: [String]
+}
+
+struct TicketDetail: Identifiable, Equatable {
+    let id: Int
+    let name: String
+    let description: String
+    let statusId: Int?
+    let statusName: String
+    let priorityName: String
+    let serviceName: String
+    let creatorName: String
+    let creatorPhone: String?
+    let executors: String
+    let createdText: String
+    let changedText: String
+    let deadlineText: String
+    let isOverdue: Bool
+    let isCurrentlyRepaired: Bool
+    let hasHadRepairedStatus: Bool
+    let canSetRepaired: Bool
+    let repairedStatusId: Int?
+    let repairedStatusName: String
+    let isCommentRequiredForRepaired: Bool
+    let repairedUnavailableReason: String?
+    let canAttachFiles: Bool
+    let canComment: Bool
+    let attachments: [TaskAttachment]
+    let history: [TicketLifetimeEvent]
+    let addressText: String
+}
+
+struct PendingPhoto: Identifiable, Equatable {
+    let id: String
+    let fileURL: URL
+    var nameWithoutExt: String
+    let sizeBytes: Int64
+    var documentType: PhotoDocumentType
+    let createdAtEpochMs: Int64
+}
+
+struct GeoAddressSnapshot: Codable, Equatable {
+    var latitude: Double
+    var longitude: Double
+    var accuracyMeters: Double
+    var capturedAtEpochMs: Int64
+    var capturedAtText: String
+    var sourceLabel: String
+    var postalCode: String
+    var region: String
+    var district: String
+    var suburb: String
+    var locality: String
+    var street: String
+    var houseNumber: String
+    var fullAddress: String
+    var addressResolved: Bool
+    var jammerSuspected: Bool
+    var warningNote: String?
+    var placeName: String
+    var altitudeMeters: Double?
+    var providerCount: Int
+    var geocoderProvider: String
+    var entrance: String
+
+    func formatCoordinates() -> String {
+        String(format: Locale(identifier: "en_US_POSIX"), "%.6f, %.6f", latitude, longitude)
+    }
+
+    func accuracyQualityLabel() -> String {
+        if accuracyMeters <= 0 { return "не указана" }
+        if accuracyMeters <= 30 { return "высокая" }
+        if accuracyMeters <= 80 { return "средняя" }
+        return "приблизительная"
+    }
+
+    func formatSummaryForComment() -> String {
+        var lines: [String] = []
+        let addressPart = fullAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !addressPart.isEmpty {
+            let cleanEntrance = entrance.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanEntrance.isEmpty && !addressPart.localizedCaseInsensitiveContains("подъезд") {
+                lines.append("Геолокация: \(addressPart), подъезд \(cleanEntrance)")
+            } else {
+                lines.append("Геолокация: \(addressPart)")
+            }
+        } else {
+            lines.append("Геолокация: адрес уточняется (офлайн)")
+        }
+        let cleanPlace = placeName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanPlace.isEmpty && !addressPart.localizedCaseInsensitiveContains(cleanPlace) {
+            lines.append("Объект: \(cleanPlace)")
+        }
+        let accText = accuracyMeters > 0
+            ? "~\(Int(accuracyMeters.rounded())) м (\(accuracyQualityLabel()))"
+            : "не указана"
+        lines.append("Координаты: \(formatCoordinates()) (точность \(accText), источник: \(sourceLabel), время: \(capturedAtText))")
+        if let note = warningNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+            lines.append("Примечание по навигации: \(note)")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+struct PendingOutboxPhotoRef: Codable, Equatable {
+    let id: String
+    let fileName: String
+    let nameWithoutExt: String
+    let documentType: PhotoDocumentType
+}
+
+struct PendingOutboxEntry: Codable, Identifiable, Equatable {
+    var id: String { "\(userId):\(taskId)" }
+    let taskId: Int
+    let userId: Int
+    let taskTitle: String
+    let newStatusId: Int?
+    let repairedStatusName: String
+    let ticketSnapshot: TicketItem?
+    let userComment: String
+    let counterValue: String
+    let serialNumber: String
+    let photoCounts: [String: Int]
+    let geoSnapshot: GeoAddressSnapshot?
+    let recordedAtEpochMs: Int64
+    let recordedAtText: String
+    var attemptCount: Int
+    var lastError: String?
+    let photos: [PendingOutboxPhotoRef]
+}
+
+struct TicketSaveResult {
+    let movedToRepairedTab: Bool
+    let attachedCount: Int
+    let statusChanged: Bool
+    let deferred: Bool
+}

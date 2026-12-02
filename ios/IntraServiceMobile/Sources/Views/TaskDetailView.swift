@@ -1,0 +1,884 @@
+import PhotosUI
+import SwiftUI
+import UIKit
+import VisionKit
+
+struct TaskDetailView: View {
+    let taskId: Int
+    @ObservedObject var repository: IntraRepository
+    @ObservedObject var locationService: LocationService
+    let onSavedSwitchToCompleted: (Bool) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var detail: TicketDetail?
+    @State private var isLoading = true
+    @State private var loadError: String?
+
+    @State private var markAsRepaired = false
+    @State private var commentText = ""
+    @State private var pendingPhotos: [PendingPhoto] = []
+    @State private var counterValue = ""
+    @State private var counterSourceLabel = ""
+    @State private var detectedCounterRoi: NormalizedCounterRect?
+    @State private var serialNumber = ""
+    @State private var geoSnapshot: GeoAddressSnapshot?
+
+    @State private var isHistoryExpanded = false
+    @State private var isGeoExpanded = false
+    @State private var isSaving = false
+    @State private var actionError: String?
+
+    // Modals & pickers
+    @State private var showDocScanner = false
+    @State private var showFallbackCamera = false
+    @State private var showPhotoPicker = false
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var preselectedDocType: PhotoDocumentType?
+    @State private var capturedRawImage: UIImage?
+    @State private var showReviewSheet = false
+
+    @State private var showManualCounterAlert = false
+    @State private var manualCounterDraft = ""
+    @State private var showCropSheet = false
+    @State private var showSerialScanner = false
+    @State private var showManualSerialAlert = false
+    @State private var manualSerialDraft = ""
+    @State private var previewImage: UIImage?
+    @State private var showPreviewSheet = false
+
+    @State private var nowEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    private let lockTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    private var hasChanges: Bool {
+        !pendingPhotos.isEmpty ||
+        !commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+        markAsRepaired ||
+        TaskSaveValidator.isValidCounter(counterValue) ||
+        !serialNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                topBar
+                if isLoading {
+                    ProgressView("Загрузка заявки #\(taskId)...")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let loadError {
+                    VStack(spacing: 12) {
+                        Text(loadError).foregroundColor(IntraColors.errorRed)
+                        Button("Повторить") { Task { await loadDetailAsync() } }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let d = detail {
+                    detailScroll(d)
+                }
+            }
+            .background(IntraColors.backgroundIce.ignoresSafeArea())
+
+            if let d = detail {
+                bottomStickyBar(d)
+            }
+        }
+        .navigationBarHidden(true)
+        .task {
+            await loadDetailAsync()
+        }
+        .onReceive(lockTimer) { _ in
+            nowEpochMs = Int64(Date().timeIntervalSince1970 * 1000)
+        }
+        .sheet(isPresented: $showDocScanner) {
+            VisionDocumentScannerView { img in
+                if let img {
+                    capturedRawImage = img
+                    showReviewSheet = true
+                }
+            }
+        }
+        .sheet(isPresented: $showFallbackCamera) {
+            SystemCameraPickerView(sourceType: .camera) { img in
+                if let img {
+                    capturedRawImage = img
+                    showReviewSheet = true
+                }
+            }
+        }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $selectedPhotoItem, matching: .images)
+        .onChange(of: selectedPhotoItem) { item in
+            guard let item else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self),
+                   let img = UIImage(data: data) {
+                    await MainActor.run {
+                        capturedRawImage = img
+                        selectedPhotoItem = nil
+                        showReviewSheet = true
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showReviewSheet) {
+            if let img = capturedRawImage {
+                PhotoReviewSheet(
+                    rawImage: img,
+                    preselectedDocType: preselectedDocType,
+                    onAttach: { processedImg, _, docType in
+                        showReviewSheet = false
+                        attachProcessedPhoto(processedImg, docType: docType)
+                    },
+                    onCancel: {
+                        showReviewSheet = false
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $showCropSheet) {
+            if let avrPhoto = pendingPhotos.first(where: { $0.documentType == .avr }),
+               let uiImg = UIImage(contentsOfFile: avrPhoto.fileURL.path) {
+                CounterCropSheet(
+                    image: uiImg,
+                    initialNormalizedRect: detectedCounterRoi,
+                    onRecognized: { digits in
+                        counterValue = digits
+                        counterSourceLabel = "CROP"
+                        showCropSheet = false
+                    },
+                    onCancel: { showCropSheet = false }
+                )
+            }
+        }
+        .sheet(isPresented: $showSerialScanner) {
+            SerialScannerView(
+                initialSerial: serialNumber,
+                onConfirm: { norm in
+                    serialNumber = norm
+                    showSerialScanner = false
+                },
+                onCancel: { showSerialScanner = false }
+            )
+        }
+        .sheet(isPresented: $showPreviewSheet) {
+            if let img = previewImage {
+                NavigationStack {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFit()
+                        .background(Color.black)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Закрыть") { showPreviewSheet = false }
+                            }
+                        }
+                }
+            }
+        }
+        .alert("Счётчик копий (АВР)", isPresented: $showManualCounterAlert) {
+            TextField("Например: 2320", text: $manualCounterDraft)
+                .keyboardType(.numberPad)
+            Button("Сохранить") {
+                counterValue = TaskSaveValidator.normalizeCounterDigits(manualCounterDraft)
+                counterSourceLabel = counterValue.isEmpty ? "" : "MANUAL"
+            }
+            Button("Отмена", role: .cancel) {}
+        }
+        .alert("Серийный номер (S/N)", isPresented: $showManualSerialAlert) {
+            TextField("Например: CNG9D4V0G3", text: $manualSerialDraft)
+                .textInputAutocapitalization(.characters)
+            Button("Сохранить") {
+                serialNumber = EquipmentScanParser.normalizePrinterSerial(manualSerialDraft)
+            }
+            Button("Отмена", role: .cancel) {}
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            Button { dismiss() } label: {
+                Image(systemName: "chevron.left")
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.16))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Заявка #\(taskId)").font(.headline).foregroundColor(.white)
+                Text(detail?.statusName ?? "Загрузка...").font(.caption).foregroundColor(.white.opacity(0.9))
+            }
+            Spacer()
+            Button {
+                Task { await loadDetailAsync() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.body.weight(.semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.16))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(IntraColors.headerGradient.ignoresSafeArea(edges: .top))
+    }
+
+    private func detailScroll(_ d: TicketDetail) -> some View {
+        let queued = repository.outboxEntries.first { $0.taskId == taskId }
+        return ScrollView {
+            VStack(spacing: 12) {
+                if let q = queued {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("В очереди отложенной отправки (\(q.recordedAtText))")
+                            .font(.subheadline.bold())
+                        Text("Попыток: \(q.attemptCount). \(q.lastError ?? "")")
+                            .font(.caption)
+                        HStack {
+                            Button("Отправить сейчас") {
+                                Task {
+                                    await repository.syncPendingOutboxNow()
+                                    await loadDetailAsync()
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(IntraColors.warningAmber)
+
+                            Button("Отменить") {
+                                if let uid = repository.currentSession?.userId {
+                                    OfflineStore.shared.removeOutboxEntry(userId: uid, taskId: taskId)
+                                    repository.refreshOutboxState()
+                                    markAsRepaired = false
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(IntraColors.warningTint)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                }
+
+                ticketInfoCard(d)
+                quickRepairedStatusCard(d)
+                attachmentsCard(d)
+
+                if !d.history.isEmpty {
+                    historyCard(d)
+                }
+                geolocationCard()
+            }
+            .padding(14)
+            .padding(.bottom, 120)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func ticketInfoCard(_ d: TicketDetail) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                IntraPill(text: d.statusName)
+                if !d.priorityName.isEmpty {
+                    IntraPill(text: d.priorityName, fg: IntraColors.textSecondary, bg: IntraColors.backgroundIce)
+                }
+            }
+            Text(d.name).font(.headline).foregroundColor(IntraColors.textPrimary)
+            if !d.description.isEmpty {
+                Text(d.description).font(.subheadline).foregroundColor(IntraColors.textSecondary)
+            }
+            Divider()
+            if !d.addressText.isEmpty {
+                HStack(alignment: .center) {
+                    Text("Адрес").font(.caption).foregroundColor(IntraColors.textTertiary)
+                    Spacer()
+                    Text(d.addressText).font(.caption.weight(.semibold)).multilineTextAlignment(.trailing)
+                    Button("На карте") {
+                        let enc = d.addressText.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+                        if let url = URL(string: "http://maps.apple.com/?q=\(enc)") {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    .font(.caption.bold())
+                    .buttonStyle(.bordered)
+                }
+            }
+            kvRow("Сервис", d.serviceName)
+            kvRow("Заявитель", d.creatorName)
+            if let phone = d.creatorPhone, !phone.isEmpty {
+                kvRow("Телефон", phone)
+            }
+            kvRow("Создана", d.createdText)
+            kvRow("Изменена", d.changedText)
+            kvRow("Срок", d.deadlineText, highlightRed: d.isOverdue)
+            kvRow("Исполнители", d.executors)
+        }
+        .intraCard(borderColor: d.isOverdue ? IntraColors.errorRed.opacity(0.6) : IntraColors.subtleBorder)
+    }
+
+    @ViewBuilder
+    private func kvRow(_ key: String, _ value: String, highlightRed: Bool = false) -> some View {
+        if !value.isEmpty {
+            HStack(alignment: .top) {
+                Text(key).font(.caption).foregroundColor(IntraColors.textTertiary).frame(width: 92, alignment: .leading)
+                Spacer()
+                Text(value)
+                    .font(.caption.weight(highlightRed ? .bold : .regular))
+                    .foregroundColor(highlightRed ? IntraColors.errorRed : IntraColors.textPrimary)
+                    .multilineTextAlignment(.trailing)
+            }
+        }
+    }
+
+    private func quickRepairedStatusCard(_ d: TicketDetail) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Выполнение и статус").font(.headline)
+
+            if d.isCurrentlyRepaired {
+                Text("Статус «\(d.repairedStatusName)» уже установлен")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(IntraColors.emeraldDeep)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(IntraColors.emeraldTint)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+            } else if d.canSetRepaired {
+                Button {
+                    markAsRepaired.toggle()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(markAsRepaired ? "Выбран статус: \(d.repairedStatusName)" : "Поставить статус «\(d.repairedStatusName)»")
+                                .font(.subheadline.bold())
+                            Text(markAsRepaired ? "После сохранения заявка перейдёт на вкладку «Выполнено»" : "Нажмите, чтобы отметить работу выполненной")
+                                .font(.caption)
+                                .opacity(0.88)
+                        }
+                        Spacer()
+                        if markAsRepaired {
+                            Image(systemName: "checkmark.circle.fill").font(.title3)
+                        }
+                    }
+                    .foregroundColor(markAsRepaired ? .white : IntraColors.textPrimary)
+                    .padding(14)
+                    .background(markAsRepaired ? IntraColors.emeraldSuccess : IntraColors.backgroundIce)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(markAsRepaired ? IntraColors.emeraldDeep : IntraColors.subtleBorder, lineWidth: 1.5)
+                    )
+                }
+                .buttonStyle(.plain)
+            } else if let reason = d.repairedUnavailableReason {
+                Text(reason)
+                    .font(.caption.weight(.medium))
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(IntraColors.warningTint)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+
+            if d.canComment {
+                Text(markAsRepaired && d.isCommentRequiredForRepaired ? "Комментарий (обязательно)" : "Комментарий к заявке (необязательно)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(IntraColors.textSecondary)
+                TextEditor(text: $commentText)
+                    .frame(minHeight: 74)
+                    .padding(6)
+                    .background(IntraColors.surfaceMuted)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
+            }
+        }
+        .intraCard()
+    }
+
+    private func attachmentsCard(_ d: TicketDetail) -> some View {
+        let otherAtts = d.attachments.filter { PhotoDocumentTypeLock.detectTypeFromFileName($0.name) == nil }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Документы и фотоотчёт").font(.headline)
+                Spacer()
+                IntraPill(text: "\(pendingPhotos.count + d.attachments.count)", fg: IntraColors.textSecondary, bg: IntraColors.backgroundIce)
+            }
+
+            if d.canAttachFiles {
+                HStack(spacing: 8) {
+                    Button {
+                        openCapture(for: nil)
+                    } label: {
+                        Label("Сделать фото", systemImage: "camera.fill").frame(maxWidth: .infinity).frame(height: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(IntraColors.brandPrimary)
+
+                    Button {
+                        preselectedDocType = nil
+                        showPhotoPicker = true
+                    } label: {
+                        Label("Галерея", systemImage: "photo").frame(maxWidth: .infinity).frame(height: 44)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            ForEach(PhotoDocumentType.allCases) { dt in
+                photoCategoryBox(dt, detail: d)
+            }
+
+            if !otherAtts.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Прочие вложения в заявке (\(otherAtts.count))").font(.caption.bold())
+                    ForEach(otherAtts) { att in
+                        Button {
+                            openServerAttachment(att)
+                        } label: {
+                            Label(att.name, systemImage: "paperclip").font(.caption)
+                        }
+                    }
+                }
+            }
+        }
+        .intraCard()
+    }
+
+    private func photoCategoryBox(_ dt: PhotoDocumentType, detail: TicketDetail) -> some View {
+        let ofType = pendingPhotos.filter { $0.documentType == dt }
+        let serverOfType = detail.attachments.filter { PhotoDocumentTypeLock.detectTypeFromFileName($0.name) == dt }
+        let hasAny = !ofType.isEmpty || !serverOfType.isEmpty
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(dt.shortTitle).font(.subheadline.bold())
+                        if hasAny {
+                            IntraPill(text: "Приложено: \(ofType.count + serverOfType.count)", fg: IntraColors.emeraldDeep, bg: IntraColors.emeraldTint)
+                        } else if dt.isRequired {
+                            IntraPill(text: "Обязательно", fg: IntraColors.warningAmber, bg: IntraColors.warningTint)
+                        } else {
+                            IntraPill(text: "Необязательно", fg: IntraColors.textSecondary, bg: IntraColors.backgroundIce)
+                        }
+                    }
+                    Text(dt.descriptionText).font(.caption).foregroundColor(IntraColors.textSecondary)
+                }
+                Spacer()
+                if detail.canAttachFiles {
+                    Button {
+                        openCapture(for: dt)
+                    } label: {
+                        Text(dt.captureButtonLabel).font(.caption.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(dt.isRequired ? IntraColors.emeraldSuccess : IntraColors.brandPrimary)
+                }
+            }
+
+            if !ofType.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(ofType) { p in
+                            VStack(spacing: 6) {
+                                ZStack(alignment: .topTrailing) {
+                                    if let img = UIImage(contentsOfFile: p.fileURL.path) {
+                                        Image(uiImage: img)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 112, height: 104)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            .onTapGesture {
+                                                previewImage = img
+                                                showPreviewSheet = true
+                                            }
+                                    }
+                                    Button {
+                                        pendingPhotos.removeAll { $0.id == p.id }
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundColor(IntraColors.errorRed)
+                                            .background(Color.white.clipShape(Circle()))
+                                    }
+                                    .padding(4)
+                                }
+                                if PhotoDocumentTypeLock.canChangeType(createdAtEpochMs: p.createdAtEpochMs, nowEpochMs: nowEpochMs) {
+                                    Button {
+                                        cyclePhotoType(photoId: p.id)
+                                    } label: {
+                                        Text("Сменить (\(PhotoDocumentTypeLock.formatRemainingMmSs(createdAtEpochMs: p.createdAtEpochMs, nowEpochMs: nowEpochMs)))")
+                                            .font(.caption2.bold())
+                                    }
+                                    .buttonStyle(.bordered)
+                                } else {
+                                    Text("Зафиксировано").font(.caption2).foregroundColor(IntraColors.textTertiary)
+                                }
+                            }
+                            .padding(6)
+                            .background(Color.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
+                        }
+                    }
+                }
+            }
+
+            ForEach(serverOfType) { att in
+                Button {
+                    openServerAttachment(att)
+                } label: {
+                    IntraPill(text: "На сервере: \(att.name)", fg: IntraColors.skyText, bg: IntraColors.skyTint)
+                }
+            }
+
+            if dt == .avr {
+                avrCounterBanner(hasAvrPhoto: !ofType.isEmpty)
+                avrSerialBanner()
+            }
+        }
+        .padding(12)
+        .background(IntraColors.surfaceMuted)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(IntraColors.subtleBorder))
+    }
+
+    private func avrCounterBanner(hasAvrPhoto: Bool) -> some View {
+        let valid = TaskSaveValidator.isValidCounter(counterValue)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Счётчик копий").font(.caption.bold()).foregroundColor(IntraColors.textSecondary)
+                Spacer()
+                if hasAvrPhoto {
+                    Button("Область") { showCropSheet = true }.font(.caption.bold()).buttonStyle(.bordered)
+                }
+                Button(valid ? "Изменить" : "Ввести") {
+                    manualCounterDraft = counterValue
+                    showManualCounterAlert = true
+                }
+                .font(.caption.bold())
+                .buttonStyle(.bordered)
+            }
+            Text(valid ? IntraDomainLogic.groupThousands(counterValue) : "Не распознан")
+                .font(.title3.bold())
+                .lineLimit(1)
+                .foregroundColor(IntraColors.textPrimary)
+            Text(valid ? (counterSourceLabel == "AUTO" ? "Автоматически распознан на фото АВР" : "Указано инженером") : "Обязательно перед сохранением")
+                .font(.caption)
+                .foregroundColor(IntraColors.textSecondary)
+        }
+        .padding(10)
+        .background(valid ? IntraColors.emeraldTint : IntraColors.warningTint)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func avrSerialBanner() -> some View {
+        let hasSn = !serialNumber.trimmingCharacters(in: .whitespaces).isEmpty
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Серийный номер (S/N)").font(.caption.bold()).foregroundColor(IntraColors.textSecondary)
+                Spacer()
+                Button("Сканировать") { showSerialScanner = true }.font(.caption.bold()).buttonStyle(.bordered)
+                Button(hasSn ? "Изменить" : "Ввести") {
+                    manualSerialDraft = serialNumber
+                    showManualSerialAlert = true
+                }
+                .font(.caption.bold())
+                .buttonStyle(.bordered)
+            }
+            Text(hasSn ? serialNumber : "Не указан")
+                .font(.title3.bold())
+                .lineLimit(1)
+                .foregroundColor(IntraColors.textPrimary)
+            Text(hasSn ? "Считан с АВР / шильдика (O -> 0)" : "При необходимости отсканируйте шильдик или S/N")
+                .font(.caption)
+                .foregroundColor(IntraColors.textSecondary)
+        }
+        .padding(10)
+        .background(hasSn ? IntraColors.emeraldTint : Color.white)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
+    }
+
+    private func historyCard(_ d: TicketDetail) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                isHistoryExpanded.toggle()
+            } label: {
+                HStack {
+                    Text("История (\(d.history.count))").font(.headline).foregroundColor(IntraColors.textPrimary)
+                    Spacer()
+                    Image(systemName: isHistoryExpanded ? "chevron.up" : "chevron.down")
+                        .foregroundColor(IntraColors.textSecondary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isHistoryExpanded {
+                ForEach(d.history) { h in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(h.editorName).font(.caption.bold())
+                            Spacer()
+                            Text(h.dateText).font(.caption2).foregroundColor(IntraColors.textTertiary)
+                        }
+                        if !h.statusName.isEmpty { IntraPill(text: h.statusName) }
+                        if !h.comment.isEmpty { Text(h.comment).font(.caption) }
+                        if !h.addedFiles.isEmpty {
+                            Text("+ " + h.addedFiles.joined(separator: ", "))
+                                .font(.caption2)
+                                .foregroundColor(IntraColors.brandPrimary)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(IntraColors.surfaceMuted)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+            }
+        }
+        .intraCard()
+    }
+
+    private func geolocationCard() -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button {
+                    isGeoExpanded.toggle()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Геолокация на объекте").font(.headline).foregroundColor(IntraColors.textPrimary)
+                            Text(locationService.isUpdating ? "Определение координат..." : (geoSnapshot?.fullAddress ?? "Нажмите для просмотра адреса"))
+                                .font(.caption)
+                                .foregroundColor(IntraColors.textSecondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Image(systemName: isGeoExpanded ? "chevron.up" : "chevron.down")
+                            .foregroundColor(IntraColors.textSecondary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Task { geoSnapshot = await locationService.captureFreshSnapshot() }
+                } label: {
+                    Image(systemName: "arrow.clockwise").font(.subheadline.bold())
+                }
+                .buttonStyle(.bordered)
+            }
+
+            if isGeoExpanded {
+                if let g = geoSnapshot {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(g.placeName.isEmpty ? "Адрес объекта" : g.placeName).font(.caption.bold())
+                        Text(g.fullAddress.isEmpty ? "Адрес не определён (координаты сохранены)" : g.fullAddress).font(.caption)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(IntraColors.skyTint)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        geoTile("Координаты", g.formatCoordinates())
+                        geoTile("Точность", "±\(Int(g.accuracyMeters.rounded())) м - \(g.accuracyQualityLabel())")
+                        geoTile("Время фиксации", g.capturedAtText)
+                        geoTile("Подъезд / дом", [g.houseNumber, g.entrance.isEmpty ? "" : "подъезд \(g.entrance)"].filter { !$0.isEmpty }.joined(separator: ", "))
+                    }
+                    geoTile("Источник сигнала", g.sourceLabel + (g.geocoderProvider.isEmpty ? "" : " (\(g.geocoderProvider))"))
+                } else {
+                    Text("Геолокация ещё не получена").font(.caption).foregroundColor(IntraColors.textSecondary)
+                }
+            }
+        }
+        .intraCard()
+    }
+
+    private func geoTile(_ k: String, _ v: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(k).font(.caption2).foregroundColor(IntraColors.textTertiary)
+            Text(v.isEmpty ? "Уточняется" : v).font(.caption.bold())
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(IntraColors.backgroundIce)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func bottomStickyBar(_ d: TicketDetail) -> some View {
+        let readiness = TaskSaveValidator.evaluate(
+            pendingPhotos: pendingPhotos,
+            existingAttachments: d.attachments,
+            counterValue: counterValue,
+            hasChanges: hasChanges
+        )
+        return VStack(spacing: 8) {
+            if let actionError {
+                Text(actionError).font(.caption.bold()).foregroundColor(IntraColors.errorRed)
+            }
+            HStack(spacing: 6) {
+                IntraPill(text: (readiness.hasAvr ? "✓ " : "! ") + "АВР", fg: readiness.hasAvr ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasAvr ? IntraColors.emeraldTint : IntraColors.warningTint)
+                IntraPill(text: (readiness.hasTestList ? "✓ " : "! ") + "Тест-лист", fg: readiness.hasTestList ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasTestList ? IntraColors.emeraldTint : IntraColors.warningTint)
+                IntraPill(
+                    text: readiness.hasValidCounter ? "✓ Счётчик: \(IntraDomainLogic.groupThousands(counterValue))" : "! Счётчик",
+                    fg: readiness.hasValidCounter ? IntraColors.emeraldDeep : IntraColors.warningAmber,
+                    bg: readiness.hasValidCounter ? IntraColors.emeraldTint : IntraColors.warningTint
+                )
+                Spacer()
+            }
+            Button {
+                saveTicket(d)
+            } label: {
+                Text(isSaving ? "Сохранение..." : "Сохранить")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(markAsRepaired ? IntraColors.emeraldSuccess : IntraColors.brandPrimary)
+            .disabled(!readiness.isReadyToSave || isSaving)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .overlay(Divider(), alignment: .top)
+    }
+
+    // MARK: - Actions
+
+    private func loadDetailAsync() async {
+        isLoading = true
+        loadError = nil
+        Task {
+            geoSnapshot = await locationService.captureFreshSnapshot()
+        }
+        do {
+            let loaded = try await repository.loadTicketDetail(taskId: taskId)
+            detail = loaded
+            if let queued = repository.outboxEntries.first(where: { $0.taskId == taskId }) {
+                commentText = queued.userComment
+                counterValue = queued.counterValue
+                counterSourceLabel = queued.counterValue.isEmpty ? "" : "MANUAL"
+                serialNumber = queued.serialNumber
+                markAsRepaired = queued.newStatusId != nil
+                pendingPhotos = queued.photos.map { ref in
+                    let url = OfflineStore.shared.outboxPhotoURL(taskId: taskId, fileName: ref.fileName)
+                    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
+                    return PendingPhoto(
+                        id: ref.id,
+                        fileURL: url,
+                        nameWithoutExt: ref.nameWithoutExt,
+                        sizeBytes: size,
+                        documentType: ref.documentType,
+                        createdAtEpochMs: queued.recordedAtEpochMs
+                    )
+                }
+            }
+        } catch {
+            loadError = error.localizedDescription
+        }
+        isLoading = false
+    }
+
+    private func openCapture(for docType: PhotoDocumentType?) {
+        preselectedDocType = docType
+        if VNDocumentCameraViewController.isSupported {
+            showDocScanner = true
+        } else {
+            showFallbackCamera = true
+        }
+    }
+
+    private func attachProcessedPhoto(_ image: UIImage, docType: PhotoDocumentType) {
+        let name = IntraDomainLogic.buildPhotoNameWithoutExt(docType: docType, taskId: taskId, index: pendingPhotos.count)
+        guard let saved = ImageProcessor.saveJpegTemp(image: image, nameWithoutExt: name) else { return }
+        let entry = PendingPhoto(
+            id: UUID().uuidString,
+            fileURL: saved.url,
+            nameWithoutExt: name,
+            sizeBytes: saved.sizeBytes,
+            documentType: docType,
+            createdAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        pendingPhotos.append(entry)
+        if docType == .avr {
+            runAvrOcr(on: image)
+        }
+    }
+
+    private func runAvrOcr(on image: UIImage) {
+        Task {
+            let res = await AvrVisionRecognizer.recognizeAvrDocument(image: image)
+            await MainActor.run {
+                detectedCounterRoi = res.roi
+                if let val = res.counter.value, counterValue.isEmpty {
+                    counterValue = TaskSaveValidator.normalizeCounterDigits(val)
+                    counterSourceLabel = "AUTO"
+                }
+                if let sn = res.serial?.serialNumber, serialNumber.isEmpty {
+                    serialNumber = sn
+                }
+                if counterValue.isEmpty {
+                    manualCounterDraft = ""
+                    showManualCounterAlert = true
+                }
+            }
+        }
+    }
+
+    private func cyclePhotoType(photoId: String) {
+        guard let idx = pendingPhotos.firstIndex(where: { $0.id == photoId }) else { return }
+        let all = PhotoDocumentType.allCases
+        guard let curIdx = all.firstIndex(of: pendingPhotos[idx].documentType) else { return }
+        let nextType = all[(curIdx + 1) % all.count]
+        pendingPhotos[idx].documentType = nextType
+        pendingPhotos[idx].nameWithoutExt = PhotoDocumentTypeLock.renamePrefix(pendingPhotos[idx].nameWithoutExt, to: nextType)
+        if nextType == .avr, let img = UIImage(contentsOfFile: pendingPhotos[idx].fileURL.path) {
+            runAvrOcr(on: img)
+        }
+    }
+
+    private func openServerAttachment(_ att: TaskAttachment) {
+        guard att.isImage else { return }
+        Task {
+            if let data = try? await repository.api.downloadTaskFile(fileId: att.id),
+               let img = UIImage(data: data) {
+                await MainActor.run {
+                    previewImage = img
+                    showPreviewSheet = true
+                }
+            }
+        }
+    }
+
+    private func saveTicket(_ d: TicketDetail) {
+        if markAsRepaired && d.isCommentRequiredForRepaired && commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            actionError = "Для статуса «\(d.repairedStatusName)» обязателен комментарий"
+            return
+        }
+        isSaving = true
+        actionError = nil
+        Task {
+            do {
+                let res = try await repository.saveTicketChanges(
+                    detail: d,
+                    newStatusId: markAsRepaired ? d.repairedStatusId : nil,
+                    userComment: commentText,
+                    counterValue: counterValue,
+                    serialNumber: serialNumber,
+                    pendingPhotos: pendingPhotos,
+                    geoSnapshot: geoSnapshot
+                )
+                await MainActor.run {
+                    isSaving = false
+                    onSavedSwitchToCompleted(res.movedToRepairedTab)
+                    dismiss()
+                }
+            } catch {
+                await MainActor.run {
+                    isSaving = false
+                    actionError = error.localizedDescription
+                }
+            }
+        }
+    }
+}

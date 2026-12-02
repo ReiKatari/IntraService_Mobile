@@ -1,0 +1,457 @@
+import {
+  ALLOWED_LIST_STATUS_NAMES,
+  FIXED_BASE_URL,
+  LOCK_DURATION_MS,
+  PHOTO_DOC_TYPES,
+  REPAIRED_STATUS_KEYWORD,
+  REPAIRED_STATUS_NAME
+} from './constants.js';
+
+export function encodeBasicAuth(login, password) {
+  const raw = `${login}:${password}`;
+  const bytes = new TextEncoder().encode(raw);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const base64 = typeof btoa === 'function'
+    ? btoa(binary)
+    : Buffer.from(bytes).toString('base64');
+  return `Basic ${base64}`;
+}
+
+export function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+export function formatLocalDateTime(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${d.getFullYear()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+export function formatApiDateTime(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  const clean = raw.trim();
+  if (!clean) return '';
+  const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (m) {
+    const [, y, mo, da, hh, mm] = m;
+    if (hh !== undefined && mm !== undefined) {
+      return `${da}.${mo}.${y} ${hh}:${mm}`;
+    }
+    return `${da}.${mo}.${y}`;
+  }
+  const parsed = new Date(clean);
+  if (!Number.isNaN(parsed.getTime())) {
+    return formatLocalDateTime(parsed);
+  }
+  return clean;
+}
+
+export function formatCompactStampFromEpoch(epochMs = Date.now()) {
+  const d = new Date(epochMs);
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}_${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+}
+
+export function compactTextFromDisplayDate(displayText) {
+  return String(displayText || '')
+    .trim()
+    .replace(/\./g, '')
+    .replace(/:/g, '')
+    .replace(/\s+/g, '_');
+}
+
+export function isOverdueDate(deadlineRaw, now = new Date()) {
+  if (!deadlineRaw || typeof deadlineRaw !== 'string') return false;
+  const parsed = new Date(deadlineRaw.trim());
+  if (Number.isNaN(parsed.getTime())) return false;
+  return parsed.getTime() < now.getTime();
+}
+
+export function groupThousands(digits) {
+  const clean = String(digits || '').replace(/\D+/g, '');
+  if (!clean) return '';
+  return clean.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+}
+
+export function stripHtmlToText(html) {
+  if (!html || typeof html !== 'string') return '';
+  return html
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr)>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&quot;/gi, '"')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function normalizeStatusName(name) {
+  return String(name || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export function isAllowedListStatusName(name) {
+  return ALLOWED_LIST_STATUS_NAMES.includes(normalizeStatusName(name));
+}
+
+export function findBestRepairedTarget(statuses) {
+  if (!Array.isArray(statuses) || statuses.length === 0) return null;
+  const exact = statuses.find(
+    (s) => String(s?.Name ?? s?.name ?? '').trim().toLowerCase() === REPAIRED_STATUS_NAME.toLowerCase()
+  );
+  if (exact) return exact;
+  return statuses.find(
+    (s) => String(s?.Name ?? s?.name ?? '').toLowerCase().includes(REPAIRED_STATUS_KEYWORD)
+  ) || null;
+}
+
+export const PhotoDocumentTypeLock = {
+  LOCK_DURATION_MS,
+  canChangeType(createdAtEpochMs, nowEpochMs = Date.now()) {
+    if (!createdAtEpochMs || createdAtEpochMs <= 0) return true;
+    return Math.max(0, nowEpochMs - createdAtEpochMs) < LOCK_DURATION_MS;
+  },
+  remainingSeconds(createdAtEpochMs, nowEpochMs = Date.now()) {
+    if (!createdAtEpochMs || createdAtEpochMs <= 0) return Math.floor(LOCK_DURATION_MS / 1000);
+    const remainingMs = Math.max(0, LOCK_DURATION_MS - (nowEpochMs - createdAtEpochMs));
+    return Math.floor((remainingMs + 999) / 1000);
+  },
+  formatRemainingMmSs(createdAtEpochMs, nowEpochMs = Date.now()) {
+    const totalSec = this.remainingSeconds(createdAtEpochMs, nowEpochMs);
+    const min = Math.floor(totalSec / 60);
+    const sec = totalSec % 60;
+    return `${min}:${pad2(sec)}`;
+  },
+  detectTypeFromFileName(fileName) {
+    const lower = String(fileName || '').toLowerCase();
+    if (lower.startsWith('avr_') || lower.includes('_avr_') || lower.includes('авр') || lower.includes('акт')) {
+      return 'AVR';
+    }
+    if (lower.startsWith('testlist_') || lower.startsWith('test_list_') || lower.includes('testlist') || lower.includes('тест')) {
+      return 'TEST_LIST';
+    }
+    if (lower.startsWith('configlist_') || lower.startsWith('config_list_') || lower.includes('configlist') || lower.includes('конфиг')) {
+      return 'CONFIG_LIST';
+    }
+    return null;
+  },
+  renamePrefix(nameWithoutExt, newTypeKey) {
+    const meta = PHOTO_DOC_TYPES[newTypeKey] || PHOTO_DOC_TYPES.AVR;
+    let stripped = String(nameWithoutExt || '')
+      .replace(/^(AVR_|TestList_|ConfigList_|photo_)/, '')
+      .trim();
+    if (!stripped) stripped = 'doc';
+    return `${meta.filePrefix}_${stripped}`;
+  }
+};
+
+export const TaskSaveValidator = {
+  normalizeCounterDigits(raw) {
+    return String(raw || '').replace(/\D+/g, '').slice(0, 9);
+  },
+  isValidCounter(raw) {
+    const clean = String(raw || '').trim();
+    return clean.length >= 1 && clean.length <= 9 && /^\d+$/.test(clean);
+  },
+  evaluate({ pendingPhotos = [], existingAttachments = [], counterValue = '', hasChanges = false }) {
+    const hasPendingAvr = pendingPhotos.some((p) => p.documentType === 'AVR');
+    const hasServerAvr = existingAttachments.some((a) => PhotoDocumentTypeLock.detectTypeFromFileName(a.name) === 'AVR');
+    const hasPendingTest = pendingPhotos.some((p) => p.documentType === 'TEST_LIST');
+    const hasServerTest = existingAttachments.some((a) => PhotoDocumentTypeLock.detectTypeFromFileName(a.name) === 'TEST_LIST');
+    const hasAvr = hasPendingAvr || hasServerAvr;
+    const hasTestList = hasPendingTest || hasServerTest;
+    const hasValidCounter = this.isValidCounter(counterValue);
+    return {
+      hasAvr,
+      hasTestList,
+      hasValidCounter,
+      hasChanges,
+      isReadyToSave: Boolean(hasChanges && hasAvr && hasTestList && hasValidCounter),
+      missingItems() {
+        const miss = [];
+        if (!hasAvr) miss.push('АВР');
+        if (!hasTestList) miss.push('Тест-лист');
+        if (!hasValidCounter) miss.push('Счётчик копий');
+        return miss;
+      }
+    };
+  }
+};
+
+export function parsePaginator(raw) {
+  if (!raw) return null;
+  if (Array.isArray(raw)) return raw[0] || null;
+  if (typeof raw === 'object') return raw;
+  return null;
+}
+
+export function extractFileTokensFromRaw(rawBody) {
+  const trimmed = String(rawBody || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed);
+    const extractElement = (el) => {
+      if (el == null) return '';
+      if (typeof el === 'string' || typeof el === 'number') return String(el).trim();
+      if (Array.isArray(el)) {
+        return el.map((x) => (x == null ? '' : String(x).trim())).filter(Boolean).join(',');
+      }
+      if (typeof el === 'object') {
+        const entry = el.FileTokens ?? el.fileTokens ?? Object.entries(el).find(([k]) => k.toLowerCase() === 'filetokens')?.[1];
+        if (entry != null) return extractElement(entry);
+      }
+      return '';
+    };
+    const fromJson = extractElement(parsed);
+    if (fromJson) return fromJson;
+  } catch {
+    // Fallback to XML
+  }
+  const xmlMatch = trimmed.match(/<FileTokens>([\s\S]*?)<\/FileTokens>/i);
+  if (xmlMatch) return xmlMatch[1].trim();
+  return '';
+}
+
+function isValidTicketAddressCandidate(raw) {
+  const s = String(raw || '').trim();
+  if (s.length < 6) return false;
+  const lower = s.toLowerCase();
+  if (lower === 'null' || lower === 'none' || lower === 'не указан' || lower === '-') return false;
+  if (/^https?:\/\//i.test(lower)) return false;
+  return /[a-zа-яё]/i.test(s);
+}
+
+export function extractRawTaskAddress(taskObj) {
+  if (!taskObj || typeof taskObj !== 'object') return '';
+  const directKeys = ['address', 'objectaddress', 'clientaddress', 'siteaddress', 'workplaceaddress', 'deliveryaddress', 'location', 'адрес'];
+  for (const [k, v] of Object.entries(taskObj)) {
+    if (directKeys.includes(k.toLowerCase()) && (typeof v === 'string' || typeof v === 'number')) {
+      const s = String(v).trim();
+      if (isValidTicketAddressCandidate(s)) return s;
+    }
+  }
+  const arrayKeys = ['fieldvalues', 'customfields', 'attributes', 'fields'];
+  for (const [k, arr] of Object.entries(taskObj)) {
+    if (arrayKeys.includes(k.toLowerCase()) && Array.isArray(arr)) {
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const nameVal = String(item.Name ?? item.name ?? item.Title ?? item.title ?? item.FieldName ?? '').toLowerCase();
+        if (nameVal.includes('адрес') || nameVal.includes('address')) {
+          const val = String(item.Value ?? item.value ?? item.DisplayValue ?? item.Text ?? '').trim();
+          if (isValidTicketAddressCandidate(val)) return val;
+        }
+      }
+    }
+  }
+  return '';
+}
+
+export function extractTicketAddress(rawTaskAddress, description, title) {
+  if (isValidTicketAddressCandidate(rawTaskAddress)) {
+    return String(rawTaskAddress).trim();
+  }
+  const desc = String(description || '');
+  const lines = desc.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (const line of lines) {
+    const labelMatch = line.match(/^(?:адрес(?:\s+объекта|\s+доставки|\s+точки)?|местоположение|объект)\s*[:\-]\s*(.+)$/i);
+    if (labelMatch && isValidTicketAddressCandidate(labelMatch[1])) {
+      return labelMatch[1].trim();
+    }
+  }
+  for (const line of lines) {
+    if (/(?:г\.|город|ул\.|улица|пр-т|проспект|пер\.|переулок|ш\.|шоссе|д\.|дом|корп\.|стр\.)/i.test(line) && isValidTicketAddressCandidate(line)) {
+      return line;
+    }
+  }
+  if (isValidTicketAddressCandidate(title)) {
+    const m = String(title).match(/(?:адрес\s*[:\-]\s*)?((?:г\.|ул\.|пр-т|пер\.|ш\.)[^,;]+)/i);
+    if (m && isValidTicketAddressCandidate(m[1])) return m[1].trim();
+  }
+  return '';
+}
+
+export function parseAttachments(task, baseUrl = FIXED_BASE_URL) {
+  if (!task || typeof task !== 'object') return [];
+  const fileIdsRaw = String(task.FileIds || '').trim();
+  if (!fileIdsRaw) return [];
+  const ids = (fileIdsRaw.includes('||') ? fileIdsRaw.split('||') : fileIdsRaw.split(','))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const rawNames = String(task.FileNames || task.Files || '').trim();
+  const names = rawNames
+    ? (rawNames.includes('||') ? rawNames.split('||') : rawNames.split(',')).map((s) => s.trim())
+    : [];
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  return ids.map((id, idx) => {
+    const name = names[idx] || `Файл #${id}`;
+    const isImage = /\.(jpe?g|png|webp|gif|bmp)$/i.test(name);
+    return {
+      id,
+      name,
+      isImage,
+      url: `${cleanBase}/api/taskfile/${encodeURIComponent(id)}`
+    };
+  });
+}
+
+function parseLifetimeFileNames(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  return raw
+    .split(/\|\||,|;/)
+    .map((s) => s.trim().replace(/^\d+\|/, '').trim())
+    .filter(Boolean);
+}
+
+export function parseLifetimeEvent(obj, statusesById = new Map()) {
+  if (!obj || typeof obj !== 'object') return null;
+  const lookup = (names) => {
+    for (const target of names) {
+      for (const [k, v] of Object.entries(obj)) {
+        if (k.toLowerCase() === target.toLowerCase() && v != null && v !== '') {
+          return v;
+        }
+      }
+    }
+    return null;
+  };
+  const dateRaw = lookup(['Date', 'Changed', 'Created']);
+  const editorName = String(lookup(['Editor', 'EditorName', 'UserName']) || 'Система');
+  const statusIdRaw = lookup(['StatusId']);
+  const statusId = statusIdRaw != null ? Number(statusIdRaw) : null;
+  const statusNameExplicit = lookup(['StatusName', 'Status']);
+  const statusObj = statusId != null ? statusesById.get(statusId) : null;
+  const statusName = String(statusNameExplicit || statusObj?.Name || statusObj?.name || '').trim();
+  const commentRaw = lookup(['Comments', 'Comment']);
+  const comment = stripHtmlToText(commentRaw ? String(commentRaw) : '');
+  const addedFiles = parseLifetimeFileNames(String(lookup(['AddedFiles', 'Files']) || ''));
+  const removedFiles = parseLifetimeFileNames(String(lookup(['RemovedFiles']) || ''));
+
+  return {
+    dateText: formatApiDateTime(dateRaw ? String(dateRaw) : ''),
+    editorName,
+    statusId: Number.isFinite(statusId) ? statusId : null,
+    statusName,
+    comment,
+    addedFiles,
+    removedFiles
+  };
+}
+
+export function formatGeoSummaryForComment(geo) {
+  if (!geo) return '';
+  const lines = [];
+  const addressPart = String(geo.fullAddress || '').trim();
+  if (addressPart) {
+    const cleanEntrance = String(geo.entrance || '').trim();
+    const fullWithEntrance = cleanEntrance && !addressPart.toLowerCase().includes('подъезд')
+      ? `${addressPart}, подъезд ${cleanEntrance}`
+      : addressPart;
+    lines.push(`Геолокация: ${fullWithEntrance}`);
+  } else {
+    lines.push('Геолокация: адрес уточняется (офлайн)');
+  }
+  const cleanPlace = String(geo.placeName || '').trim();
+  if (cleanPlace && !addressPart.toLowerCase().includes(cleanPlace.toLowerCase())) {
+    lines.push(`Объект: ${cleanPlace}`);
+  }
+  const accMeters = Number(geo.accuracyMeters || 0);
+  let quality = 'не указана';
+  if (accMeters > 0) {
+    const qLabel = accMeters <= 30 ? 'высокая' : (accMeters <= 80 ? 'средняя' : 'приблизительная');
+    quality = `~${Math.round(accMeters)} м (${qLabel})`;
+  }
+  const coords = (Number.isFinite(geo.latitude) && Number.isFinite(geo.longitude))
+    ? `${geo.latitude.toFixed(6)}, ${geo.longitude.toFixed(6)}`
+    : '0.000000, 0.000000';
+  lines.push(`Координаты: ${coords} (точность ${quality}, источник: ${geo.sourceLabel || 'Браузер'}, время: ${geo.capturedAtText || formatLocalDateTime()})`);
+  if (geo.warningNote && String(geo.warningNote).trim()) {
+    lines.push(`Примечание по навигации: ${String(geo.warningNote).trim()}`);
+  }
+  return lines.join('\n');
+}
+
+export function buildSubmissionComment({
+  userComment = '',
+  counterValue = '',
+  serialNumber = '',
+  serialMatchNote = '',
+  photoCounts = { AVR: 0, TEST_LIST: 0, CONFIG_LIST: 0 },
+  geo = null,
+  deferredRecordedAtText = null
+}) {
+  const sections = [];
+  const trimmedComment = String(userComment || '').trim();
+  if (trimmedComment) {
+    sections.push(trimmedComment);
+  }
+
+  const cleanCounter = TaskSaveValidator.normalizeCounterDigits(counterValue);
+  if (cleanCounter && !trimmedComment.includes('Счётчик копий (АВР):')) {
+    sections.push(`Счётчик копий (АВР): ${groupThousands(cleanCounter)}`);
+  }
+
+  const cleanSerial = String(serialNumber || '').trim();
+  if (cleanSerial && !trimmedComment.includes('Серийный номер (АВР):')) {
+    const noteSuffix = serialMatchNote ? ` (${serialMatchNote})` : '';
+    sections.push(`Серийный номер (АВР): ${cleanSerial}${noteSuffix}`);
+  }
+
+  const docParts = [];
+  if ((photoCounts.AVR || 0) > 0) docParts.push(`АВР (${photoCounts.AVR})`);
+  if ((photoCounts.TEST_LIST || 0) > 0) docParts.push(`Тест-лист (${photoCounts.TEST_LIST})`);
+  if ((photoCounts.CONFIG_LIST || 0) > 0) docParts.push(`Лист конфигурации (${photoCounts.CONFIG_LIST})`);
+  if (docParts.length > 0 && !trimmedComment.includes('Документы:')) {
+    sections.push(`Документы: ${docParts.join(', ')}`);
+  }
+
+  if (geo && !trimmedComment.includes('Геолокация:')) {
+    const geoText = formatGeoSummaryForComment(geo);
+    if (geoText) sections.push(geoText);
+  }
+
+  let body = sections.join('\n\n').trim();
+  if (deferredRecordedAtText) {
+    const suffix = `[Отложенная отправка: попытка от ${deferredRecordedAtText}]`;
+    body = body ? `${body}\n\n${suffix}` : suffix;
+  }
+  return body || null;
+}
+
+export function buildDeferredPhotoName(docTypeKey, taskId, recordedAtText, index) {
+  const meta = PHOTO_DOC_TYPES[docTypeKey] || PHOTO_DOC_TYPES.AVR;
+  const stamp = compactTextFromDisplayDate(recordedAtText) || formatCompactStampFromEpoch();
+  return `${meta.filePrefix}_task${taskId}_${stamp}_${index + 1}`;
+}
+
+export function buildOnlinePhotoName(docTypeKey, taskId, index) {
+  const meta = PHOTO_DOC_TYPES[docTypeKey] || PHOTO_DOC_TYPES.AVR;
+  return `${meta.filePrefix}_task${taskId}_${formatCompactStampFromEpoch()}_${index}`;
+}
+
+export function mergeActiveWithAppCompletedRepaired(activeTickets = [], appCompletedRepaired = []) {
+  const byId = new Map();
+  for (const t of appCompletedRepaired) {
+    if (t && t.id != null) byId.set(t.id, t);
+  }
+  const result = [];
+  const seen = new Set();
+  for (const t of activeTickets) {
+    seen.add(t.id);
+    if (byId.has(t.id)) {
+      result.push({ ...t, hasHadRepairedStatus: true, isLifetimeChecked: true });
+    } else {
+      result.push(t);
+    }
+  }
+  for (const t of appCompletedRepaired) {
+    if (!seen.has(t.id)) {
+      result.push({ ...t, hasHadRepairedStatus: true, isLifetimeChecked: true });
+    }
+  }
+  return result;
+}

@@ -1,0 +1,47 @@
+name: IntraServiceMobile
+options:
+  bundleIdPrefix: com.lantaservice
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MARKETING_VERSION: "2.3.8"
+    CURRENT_PROJECT_VERSION: "25"
+    SWIFT_VERSION: "5.9"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: NO
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+
+targets:
+  IntraServiceMobile:
+    type: application
+    platform: iOS
+    sources:
+      - path: IntraServiceMobile/Sources
+      - path: IntraServiceMobile/Resources/Assets.xcassets
+    info:
+      path: IntraServiceMobile/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lantaservice.intra
+        PRODUCT_NAME: IntraServiceMobile
+        INFOPLIST_FILE: IntraServiceMobile/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        DEVELOPMENT_ASSET_PATHS: ""
+
+  IntraServiceMobileTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: IntraServiceMobileTests
+    dependencies:
+      - target: IntraServiceMobile
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lantaservice.intra.tests
+        GENERATE_INFOPLIST_FILE: YES

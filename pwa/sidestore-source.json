@@ -1,0 +1,44 @@
+{
+  "name": "IntraService Mobile",
+  "subtitle": "Мобильное рабочее место инженера IntraService",
+  "description": "Официальная iOS-сборка IntraService Mobile для выездных инженеров: заявки, геолокация на объекте, скан АВР, счётчик копий и серийный номер.",
+  "iconURL": "https://reikatari.github.io/IntraService_Mobile/icons/icon-512.png",
+  "headerURL": "https://reikatari.github.io/IntraService_Mobile/icons/icon-512.png",
+  "website": "https://github.com/ReiKatari/IntraService_Mobile",
+  "tintColor": "#1E7EC8",
+  "featuredApps": [
+    "com.lantaservice.intra"
+  ],
+  "apps": [
+    {
+      "name": "IntraService Mobile",
+      "bundleIdentifier": "com.lantaservice.intra",
+      "developerName": "LantaService",
+      "subtitle": "Заявки, АВР и счётчик копий для iPhone",
+      "localizedDescription": "Работа с заявками IntraService: фильтрация по целевым статусам, офлайн-очередь отправки, геолокация на объекте с защитой от помех, скан-режим АВР и распознавание счётчика копий и серийного номера.",
+      "iconURL": "https://reikatari.github.io/IntraService_Mobile/icons/icon-512.png",
+      "tintColor": "#1E7EC8",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "2.3.8",
+          "buildVersion": "25",
+          "date": "2026-12-02",
+          "localizedDescription": "Нативное iOS-приложение IntraService Mobile 2.3.8: авторизация с проверкой геолокации, списки В работе и Выполнено, карточка заявки, VisionKit скан-режим АВР, OCR счётчика копий, сканер S/N (O -> 0), офлайн-очередь.",
+          "downloadURL": "https://github.com/ReiKatari/IntraService_Mobile/releases/download/v2.3.8/IntraService-Mobile-iOS-2.3.8.ipa",
+          "size": 1500000,
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "Камера используется для съёмки АВР, тест-листов и сканирования серийного номера оборудования",
+          "NSLocationWhenInUseUsageDescription": "Геолокация необходима для фиксации прибытия инженера и адреса объекта в заявке",
+          "NSPhotoLibraryUsageDescription": "Доступ к фотогалерее используется для прикрепления сохранённых снимков АВР и тест-листов"
+        }
+      }
+    }
+  ],
+  "news": []
+}

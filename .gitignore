@@ -13,3 +13,6 @@ local.properties
 captures/
 .cxx/
 *.log
+*.ipa
+ios/*.xcodeproj/
+ios/build/

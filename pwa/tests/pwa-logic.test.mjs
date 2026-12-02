@@ -1,0 +1,156 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  PhotoDocumentTypeLock,
+  TaskSaveValidator,
+  buildSubmissionComment,
+  encodeBasicAuth,
+  extractFileTokensFromRaw,
+  extractTicketAddress,
+  findBestRepairedTarget,
+  isAllowedListStatusName,
+  mergeActiveWithAppCompletedRepaired,
+  parsePaginator
+} from '../js/formatters.js';
+import {
+  clusterBoxesIntoRows,
+  extractCounterFromLines,
+  extractSerialFromLines,
+  isNonSerialLabelCode,
+  normalizePrinterSerial
+} from '../js/ocrParsers.js';
+
+test('UTF-8 Basic Auth encodes Cyrillic passwords safely', () => {
+  const hdr = encodeBasicAuth('инженер', 'Пароль123');
+  assert.ok(hdr.startsWith('Basic '));
+  const decoded = Buffer.from(hdr.slice(6), 'base64').toString('utf8');
+  assert.equal(decoded, 'инженер:Пароль123');
+});
+
+test('Status whitelist keeps only 3 allowed statuses', () => {
+  assert.equal(isAllowedListStatusName('Доведена до СП'), true);
+  assert.equal(isAllowedListStatusName('Направлен СИ'), true);
+  assert.equal(isAllowedListStatusName('Эскалация Исполнителю'), true);
+  assert.equal(isAllowedListStatusName('Починил'), false);
+  assert.equal(isAllowedListStatusName('Закрыта'), false);
+});
+
+test('findBestRepairedTarget prefers exact Починил', () => {
+  const target = findBestRepairedTarget([
+    { Id: 10, Name: 'Закрыта' },
+    { Id: 22, Name: 'Починил (тест)' },
+    { Id: 21, Name: 'Починил' }
+  ]);
+  assert.equal(target?.Id, 21);
+});
+
+test('TaskSaveValidator requires AVR, TestList, and valid 1-9 digit counter', () => {
+  const missingAll = TaskSaveValidator.evaluate({
+    pendingPhotos: [],
+    existingAttachments: [],
+    counterValue: '',
+    hasChanges: true
+  });
+  assert.equal(missingAll.isReadyToSave, false);
+  assert.deepEqual(missingAll.missingItems(), ['АВР', 'Тест-лист', 'Счётчик копий']);
+
+  const ready = TaskSaveValidator.evaluate({
+    pendingPhotos: [
+      { documentType: 'AVR' },
+      { documentType: 'TEST_LIST' }
+    ],
+    existingAttachments: [],
+    counterValue: '2320',
+    hasChanges: true
+  });
+  assert.equal(ready.isReadyToSave, true);
+  assert.equal(TaskSaveValidator.normalizeCounterDigits('2 320 стр'), '2320');
+});
+
+test('PhotoDocumentTypeLock enforces 5-minute countdown and prefix rename', () => {
+  const t0 = 1_000_000;
+  assert.equal(PhotoDocumentTypeLock.canChangeType(t0, t0 + 299_000), true);
+  assert.equal(PhotoDocumentTypeLock.canChangeType(t0, t0 + 300_000), false);
+  assert.equal(PhotoDocumentTypeLock.renamePrefix('AVR_task1_01', 'TEST_LIST'), 'TestList_task1_01');
+});
+
+test('AvrCounterParser resolves HP M1212nf shifted 2320 over 12 and enforces monotonicity', () => {
+  // Simulate bowed column where '= 2320' and '= 12' are shifted down by 14px
+  const boxes = [
+    { text: 'Отпечатано ч/б стр. с копии', left: 20, right: 240, top: 100, bottom: 114 },
+    { text: '= 155', left: 320, right: 370, top: 114, bottom: 128 },
+    { text: 'Всего напечатано страниц', left: 20, right: 240, top: 122, bottom: 136 },
+    { text: '= 2320', left: 320, right: 378, top: 136, bottom: 150 },
+    { text: 'Отсканир. стр. АПД на хост', left: 20, right: 240, top: 144, bottom: 158 },
+    { text: '= 12', left: 320, right: 365, top: 158, bottom: 172 }
+  ];
+  const lines = clusterBoxesIntoRows(boxes);
+  const res = extractCounterFromLines(lines);
+  assert.equal(res?.value, '2320');
+});
+
+test('AvrCounterParser rejects total < adjacent sub-counter in Pass 1 & Pass 2', () => {
+  const lines = [
+    'Отпечатано ч/б стр. с копии = 155',
+    'Всего напечатано страниц = 12',
+    'Количество копий = 12'
+  ];
+  const res = extractCounterFromLines(lines);
+  assert.equal(res, null);
+});
+
+test('EquipmentScanner normalizes O to 0 and skips non-serial label codes', () => {
+  assert.equal(normalizePrinterSerial('cng9d4vOg3'), 'CNG9D4V0G3');
+  assert.equal(isNonSerialLabelCode('36S2890-004', 'P/N 36S2890-004'), true);
+  assert.equal(isNonSerialLabelCode('220-240V', '220-240V 50/60Hz'), true);
+
+  const res = extractSerialFromLines([
+    'Сведения о продукте',
+    'Серийный номер продукта: CNG9D4VOG3'
+  ]);
+  assert.equal(res?.serialNumber, 'CNG9D4V0G3');
+});
+
+test('extractFileTokensFromRaw handles JSON object, array, and XML', () => {
+  assert.equal(extractFileTokensFromRaw('{"FileTokens":"tok1,tok2"}'), 'tok1,tok2');
+  assert.equal(extractFileTokensFromRaw('["a","b"]'), 'a,b');
+  assert.equal(extractFileTokensFromRaw('<Root><FileTokens>xmlTok</FileTokens></Root>'), 'xmlTok');
+  assert.equal(parsePaginator([{ PageCount: 3 }])?.PageCount, 3);
+  assert.equal(parsePaginator({ PageCount: 2 })?.PageCount, 2);
+});
+
+test('buildSubmissionComment formats Android-compatible sections and merges repaired tab', () => {
+  const comment = buildSubmissionComment({
+    userComment: 'Заменил термоплёнку',
+    counterValue: '2320',
+    serialNumber: 'CNG9D4V0G3',
+    photoCounts: { AVR: 1, TEST_LIST: 1, CONFIG_LIST: 0 },
+    geo: {
+      fullAddress: 'г. Химки, 2-й Дачный пер., д. 5',
+      entrance: '2',
+      latitude: 55.946363,
+      longitude: 37.289728,
+      accuracyMeters: 25,
+      sourceLabel: 'GPS / Комплексная геолокация',
+      capturedAtText: '02.12.2026 10:00'
+    },
+    deferredRecordedAtText: '02.12.2026 10:01'
+  });
+  assert.ok(comment.includes('Заменил термоплёнку'));
+  assert.ok(comment.includes('Счётчик копий (АВР): 2 320'));
+  assert.ok(comment.includes('Серийный номер (АВР): CNG9D4V0G3'));
+  assert.ok(comment.includes('Документы: АВР (1), Тест-лист (1)'));
+  assert.ok(comment.includes('подъезд 2'));
+  assert.ok(comment.includes('[Отложенная отправка: попытка от 02.12.2026 10:01]'));
+
+  const merged = mergeActiveWithAppCompletedRepaired(
+    [{ id: 100, hasHadRepairedStatus: false }],
+    [{ id: 200, hasHadRepairedStatus: true }]
+  );
+  assert.deepEqual(merged.map((t) => t.id), [100, 200]);
+
+  assert.equal(
+    extractTicketAddress('', 'Адрес объекта: г. Москва, ул. Тверская, д. 1', ''),
+    'г. Москва, ул. Тверская, д. 1'
+  );
+});

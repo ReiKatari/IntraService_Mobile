@@ -1,0 +1,177 @@
+import { MAX_APP_COMPLETED_REPAIRED, MAX_GEO_CACHE_ENTRIES } from './constants.js';
+
+const LS_KEYS = {
+  REMEMBERED_CREDS: 'intra_pwa_remembered_creds',
+  SESSION: 'intra_pwa_session',
+  LAST_GEO: 'intra_pwa_last_good_geo',
+  GEO_CACHE: 'intra_pwa_geo_address_cache',
+  TICKET_CACHE_PREFIX: 'intra_pwa_tickets_user_',
+  COMPLETED_REPAIRED_PREFIX: 'intra_pwa_completed_repaired_user_'
+};
+
+const DB_NAME = 'intra_pwa_db';
+const DB_VERSION = 1;
+const STORE_OUTBOX = 'pending_outbox';
+
+function readJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(key, val) {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export const StorageService = {
+  loadRememberedCredentials() {
+    return readJson(LS_KEYS.REMEMBERED_CREDS, { login: '', password: '', rememberMe: true });
+  },
+
+  saveRememberedCredentials(login, password, rememberMe) {
+    if (rememberMe) {
+      writeJson(LS_KEYS.REMEMBERED_CREDS, { login, password, rememberMe: true });
+    } else {
+      writeJson(LS_KEYS.REMEMBERED_CREDS, { login: '', password: '', rememberMe: false });
+    }
+  },
+
+  loadSession() {
+    return readJson(LS_KEYS.SESSION, null);
+  },
+
+  saveSession(session) {
+    writeJson(LS_KEYS.SESSION, session);
+  },
+
+  clearSession() {
+    try {
+      localStorage.removeItem(LS_KEYS.SESSION);
+    } catch {
+      // Ignore
+    }
+  },
+
+  loadTicketCache(userId) {
+    if (!userId) return [];
+    return readJson(`${LS_KEYS.TICKET_CACHE_PREFIX}${userId}`, []);
+  },
+
+  saveTicketCache(userId, tickets) {
+    if (!userId) return;
+    writeJson(`${LS_KEYS.TICKET_CACHE_PREFIX}${userId}`, Array.isArray(tickets) ? tickets : []);
+  },
+
+  loadAppCompletedRepaired(userId) {
+    if (!userId) return [];
+    return readJson(`${LS_KEYS.COMPLETED_REPAIRED_PREFIX}${userId}`, []);
+  },
+
+  saveAppCompletedRepaired(userId, list) {
+    if (!userId) return;
+    const trimmed = (Array.isArray(list) ? list : []).slice(0, MAX_APP_COMPLETED_REPAIRED);
+    writeJson(`${LS_KEYS.COMPLETED_REPAIRED_PREFIX}${userId}`, trimmed);
+  },
+
+  recordAppCompletedRepaired(userId, ticketItem) {
+    if (!userId || !ticketItem) return [];
+    const cur = this.loadAppCompletedRepaired(userId).filter((t) => t.id !== ticketItem.id);
+    const updated = [{ ...ticketItem, hasHadRepairedStatus: true, isLifetimeChecked: true }, ...cur]
+      .slice(0, MAX_APP_COMPLETED_REPAIRED);
+    this.saveAppCompletedRepaired(userId, updated);
+    return updated;
+  },
+
+  loadLastGoodGeo() {
+    return readJson(LS_KEYS.LAST_GEO, null);
+  },
+
+  saveLastGoodGeo(snapshot) {
+    if (snapshot) writeJson(LS_KEYS.LAST_GEO, snapshot);
+  },
+
+  loadGeoCache() {
+    return readJson(LS_KEYS.GEO_CACHE, {});
+  },
+
+  putGeoCache(coordKey, addressData) {
+    const map = this.loadGeoCache();
+    map[coordKey] = { ...addressData, cachedAt: Date.now() };
+    const entries = Object.entries(map).sort((a, b) => (b[1].cachedAt || 0) - (a[1].cachedAt || 0));
+    const pruned = Object.fromEntries(entries.slice(0, MAX_GEO_CACHE_ENTRIES));
+    writeJson(LS_KEYS.GEO_CACHE, pruned);
+  },
+
+  // ---------- IndexedDB Outbox ----------
+  _openDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') {
+        reject(new Error('IndexedDB unavailable'));
+        return;
+      }
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = (ev) => {
+        const db = ev.target.result;
+        if (!db.objectStoreNames.contains(STORE_OUTBOX)) {
+          db.createObjectStore(STORE_OUTBOX, { keyPath: 'storageKey' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('IndexedDB open error'));
+    });
+  },
+
+  async listOutbox(userId = null) {
+    try {
+      const db = await this._openDb();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_OUTBOX, 'readonly');
+        const store = tx.objectStore(STORE_OUTBOX);
+        const req = store.getAll();
+        req.onsuccess = () => {
+          const all = (req.result || []).sort((a, b) => (a.recordedAtEpochMs || 0) - (b.recordedAtEpochMs || 0));
+          resolve(userId ? all.filter((e) => e.userId === userId) : all);
+        };
+        req.onerror = () => reject(req.error);
+      });
+    } catch {
+      return [];
+    }
+  },
+
+  async saveOutboxEntry(entry) {
+    const db = await this._openDb();
+    const key = `${entry.userId}:${entry.taskId}`;
+    const record = { ...entry, storageKey: key };
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_OUTBOX, 'readwrite');
+      const store = tx.objectStore(STORE_OUTBOX);
+      const req = store.put(record);
+      req.onsuccess = () => resolve(record);
+      req.onerror = () => reject(req.error);
+    });
+  },
+
+  async removeOutboxEntry(userId, taskId) {
+    try {
+      const db = await this._openDb();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_OUTBOX, 'readwrite');
+        const store = tx.objectStore(STORE_OUTBOX);
+        const req = store.delete(`${userId}:${taskId}`);
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => reject(req.error);
+      });
+    } catch {
+      return false;
+    }
+  }
+};

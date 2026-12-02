@@ -1,0 +1,378 @@
+import Foundation
+
+enum PhotoDocumentTypeLock {
+    static let lockDurationMs: Int64 = 5 * 60 * 1000
+
+    static func canChangeType(createdAtEpochMs: Int64, nowEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Bool {
+        if createdAtEpochMs <= 0 { return true }
+        let elapsed = max(0, nowEpochMs - createdAtEpochMs)
+        return elapsed < lockDurationMs
+    }
+
+    static func remainingSeconds(createdAtEpochMs: Int64, nowEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Int64 {
+        if createdAtEpochMs <= 0 { return lockDurationMs / 1000 }
+        let remainingMs = max(0, lockDurationMs - (nowEpochMs - createdAtEpochMs))
+        return (remainingMs + 999) / 1000
+    }
+
+    static func formatRemainingMmSs(createdAtEpochMs: Int64, nowEpochMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> String {
+        let total = remainingSeconds(createdAtEpochMs: createdAtEpochMs, nowEpochMs: nowEpochMs)
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    static func detectTypeFromFileName(_ fileName: String) -> PhotoDocumentType? {
+        let lower = fileName.lowercased()
+        if lower.hasPrefix("avr_") || lower.contains("_avr_") || lower.contains("авр") || lower.contains("акт") {
+            return .avr
+        }
+        if lower.hasPrefix("testlist_") || lower.hasPrefix("test_list_") || lower.contains("testlist") || lower.contains("тест") {
+            return .testList
+        }
+        if lower.hasPrefix("configlist_") || lower.hasPrefix("config_list_") || lower.contains("configlist") || lower.contains("конфиг") {
+            return .configList
+        }
+        return nil
+    }
+
+    static func renamePrefix(_ nameWithoutExt: String, to newType: PhotoDocumentType) -> String {
+        var s = nameWithoutExt
+        for prefix in ["AVR_", "TestList_", "ConfigList_", "photo_"] {
+            if s.hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count))
+                break
+            }
+        }
+        let clean = s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "doc" : s
+        return "\(newType.filePrefix)_\(clean)"
+    }
+}
+
+struct SaveReadiness {
+    let hasAvr: Bool
+    let hasTestList: Bool
+    let hasValidCounter: Bool
+    let hasChanges: Bool
+
+    var isReadyToSave: Bool {
+        hasChanges && hasAvr && hasTestList && hasValidCounter
+    }
+
+    func missingItems() -> [String] {
+        var missing: [String] = []
+        if !hasAvr { missing.append("АВР") }
+        if !hasTestList { missing.append("Тест-лист") }
+        if !hasValidCounter { missing.append("Счётчик копий") }
+        return missing
+    }
+}
+
+enum TaskSaveValidator {
+    static func normalizeCounterDigits(_ raw: String) -> String {
+        String(raw.filter { $0.isNumber && $0.isASCII }.prefix(9))
+    }
+
+    static func isValidCounter(_ raw: String) -> Bool {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !clean.isEmpty && clean.count <= 9 && clean.allSatisfy { $0.isNumber && $0.isASCII }
+    }
+
+    static func evaluate(
+        pendingPhotos: [PendingPhoto],
+        existingAttachments: [TaskAttachment],
+        counterValue: String,
+        hasChanges: Bool
+    ) -> SaveReadiness {
+        let hasPendingAvr = pendingPhotos.contains { $0.documentType == .avr }
+        let hasServerAvr = existingAttachments.contains {
+            PhotoDocumentTypeLock.detectTypeFromFileName($0.name) == .avr
+        }
+        let hasPendingTest = pendingPhotos.contains { $0.documentType == .testList }
+        let hasServerTest = existingAttachments.contains {
+            PhotoDocumentTypeLock.detectTypeFromFileName($0.name) == .testList
+        }
+        return SaveReadiness(
+            hasAvr: hasPendingAvr || hasServerAvr,
+            hasTestList: hasPendingTest || hasServerTest,
+            hasValidCounter: isValidCounter(counterValue),
+            hasChanges: hasChanges
+        )
+    }
+}
+
+enum IntraDomainLogic {
+    static func normalizeStatusName(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
+    }
+
+    static func isAllowedListStatusName(_ raw: String) -> Bool {
+        IntraConfig.allowedListStatusNames.contains(normalizeStatusName(raw))
+    }
+
+    static func findBestRepairedTarget(in statuses: [(id: Int, name: String)]) -> (id: Int, name: String)? {
+        if let exact = statuses.first(where: {
+            $0.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(IntraConfig.repairedStatusName) == .orderedSame
+        }) {
+            return exact
+        }
+        return statuses.first(where: {
+            $0.name.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword)
+        })
+    }
+
+    static func buildBasicAuthHeader(login: String, password: String) -> String {
+        let data = Data("\(login):\(password)".utf8)
+        return "Basic \(data.base64EncodedString())"
+    }
+
+    static func groupThousands(_ digits: String) -> String {
+        let clean = digits.filter { $0.isASCII && $0.isNumber }
+        guard !clean.isEmpty else { return "" }
+        var out = ""
+        for (idx, ch) in clean.reversed().enumerated() {
+            if idx > 0 && idx % 3 == 0 {
+                out.append(" ")
+            }
+            out.append(ch)
+        }
+        return String(out.reversed())
+    }
+
+    static func stripHtmlToText(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        var s = raw
+        s = s.replacingOccurrences(of: "<br\\s*/?>", with: "\n", options: [.regularExpression, .caseInsensitive])
+        s = s.replacingOccurrences(of: "</(p|div|li|tr)>", with: "\n", options: [.regularExpression, .caseInsensitive])
+        s = s.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "&nbsp;", with: " ")
+        s = s.replacingOccurrences(of: "&quot;", with: "\"")
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
+        s = s.replacingOccurrences(of: "&lt;", with: "<")
+        s = s.replacingOccurrences(of: "&gt;", with: ">")
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func formatApiDateTime(_ raw: String?) -> String {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return "" }
+        if let rx = try? NSRegularExpression(pattern: "^(\\d{4})-(\\d{2})-(\\d{2})(?:[T\\s](\\d{2}):(\\d{2}))?"),
+           let match = rx.firstMatch(in: raw, range: NSRange(raw.startIndex..., in: raw)) {
+            let y = (raw as NSString).substring(with: match.range(at: 1))
+            let m = (raw as NSString).substring(with: match.range(at: 2))
+            let d = (raw as NSString).substring(with: match.range(at: 3))
+            if match.range(at: 4).location != NSNotFound && match.range(at: 5).location != NSNotFound {
+                let hh = (raw as NSString).substring(with: match.range(at: 4))
+                let mm = (raw as NSString).substring(with: match.range(at: 5))
+                return "\(d).\(m).\(y) \(hh):\(mm)"
+            }
+            return "\(d).\(m).\(y)"
+        }
+        return raw
+    }
+
+    static func formatLocalDateTime(_ date: Date = Date()) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "ru_RU")
+        fmt.dateFormat = "dd.MM.yyyy HH:mm"
+        return fmt.string(from: date)
+    }
+
+    static func isOverdueDate(_ raw: String?, now: Date = Date()) -> Bool {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
+        let iso1 = ISO8601DateFormatter()
+        iso1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = iso1.date(from: raw) { return d < now }
+        let iso2 = ISO8601DateFormatter()
+        if let d = iso2.date(from: raw) { return d < now }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        for pattern in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"] {
+            fmt.dateFormat = pattern
+            if let d = fmt.date(from: raw) { return d < now }
+        }
+        return false
+    }
+
+    static func extractFileTokensFromRaw(_ rawBody: String) -> String {
+        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) {
+            let extracted = extractTokensFromJsonObject(obj)
+            if !extracted.isEmpty { return extracted }
+        }
+        if let rx = try? NSRegularExpression(pattern: "<FileTokens>([\\s\\S]*?)</FileTokens>", options: .caseInsensitive),
+           let match = rx.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) {
+            return (trimmed as NSString).substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
+    private static func extractTokensFromJsonObject(_ obj: Any) -> String {
+        if let s = obj as? String {
+            return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let arr = obj as? [Any] {
+            return arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: ",")
+        }
+        if let dict = obj as? [String: Any] {
+            if let direct = dict["FileTokens"] ?? dict["fileTokens"] ?? dict.first(where: { $0.key.lowercased() == "filetokens" })?.value {
+                return extractTokensFromJsonObject(direct)
+            }
+        }
+        return ""
+    }
+
+    static func isValidAddressCandidate(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count < 6 { return false }
+        let lower = s.lowercased()
+        if ["null", "none", "не указан", "-"].contains(lower) { return false }
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") { return false }
+        return s.rangeOfCharacter(from: .letters) != nil
+    }
+
+    static func extractTicketAddress(rawTaskAddress: String = "", description: String, title: String) -> String {
+        if isValidAddressCandidate(rawTaskAddress) {
+            return rawTaskAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let lines = description
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let labelRx = try? NSRegularExpression(
+            pattern: "^(?:адрес(?:\\s+объекта|\\s+доставки|\\s+точки)?|местоположение|объект)\\s*[:\\-]\\s*(.+)$",
+            options: .caseInsensitive
+        )
+        for line in lines {
+            if let rx = labelRx,
+               let m = rx.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) {
+                let candidate = (line as NSString).substring(with: m.range(at: 1))
+                if isValidAddressCandidate(candidate) {
+                    return candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        let streetMarkers = ["г.", "город", "ул.", "улица", "пр-т", "проспект", "пер.", "переулок", "ш.", "шоссе", "д.", "дом"]
+        for line in lines {
+            if streetMarkers.contains(where: { line.localizedCaseInsensitiveContains($0) }) && isValidAddressCandidate(line) {
+                return line
+            }
+        }
+        if isValidAddressCandidate(title) && streetMarkers.contains(where: { title.localizedCaseInsensitiveContains($0) }) {
+            return title.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
+    }
+
+    static func parseAttachments(fileIdsRaw: String?, fileNamesRaw: String?, filesRaw: String?, baseUrl: String = IntraConfig.fixedBaseURL) -> [TaskAttachment] {
+        guard let rawIds = fileIdsRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !rawIds.isEmpty else {
+            return []
+        }
+        let sep = rawIds.contains("||") ? "||" : ","
+        let ids = rawIds.components(separatedBy: sep).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let rawNames = (fileNamesRaw ?? filesRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let names = rawNames.isEmpty ? [] : rawNames.components(separatedBy: rawNames.contains("||") ? "||" : ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let cleanBase = baseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return ids.enumerated().map { idx, fid in
+            let name = (idx < names.count && !names[idx].isEmpty) ? names[idx] : "Файл #\(fid)"
+            let lower = name.lowercased()
+            let isImg = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"].contains(where: { lower.hasSuffix($0) })
+            return TaskAttachment(
+                id: fid,
+                name: name,
+                isImage: isImg,
+                url: "\(cleanBase)/api/taskfile/\(fid)"
+            )
+        }
+    }
+
+    static func buildSubmissionComment(
+        userComment: String,
+        counterValue: String,
+        serialNumber: String,
+        photoCounts: [PhotoDocumentType: Int],
+        geo: GeoAddressSnapshot?,
+        deferredRecordedAtText: String? = nil
+    ) -> String? {
+        var sections: [String] = []
+        let trimmed = userComment.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            sections.append(trimmed)
+        }
+        let cleanCounter = TaskSaveValidator.normalizeCounterDigits(counterValue)
+        if !cleanCounter.isEmpty && !trimmed.contains("Счётчик копий (АВР):") {
+            sections.append("Счётчик копий (АВР): \(groupThousands(cleanCounter))")
+        }
+        let cleanSerial = serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSerial.isEmpty && !trimmed.contains("Серийный номер (АВР):") {
+            sections.append("Серийный номер (АВР): \(cleanSerial)")
+        }
+        var docParts: [String] = []
+        if let n = photoCounts[.avr], n > 0 { docParts.append("АВР (\(n))") }
+        if let n = photoCounts[.testList], n > 0 { docParts.append("Тест-лист (\(n))") }
+        if let n = photoCounts[.configList], n > 0 { docParts.append("Лист конфигурации (\(n))") }
+        if !docParts.isEmpty && !trimmed.contains("Документы:") {
+            sections.append("Документы: \(docParts.joined(separator: ", "))")
+        }
+        if let geo, !trimmed.contains("Геолокация:") {
+            let summary = geo.formatSummaryForComment()
+            if !summary.isEmpty { sections.append(summary) }
+        }
+        var body = sections.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let deferredRecordedAtText, !deferredRecordedAtText.isEmpty {
+            let suffix = "[Отложенная отправка: попытка от \(deferredRecordedAtText)]"
+            body = body.isEmpty ? suffix : "\(body)\n\n\(suffix)"
+        }
+        return body.isEmpty ? nil : body
+    }
+
+    static func buildPhotoNameWithoutExt(docType: PhotoDocumentType, taskId: Int, index: Int, date: Date = Date()) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyyMMdd_HHmmss"
+        return "\(docType.filePrefix)_task\(taskId)_\(fmt.string(from: date))_\(index)"
+    }
+
+    static func mergeActiveWithAppCompletedRepaired(
+        activeTickets: [TicketItem],
+        appCompletedRepaired: [TicketItem]
+    ) -> [TicketItem] {
+        let byId = Dictionary(uniqueKeysWithValues: appCompletedRepaired.map { ($0.id, $0) })
+        var seen = Set<Int>()
+        var merged: [TicketItem] = []
+
+        for t in activeTickets {
+            seen.insert(t.id)
+            if byId[t.id] != nil {
+                merged.append(TicketItem(
+                    id: t.id, name: t.name, descriptionPreview: t.descriptionPreview,
+                    statusId: t.statusId, statusName: t.statusName, priorityId: t.priorityId,
+                    priorityName: t.priorityName, serviceName: t.serviceName, creatorName: t.creatorName,
+                    createdText: t.createdText, changedText: t.changedText, changedRaw: t.changedRaw,
+                    deadlineText: t.deadlineText, isOverdue: t.isOverdue, attachmentCount: t.attachmentCount,
+                    hasHadRepairedStatus: true, isLifetimeChecked: true
+                ))
+            } else {
+                merged.append(t)
+            }
+        }
+        for t in appCompletedRepaired where !seen.contains(t.id) {
+            merged.append(TicketItem(
+                id: t.id, name: t.name, descriptionPreview: t.descriptionPreview,
+                statusId: t.statusId, statusName: t.statusName, priorityId: t.priorityId,
+                priorityName: t.priorityName, serviceName: t.serviceName, creatorName: t.creatorName,
+                createdText: t.createdText, changedText: t.changedText, changedRaw: t.changedRaw,
+                deadlineText: t.deadlineText, isOverdue: t.isOverdue, attachmentCount: t.attachmentCount,
+                hasHadRepairedStatus: true, isLifetimeChecked: true
+            ))
+        }
+        return merged
+    }
+}
