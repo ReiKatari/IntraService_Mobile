@@ -26,7 +26,7 @@
           "date": "2026-12-02",
           "localizedDescription": "IntraService Mobile 2.4.1: TLSv1.2 обход VPN без фрагментации, гарантированный поиск статуса «Починил» для 4 статусов и мгновенный показ поля «Исполнители».",
           "downloadURL": "https://github.com/ReiKatari/IntraService_Mobile/releases/download/v2.4.1/IntraService-Mobile-iOS-2.4.1.ipa",
-          "size": 2674098,
+          "size": 2709122,
           "minOSVersion": "16.0"
         },
         {
