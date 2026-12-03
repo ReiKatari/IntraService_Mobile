@@ -564,7 +564,7 @@ final class IntraRepository: ObservableObject {
         let t = form.Task ?? TaskSummaryDto(
             Id: taskId, Name: "Заявка #\(taskId)", Description: nil, StatusId: nil, StatusName: nil,
             StatusIsFinal: nil, PriorityId: nil, PriorityName: nil, ServiceId: nil, ServiceName: nil,
-            Categories: nil, TypeId: nil, TaskTypeId: nil, TypeName: nil, Created: nil, Changed: nil, Deadline: nil, Closed: nil,
+            TypeId: nil, TaskTypeId: nil, Categories: nil, TypeName: nil, Created: nil, Changed: nil, Deadline: nil, Closed: nil,
             Creator: nil, CreatorPhone: nil, CreatorMobilePhone: nil, Executors: nil,
             ObserverIds: nil, Observers: nil, FileIds: nil, FileNames: nil, Files: nil, ResolutionOverdue: nil
         )
