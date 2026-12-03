@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   DeadlineUrgencyDetector,
@@ -235,7 +236,7 @@ test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW 
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
   assert.ok(indexHtml.includes('?v=2.7.0'));
-  assert.ok(swJs.includes("'intra-pwa-2.7.0'"));
+  assert.ok(swJs.includes("'intra-pwa-2.7.0"));
   assert.ok(swJs.includes("cache: 'no-cache'"));
   assert.ok(swJs.includes('notificationclick'));
 });
@@ -472,4 +473,16 @@ test('2.7.0 rejected status separation, 6 switcher counts, and global search acr
     searchScopedToTab: true
   });
   assert.deepEqual(scopedSearch.visibleTickets.map((t) => t.id), [60]);
+});
+
+test('all PWA JS modules and service worker pass node --check syntax validation', () => {
+  const pwaDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const jsFiles = fs.readdirSync(path.join(pwaDir, 'js'))
+    .filter((f) => f.endsWith('.js'))
+    .map((f) => path.join(pwaDir, 'js', f));
+  jsFiles.push(path.join(pwaDir, 'sw.js'));
+  for (const file of jsFiles) {
+    execFileSync(process.execPath, ['--check', file], { stdio: 'pipe' });
+  }
+  assert.ok(jsFiles.length >= 10);
 });

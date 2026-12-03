@@ -329,9 +329,6 @@ function requestNotificationPermissionSync(interactive = true) {
     handleNotifPermResult(getNotifPermState(), interactive);
   }
 }
-  if (interactive) render();
-  return state.notificationPermission;
-}
 
 function showToast(text, kind = 'info') {
   const el = document.createElement('div');
