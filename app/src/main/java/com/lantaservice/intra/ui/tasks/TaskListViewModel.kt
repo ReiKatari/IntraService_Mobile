@@ -131,14 +131,17 @@ class TaskListViewModel(
     private val repository: IntraRepository
 ) : ViewModel() {
 
+    private val initialBucketsSnap = repository.getCachedBucketsForCurrentUser()
     private val initialCached = repository.getCachedTicketsForCurrentUser()
+    private val initialBucketsMap = initialBucketsSnap?.let { TaskListUiState.bucketsFromSnapshot(it) }
+        ?: TaskListUiState.bucketsFromCachedList(initialCached)
     private val initialOutbox = repository.outboxEntries.value.associateBy { it.taskId }
 
     private val _uiState = MutableStateFlow(
         TaskListUiState.recompute(
             TaskListUiState(
-                isLoading = initialCached.isEmpty(),
-                buckets = TaskListUiState.bucketsFromCachedList(initialCached),
+                isLoading = initialBucketsMap.values.all { it.isEmpty() },
+                buckets = initialBucketsMap,
                 outboxByTaskId = initialOutbox,
                 outboxCount = initialOutbox.size
             )

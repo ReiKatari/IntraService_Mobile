@@ -235,18 +235,19 @@ test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW 
   const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
-  assert.ok(indexHtml.includes('?v=2.7.0'));
-  assert.ok(swJs.includes("'intra-pwa-2.7.0"));
+  assert.ok(indexHtml.includes('?v=2.8.0'));
+  assert.ok(swJs.includes("'intra-pwa-2.8.0"));
   assert.ok(swJs.includes("cache: 'no-cache'"));
   assert.ok(swJs.includes('notificationclick'));
 });
 
-test('2.5.0 cartridge/noAccess validator, comment, deadline alerts, and filters', () => {
+test('2.8.0 default required test-list/counter for cartridges and noAccess override', () => {
   assert.equal(TaskSaveValidator.isCartridgeCategory('Картриджи'), true);
   assert.equal(TaskSaveValidator.isCartridgeCategory('Замена картриджей', 'ТО', ''), true);
   assert.equal(TaskSaveValidator.isCartridgeCategory('Ремонт МФУ', 'Печать', 'Инцидент'), false);
 
   const avrOnly = [{ documentType: 'AVR' }];
+  // Default behavior (even for Картриджи when noAccess is false): test-list + counter required
   const blocked = TaskSaveValidator.evaluate({
     pendingPhotos: avrOnly,
     existingAttachments: [],
@@ -257,6 +258,7 @@ test('2.5.0 cartridge/noAccess validator, comment, deadline alerts, and filters'
   assert.equal(blocked.isReadyToSave, false);
   assert.deepEqual(blocked.missingItems(), ['Тест-лист', 'Счётчик копий']);
 
+  // Only "Нет доступа" (skipTestListAndCounter: true) skips test-list + counter
   const skippedOk = TaskSaveValidator.evaluate({
     pendingPhotos: avrOnly,
     existingAttachments: [],

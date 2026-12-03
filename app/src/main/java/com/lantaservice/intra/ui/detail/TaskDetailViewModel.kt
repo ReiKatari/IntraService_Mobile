@@ -84,7 +84,7 @@ data class TaskDetailUiState(
         get() = detail?.isCartridgeCategory == true
 
     val skipTestListAndCounter: Boolean
-        get() = isCartridgeCategory || noAccess
+        get() = noAccess
 
     val hasPartsOrWarehouseChanges: Boolean
         get() = partsEdited || warehouseManualOverride || selectedWarehouseOption != null || partItems.any { !it.isBlankRow }

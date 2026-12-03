@@ -85,7 +85,7 @@ struct TaskDetailView: View {
     }
 
     private func isSkipTestListAndCounter(_ d: TicketDetail?) -> Bool {
-        (d?.isCartridgeCategory == true) || noAccess
+        noAccess
     }
 
     var body: some View {
@@ -815,20 +815,6 @@ struct TaskDetailView: View {
             if isDocsExpanded {
                 let skipTestListAndCounter = isSkipTestListAndCounter(d)
 
-                if d.isCartridgeCategory {
-                    HStack(spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundColor(IntraColors.emeraldDeep)
-                        Text("Заявка по картриджам - тест-лист и счётчик не требуются, обязателен только АВР.")
-                            .font(.caption.weight(.medium))
-                            .foregroundColor(IntraColors.emeraldDeep)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(IntraColors.emeraldTint)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-
                 Button {
                     noAccess.toggle()
                 } label: {
@@ -1003,7 +989,7 @@ struct TaskDetailView: View {
         let neutralBg = valid ? IntraColors.emeraldTint : (isOptional ? Color.white : IntraColors.warningTint)
         let subtitle = valid
             ? (counterSourceLabel == "AUTO" ? "Автоматически распознан на фото АВР" : "Указано инженером")
-            : (isOptional ? "Необязательно (нет доступа / картриджи)" : "Обязательно перед сохранением")
+            : (isOptional ? "Необязательно (нет доступа)" : "Обязательно перед сохранением")
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Счётчик копий").font(.caption.bold()).foregroundColor(IntraColors.textSecondary)

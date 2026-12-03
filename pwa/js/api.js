@@ -56,6 +56,8 @@ export class IntraRepository {
     this.hasFullStatusCatalog = false;
     this.detailCache = new Map();
     this.taskTypeFieldsCache = new Map();
+    this._activeBucketsPrefetch = null;
+    this._bgStatusRefreshStarted = false;
     this._mergeStatuses(StorageService.loadStatusCatalog(), { persist: false });
     const hintedRepaired = StorageService.loadRepairedStatusHint();
     if (hintedRepaired) {
@@ -205,6 +207,7 @@ export class IntraRepository {
         this.session = session;
         StorageService.saveSession(session);
         StorageService.saveRememberedCredentials(cleanLogin, password, rememberMe);
+        this.startPrefetchBuckets();
         return session;
       }
       if (resp.status !== 401 && resp.status !== 403) {
@@ -216,6 +219,7 @@ export class IntraRepository {
 
   logoutImmediate() {
     this.session = null;
+    this._activeBucketsPrefetch = null;
     StorageService.clearSession();
   }
 
@@ -226,8 +230,48 @@ export class IntraRepository {
     return mergeActiveWithAppCompletedRepaired(base, completed);
   }
 
+  getCachedBuckets() {
+    if (!this.session) {
+      return { IN_WORK: [], COMPLETED: [], REQUIRES_DOCUMENT: [], OBSERVER: [], CLOSED: [], REJECTED: [] };
+    }
+    const saved = StorageService.loadBucketCache(this.session.userId);
+    if (saved) {
+      const localCompleted = StorageService.loadAppCompletedRepaired(this.session.userId)
+        .filter((t) => !isRejectedStatusName(t.statusName) && isWithinLast30Days(t.changedRaw, t.changedText));
+      if (localCompleted.length > 0) {
+        const doneIds = new Set(saved.COMPLETED.map((t) => t.id));
+        const mergedDone = [...saved.COMPLETED];
+        for (const c of localCompleted) {
+          if (!doneIds.has(c.id)) {
+            doneIds.add(c.id);
+            mergedDone.push(c);
+          }
+        }
+        return {
+          ...saved,
+          IN_WORK: saved.IN_WORK.filter((t) => !doneIds.has(t.id)),
+          COMPLETED: mergedDone.sort((a, b) => Number(b.id) - Number(a.id))
+        };
+      }
+      return saved;
+    }
+    const cached = this.getCachedTickets();
+    return {
+      IN_WORK: cached.filter((t) => !t.hasHadRepairedStatus && !t.isClosed && !t.isRejected),
+      COMPLETED: cached.filter((t) => (t.hasHadRepairedStatus || t.isClosed) && !t.isRejected),
+      REQUIRES_DOCUMENT: [],
+      OBSERVER: [],
+      CLOSED: [],
+      REJECTED: []
+    };
+  }
+
   async _ensureStatuses(forceRefresh = false) {
-    if (this.hasFullStatusCatalog && !forceRefresh && this.statusesById.size > 0) {
+    if (!forceRefresh && this.statusesById.size > 0) {
+      if (!this.hasFullStatusCatalog && !this._bgStatusRefreshStarted) {
+        this._bgStatusRefreshStarted = true;
+        this._ensureStatuses(true).catch(() => {});
+      }
       return this._allStatusesList();
     }
     try {
@@ -324,24 +368,38 @@ export class IntraRepository {
     params.push('pagesize=200');
     const baseQuery = params.join('&');
 
-    const allTasks = [];
-    let page = 1;
-    let totalPages = 1;
-    do {
-      const resp = await this._request(`api/task?${baseQuery}&page=${page}`);
-      if (!resp.ok) {
-        throw new IntraApiError(`Не удалось загрузить заявки (HTTP ${resp.status})`, { status: resp.status });
+    const resp1 = await this._request(`api/task?${baseQuery}&page=1`);
+    if (!resp1.ok) {
+      throw new IntraApiError(`Не удалось загрузить заявки (HTTP ${resp1.status})`, { status: resp1.status });
+    }
+    const data1 = await resp1.json();
+    if (Array.isArray(data1.Statuses) && data1.Statuses.length > 0) {
+      this._mergeStatuses(data1.Statuses, { persist: false });
+    }
+    const list1 = Array.isArray(data1.Tasks) ? data1.Tasks : [];
+    const allTasks = [...list1];
+    const paginator = parsePaginator(data1.Paginator);
+    const totalPages = Math.min(maxPages, Math.max(1, Number(paginator?.PageCount || 1)));
+    if (totalPages > 1 && list1.length > 0) {
+      const pagePromises = [];
+      for (let p = 2; p <= totalPages; p += 1) {
+        pagePromises.push(
+          this._request(`api/task?${baseQuery}&page=${p}`)
+            .then(async (r) => (r.ok ? r.json() : null))
+            .catch(() => null)
+        );
       }
-      const data = await resp.json();
-      if (Array.isArray(data.Statuses) && data.Statuses.length > 0) {
-        this._mergeStatuses(data.Statuses, { persist: false });
+      const extraPages = await Promise.all(pagePromises);
+      for (const data of extraPages) {
+        if (!data) continue;
+        if (Array.isArray(data.Statuses) && data.Statuses.length > 0) {
+          this._mergeStatuses(data.Statuses, { persist: false });
+        }
+        if (Array.isArray(data.Tasks)) {
+          allTasks.push(...data.Tasks);
+        }
       }
-      const list = Array.isArray(data.Tasks) ? data.Tasks : [];
-      allTasks.push(...list);
-      const paginator = parsePaginator(data.Paginator);
-      totalPages = Math.min(maxPages, Math.max(1, Number(paginator?.PageCount || 1)));
-      page += 1;
-    } while (page <= totalPages);
+    }
     return allTasks;
   }
 
@@ -564,7 +622,56 @@ export class IntraRepository {
     return this.loadOpenTickets();
   }
 
-  async loadAllTicketBuckets() {
+  startPrefetchBuckets() {
+    if (!this.session) return null;
+    const uid = this.session.userId;
+    if (this._activeBucketsPrefetch && this._activeBucketsPrefetch.userId === uid) {
+      return this._activeBucketsPrefetch;
+    }
+    const entry = {
+      userId: uid,
+      latestBuckets: null,
+      listeners: new Set(),
+      promise: null
+    };
+    entry.promise = this._executeAllTicketBuckets({
+      onProgress: (buckets, meta) => {
+        entry.latestBuckets = buckets;
+        for (const fn of entry.listeners) {
+          try { fn(buckets, meta); } catch {}
+        }
+      }
+    }).finally(() => {
+      if (this._activeBucketsPrefetch === entry) {
+        this._activeBucketsPrefetch = null;
+      }
+    });
+    this._activeBucketsPrefetch = entry;
+    return entry;
+  }
+
+  async loadAllTicketBuckets({ onProgress = null } = {}) {
+    if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
+    const existing = this._activeBucketsPrefetch;
+    if (existing && existing.userId === this.session.userId) {
+      if (existing.latestBuckets && typeof onProgress === 'function') {
+        try { onProgress(existing.latestBuckets, { isPartial: true }); } catch {}
+      }
+      if (typeof onProgress === 'function') {
+        existing.listeners.add(onProgress);
+      }
+      try {
+        return await existing.promise;
+      } finally {
+        if (typeof onProgress === 'function') {
+          existing.listeners.delete(onProgress);
+        }
+      }
+    }
+    return this._executeAllTicketBuckets({ onProgress });
+  }
+
+  async _executeAllTicketBuckets({ onProgress = null } = {}) {
     if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
     const statuses = await this._ensureStatuses();
     const targetIds = statuses.filter((s) => isAllowedListStatusName(s.Name)).map((s) => s.Id);
@@ -574,166 +681,202 @@ export class IntraRepository {
     const closedIds = findClosedStatusIds(statuses);
     const docIds = findDocumentRequiredStatusIds(statuses);
     const rejectedIds = findRejectedStatusIds(statuses);
-    const completedStatusIds = Array.from(new Set([...repairedIds, ...closedIds]));
+
+    const activeDocIds = Array.from(new Set([...targetIds, ...docIds]));
+    const doneRejIds = Array.from(new Set([...repairedIds, ...closedIds, ...rejectedIds]));
     const since30 = thirtyDaysAgoIsoDate();
 
-    const [
-      openTasks,
-      doneLive,
-      doneArch,
-      docTasks,
-      obsLive,
-      obsArch,
-      rejLive,
-      rejArch
-    ] = await Promise.all([
+    // Wave 1: 3 fast non-archive queries (browser allocates all concurrent sockets here)
+    const [activeDocTasks, doneRejLive, obsLive] = await Promise.all([
       this._fetchTasksPaged({
         executorId: this.session.userId,
-        statusIds: targetIds,
-        maxPages: 8
+        statusIds: activeDocIds,
+        archive: false,
+        maxPages: 6
       }),
-      completedStatusIds.length > 0
+      doneRejIds.length > 0
         ? this._fetchTasksPaged({
             executorId: this.session.userId,
-            statusIds: completedStatusIds,
+            statusIds: doneRejIds,
             archive: false,
             changedMoreThan: since30,
             maxPages: 3
-          }).catch(() => [])
-        : Promise.resolve([]),
-      completedStatusIds.length > 0
-        ? this._fetchTasksPaged({
-            executorId: this.session.userId,
-            statusIds: completedStatusIds,
-            archive: true,
-            changedMoreThan: since30,
-            maxPages: 3
-          }).catch(() => [])
-        : Promise.resolve([]),
-      docIds.length > 0
-        ? this._fetchTasksPaged({
-            executorId: this.session.userId,
-            statusIds: docIds,
-            maxPages: 5
           }).catch(() => [])
         : Promise.resolve([]),
       this._fetchTasksPaged({
         observerId: this.session.userId,
         archive: false,
-        maxPages: 6
-      }).catch(() => []),
+        maxPages: 5
+      }).catch(() => [])
+    ]);
+
+    const assembleBuckets = (doneRejTasks, obsTasks, prevCached, isPartial) => {
+      const updatedStatuses = this._allStatusesList();
+      const docIdSet = new Set([...docIds, ...findDocumentRequiredStatusIds(updatedStatuses)]);
+      const rejIdSet = new Set([...rejectedIds, ...findRejectedStatusIds(updatedStatuses)]);
+
+      const rawActive = this._buildItemsFromTasks(activeDocTasks, {
+        applyAllowedStatusFilter: true,
+        includeClosed: false
+      }).filter((t) => !t.isRejected);
+
+      const builtDoneRej = this._buildItemsFromTasks(doneRejTasks, {
+        applyAllowedStatusFilter: false,
+        includeClosed: true
+      });
+
+      const execRejected = builtDoneRej
+        .filter((t) => (t.isRejected || isRejectedStatusName(t.statusName) || rejIdSet.has(Number(t.statusId))) &&
+          isWithinLast30Days(t.changedRaw, t.changedText))
+        .map((t) => ({ ...t, isRejected: true }));
+
+      const serverCompletedItems = builtDoneRej
+        .filter((t) => !t.isRejected && !isRejectedStatusName(t.statusName) && !rejIdSet.has(Number(t.statusId)) &&
+          isWithinLast30Days(t.changedRaw, t.changedText))
+        .map((t) => ({ ...t, hasHadRepairedStatus: true, isLifetimeChecked: true }));
+
+      const rawLocalCompleted = StorageService.loadAppCompletedRepaired(this.session.userId);
+      const localCompleted = rawLocalCompleted.filter((t) => !isRejectedStatusName(t.statusName) && isWithinLast30Days(t.changedRaw, t.changedText));
+      if (!isPartial && localCompleted.length !== rawLocalCompleted.length) {
+        StorageService.saveAppCompletedRepaired(this.session.userId, localCompleted);
+      }
+
+      const cachedDone30 = (prevCached?.COMPLETED || [])
+        .filter((t) => !isRejectedStatusName(t.statusName) && isWithinLast30Days(t.changedRaw, t.changedText));
+
+      const doneSeen = new Set();
+      const mergedCompleted = [];
+      for (const item of [...serverCompletedItems, ...localCompleted, ...cachedDone30]) {
+        if (!item || doneSeen.has(item.id)) continue;
+        doneSeen.add(item.id);
+        mergedCompleted.push(item);
+      }
+      mergedCompleted.sort((a, b) => Number(b.id) - Number(a.id));
+
+      const activeRepairedIds = new Set(mergedCompleted.map((t) => t.id));
+      const IN_WORK = rawActive.filter((t) => !activeRepairedIds.has(t.id) && !t.isClosed && !t.isRejected && !t.hasHadRepairedStatus);
+
+      const REQUIRES_DOCUMENT = docIdSet.size > 0
+        ? this._buildItemsFromTasks(
+            activeDocTasks.filter((t) => docIdSet.has(Number(t.StatusId))),
+            { applyAllowedStatusFilter: false, includeClosed: false }
+          ).filter((t) => !t.isRejected && !t.isClosed)
+        : IN_WORK.filter((it) => !it.hasAvrAttached);
+
+      const obsBuilt = this._buildItemsFromTasks(obsTasks, {
+        applyAllowedStatusFilter: false,
+        includeClosed: true,
+        isObserverFlag: true
+      });
+      const obsSeen = new Set();
+      const OBSERVER = [];
+      const obsRejected = [];
+      for (const item of obsBuilt) {
+        if (item.isRejected || isRejectedStatusName(item.statusName)) {
+          if (isWithinLast30Days(item.changedRaw, item.changedText)) {
+            obsRejected.push({ ...item, isRejected: true });
+          }
+          continue;
+        }
+        const isDone = item.hasHadRepairedStatus || item.isClosed;
+        if (isDone) {
+          if (isWithinLast30Days(item.changedRaw, item.changedText) && !obsSeen.has(item.id)) {
+            obsSeen.add(item.id);
+            OBSERVER.push({ ...item, hasHadRepairedStatus: true, isLifetimeChecked: true });
+          }
+        } else if (!obsSeen.has(item.id)) {
+          obsSeen.add(item.id);
+          OBSERVER.push(item);
+        }
+      }
+      for (const item of (prevCached?.OBSERVER || [])) {
+        if (!item || item.isRejected || obsSeen.has(item.id)) continue;
+        const isDone = item.hasHadRepairedStatus || item.isClosed;
+        if (!isDone || isWithinLast30Days(item.changedRaw, item.changedText)) {
+          obsSeen.add(item.id);
+          OBSERVER.push(item);
+        }
+      }
+      OBSERVER.sort((a, b) => Number(b.id) - Number(a.id));
+
+      const closedSeen = new Set();
+      const CLOSED = [];
+      for (const t of serverCompletedItems) {
+        if ((t.isClosed || normalizeStatusName(t.statusName).includes('закрыт')) && !closedSeen.has(t.id)) {
+          closedSeen.add(t.id);
+          CLOSED.push({ ...t, hasHadRepairedStatus: true, isClosed: true, isRejected: false, isLifetimeChecked: true });
+        }
+      }
+      for (const t of (prevCached?.CLOSED || [])) {
+        if (t && !closedSeen.has(t.id) && isWithinLast30Days(t.changedRaw, t.changedText)) {
+          closedSeen.add(t.id);
+          CLOSED.push(t);
+        }
+      }
+      CLOSED.sort((a, b) => Number(b.id) - Number(a.id));
+
+      const rejSeen = new Set();
+      const REJECTED = [];
+      const cachedRej30 = (prevCached?.REJECTED || []).filter((t) => isWithinLast30Days(t.changedRaw, t.changedText));
+      for (const item of [...execRejected, ...obsRejected, ...cachedRej30]) {
+        if (!item || rejSeen.has(item.id)) continue;
+        rejSeen.add(item.id);
+        REJECTED.push({ ...item, isRejected: true });
+      }
+      REJECTED.sort((a, b) => Number(b.id) - Number(a.id));
+
+      return {
+        IN_WORK,
+        COMPLETED: mergedCompleted,
+        REQUIRES_DOCUMENT,
+        OBSERVER,
+        CLOSED,
+        REJECTED
+      };
+    };
+
+    const prevCachedBuckets = StorageService.loadBucketCache(this.session.userId);
+    const wave1Buckets = assembleBuckets(doneRejLive, obsLive, prevCachedBuckets, true);
+    this.lastBuckets = wave1Buckets;
+    if (typeof onProgress === 'function') {
+      try { onProgress(wave1Buckets, { isPartial: true }); } catch {}
+    }
+
+    // Wave 2: 2 background archive queries (last 30 days)
+    const [doneRejArch, obsArch] = await Promise.all([
+      doneRejIds.length > 0
+        ? this._fetchTasksPaged({
+            executorId: this.session.userId,
+            statusIds: doneRejIds,
+            archive: true,
+            changedMoreThan: since30,
+            maxPages: 3
+          }).catch(() => [])
+        : Promise.resolve([]),
       this._fetchTasksPaged({
         observerId: this.session.userId,
         archive: true,
         changedMoreThan: since30,
         maxPages: 3
-      }).catch(() => []),
-      rejectedIds.length > 0
-        ? this._fetchTasksPaged({
-            executorId: this.session.userId,
-            statusIds: rejectedIds,
-            archive: false,
-            changedMoreThan: since30,
-            maxPages: 3
-          }).catch(() => [])
-        : Promise.resolve([]),
-      rejectedIds.length > 0
-        ? this._fetchTasksPaged({
-            executorId: this.session.userId,
-            statusIds: rejectedIds,
-            archive: true,
-            changedMoreThan: since30,
-            maxPages: 3
-          }).catch(() => [])
-        : Promise.resolve([])
+      }).catch(() => [])
     ]);
 
-    const rawActive = this._buildItemsFromTasks(openTasks, { applyAllowedStatusFilter: true, includeClosed: false });
-    const builtDone = this._buildItemsFromTasks([...doneLive, ...doneArch], {
-      applyAllowedStatusFilter: false,
-      includeClosed: true
-    });
+    const finalBuckets = assembleBuckets(
+      [...doneRejLive, ...doneRejArch],
+      [...obsLive, ...obsArch],
+      null,
+      false
+    );
 
-    const serverCompletedItems = builtDone
-      .filter((t) => !t.isRejected && isWithinLast30Days(t.changedRaw, t.changedText))
-      .map((t) => ({ ...t, hasHadRepairedStatus: true, isLifetimeChecked: true }));
+    StorageService.saveTicketCache(this.session.userId, [...finalBuckets.IN_WORK, ...finalBuckets.COMPLETED]);
+    StorageService.saveAppCompletedRepaired(this.session.userId, finalBuckets.COMPLETED);
+    StorageService.saveBucketCache(this.session.userId, finalBuckets);
 
-    const rawLocalCompleted = StorageService.loadAppCompletedRepaired(this.session.userId);
-    const localCompleted = rawLocalCompleted.filter((t) => !isRejectedStatusName(t.statusName) && isWithinLast30Days(t.changedRaw, t.changedText));
-    if (localCompleted.length !== rawLocalCompleted.length) {
-      StorageService.saveAppCompletedRepaired(this.session.userId, localCompleted);
+    this.lastBuckets = finalBuckets;
+    if (typeof onProgress === 'function') {
+      try { onProgress(finalBuckets, { isPartial: false }); } catch {}
     }
-
-    const doneSeen = new Set();
-    const mergedCompleted = [];
-    for (const item of [...serverCompletedItems, ...localCompleted]) {
-      if (!item || doneSeen.has(item.id)) continue;
-      doneSeen.add(item.id);
-      mergedCompleted.push(item);
-    }
-
-    const activeRepairedIds = new Set(mergedCompleted.map((t) => t.id));
-    const IN_WORK = rawActive.filter((t) => !activeRepairedIds.has(t.id) && !t.isClosed && !t.isRejected && !t.hasHadRepairedStatus);
-
-    StorageService.saveTicketCache(this.session.userId, rawActive);
-    StorageService.saveAppCompletedRepaired(this.session.userId, mergedCompleted);
-
-    const REQUIRES_DOCUMENT = docIds.length > 0
-      ? this._buildItemsFromTasks(docTasks, { applyAllowedStatusFilter: false, includeClosed: false }).filter((t) => !t.isRejected && !t.isClosed)
-      : IN_WORK.filter((it) => !it.hasAvrAttached);
-
-    const obsBuilt = this._buildItemsFromTasks([...obsLive, ...obsArch], {
-      applyAllowedStatusFilter: false,
-      includeClosed: true,
-      isObserverFlag: true
-    });
-
-    const OBSERVER = [];
-    const obsRejected = [];
-    for (const item of obsBuilt) {
-      if (item.isRejected) {
-        if (isWithinLast30Days(item.changedRaw, item.changedText)) {
-          obsRejected.push(item);
-        }
-        continue;
-      }
-      const isDone = item.hasHadRepairedStatus || item.isClosed;
-      if (isDone) {
-        if (isWithinLast30Days(item.changedRaw, item.changedText)) {
-          OBSERVER.push({ ...item, hasHadRepairedStatus: true, isLifetimeChecked: true });
-        }
-      } else {
-        OBSERVER.push(item);
-      }
-    }
-
-    const CLOSED = builtDone
-      .filter((t) => !t.isRejected && (t.isClosed || normalizeStatusName(t.statusName).includes('закрыт')) && isWithinLast30Days(t.changedRaw, t.changedText))
-      .map((t) => ({ ...t, hasHadRepairedStatus: true, isClosed: true, isRejected: false, isLifetimeChecked: true }));
-
-    const execRejected = this._buildItemsFromTasks([...rejLive, ...rejArch], {
-      applyAllowedStatusFilter: false,
-      includeClosed: true
-    }).filter((t) => isWithinLast30Days(t.changedRaw, t.changedText));
-
-    const rejSeen = new Set();
-    const REJECTED = [];
-    for (const item of [...execRejected, ...obsRejected]) {
-      if (!item || rejSeen.has(item.id)) continue;
-      rejSeen.add(item.id);
-      REJECTED.push({ ...item, isRejected: true });
-    }
-
-    const buckets = {
-      IN_WORK,
-      COMPLETED: mergedCompleted,
-      REQUIRES_DOCUMENT,
-      OBSERVER,
-      CLOSED,
-      REJECTED
-    };
-    this.lastBuckets = buckets;
-    return buckets;
+    return finalBuckets;
   }
 
   async resolveRepairedHistoryForTickets(items) {

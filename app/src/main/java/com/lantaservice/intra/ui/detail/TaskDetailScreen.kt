@@ -2003,34 +2003,7 @@ private fun AttachmentsCard(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
 
-            val skipTestListAndCounter = detail.isCartridgeCategory || noAccess
-            if (detail.isCartridgeCategory) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp),
-                    color = IntraColors.EmeraldTint,
-                    border = BorderStroke(1.dp, IntraColors.EmeraldSuccess.copy(alpha = 0.45f))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = IntraColors.EmeraldDeep,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Категория «Картриджи» - тест-лист и счётчик не обязательны",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            color = IntraColors.EmeraldDeep
-                        )
-                    }
-                }
-            }
+            val skipTestListAndCounter = noAccess
 
             Surface(
                 modifier = Modifier

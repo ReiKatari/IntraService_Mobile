@@ -284,6 +284,7 @@ data class TicketItem(
 )
 
 @Immutable
+@Serializable
 data class TicketBucketsSnapshot(
     val inWork: List<TicketItem> = emptyList(),
     val completed: List<TicketItem> = emptyList(),

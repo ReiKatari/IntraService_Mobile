@@ -76,15 +76,7 @@ function getNotifPermState() {
 }
 
 function emptyBucketsFromCache() {
-  const cached = repo.getCachedTickets();
-  return {
-    IN_WORK: cached.filter((t) => !t.hasHadRepairedStatus && !t.isClosed && !t.isRejected),
-    COMPLETED: cached.filter((t) => (t.hasHadRepairedStatus || t.isClosed) && !t.isRejected),
-    REQUIRES_DOCUMENT: [],
-    OBSERVER: [],
-    CLOSED: [],
-    REJECTED: []
-  };
+  return repo.getCachedBuckets();
 }
 
 const repo = new IntraRepository();
@@ -472,32 +464,43 @@ async function loadTickets(isRefresh = false) {
     state.listRefreshing = true;
   } else if (currentList.length === 0) {
     state.listLoading = true;
+  } else {
+    state.listRefreshing = true;
   }
   state.listError = null;
   state.listVpnHint = false;
-  render();
+  if (!patchListUiInPlace()) render();
 
   if (state.outboxCount > 0 && navigator.onLine !== false) {
     syncOutboxWithUi();
   }
 
   try {
-    const buckets = await repo.loadAllTicketBuckets();
+    let notifDoneForWave = false;
+    const buckets = await repo.loadAllTicketBuckets({
+      onProgress: (partialBuckets, { isPartial } = {}) => {
+        if (!repo.session) return;
+        state.buckets = partialBuckets;
+        state.tickets = partialBuckets[state.selectedTab] || [];
+        state.listLoading = false;
+        state.listRefreshing = Boolean(isPartial);
+        state.lastUpdatedTime = formatLocalDateTime();
+        state.listError = null;
+        state.listVpnHint = false;
+        if (!notifDoneForWave) {
+          notifDoneForWave = true;
+          processWebNotificationsForTickets(repo.session.userId, partialBuckets.IN_WORK).catch(() => {});
+        }
+        if (state.screen === 'LIST') {
+          if (!patchListUiInPlace()) render();
+        }
+      }
+    });
     state.buckets = buckets;
     state.tickets = buckets[state.selectedTab] || [];
     state.lastUpdatedTime = formatLocalDateTime();
     state.listError = null;
     state.listVpnHint = false;
-    processWebNotificationsForTickets(repo.session.userId, buckets.IN_WORK).catch(() => {});
-    repo.resolveRepairedHistoryForTickets(buckets.IN_WORK).then((enriched) => {
-      if (enriched && state.screen === 'LIST') {
-        const curOpen = repo.getCachedTickets().filter((t) => !t.hasHadRepairedStatus && !t.isClosed && !t.isRejected);
-        state.buckets = { ...state.buckets, IN_WORK: curOpen };
-        state.tickets = state.buckets[state.selectedTab] || [];
-        processWebNotificationsForTickets(repo.session.userId, curOpen).catch(() => {});
-        render();
-      }
-    }).catch(() => {});
   } catch (err) {
     state.listError = err.message || 'Не удалось загрузить заявки';
     state.listVpnHint = Boolean(err.isVpnSuspected);
@@ -505,7 +508,11 @@ async function loadTickets(isRefresh = false) {
     state.listLoading = false;
     state.listRefreshing = false;
     await refreshOutboxState();
-    render();
+    if (state.screen === 'LIST') {
+      if (!patchListUiInPlace()) render();
+    } else {
+      render();
+    }
   }
 }
 
@@ -1021,7 +1028,7 @@ function syncCustomFieldsStateFromDetail(detail) {
 }
 
 function isSkipTestAndCounter() {
-  return Boolean(state.detail?.isCartridgeCategory || state.noAccess);
+  return Boolean(state.noAccess);
 }
 
 async function handleSaveTicket() {
@@ -1263,11 +1270,218 @@ function getFilteredTickets() {
   });
 }
 
+function renderSearchScopeHtml(activeTabMeta, selectedTabMatchCount, totalSearchMatches) {
+  if (!state.searchQuery.trim()) return '';
+  return `
+    <div class="search-scope-bar">
+      <span>${state.searchScopedToTab
+        ? `Раздел «${esc(activeTabMeta.label)}»: найдено ${selectedTabMatchCount}`
+        : `Поиск по всем разделам: найдено ${totalSearchMatches}`}</span>
+      ${state.searchScopedToTab && totalSearchMatches > selectedTabMatchCount ? `
+        <button type="button" class="search-scope-btn" id="search-show-all-btn">Показать все (${totalSearchMatches})</button>
+      ` : ''}
+    </div>
+  `;
+}
+
+function renderListCardsHtml(visible) {
+  if (state.listLoading && visible.length === 0) {
+    return Array.from({ length: 5 }, () => `
+      <div class="shimmer-card">
+        <div style="display:flex;justify-content:space-between;">
+          <div class="shimmer-line" style="width:28%;"></div>
+          <div class="shimmer-line" style="width:26%;"></div>
+        </div>
+        <div class="shimmer-line" style="width:82%;height:18px;"></div>
+        <div class="shimmer-line" style="width:60%;"></div>
+      </div>
+    `).join('');
+  }
+  if (visible.length === 0) {
+    return `
+      <div class="card" style="text-align:center;padding:34px 20px;display:flex;flex-direction:column;align-items:center;gap:10px;">
+        <div style="width:58px;height:58px;border-radius:50%;background:var(--sky-tint);color:var(--brand-primary);display:flex;align-items:center;justify-content:center;">
+          ${svgIcon('taskAlt', 30)}
+        </div>
+        <div style="font-size:17px;font-weight:700;color:var(--text-primary);">Заявок не найдено</div>
+        <div style="font-size:13px;color:var(--text-secondary);">В выбранной вкладке нет активных заявок</div>
+        <button type="button" class="btn btn-primary btn-sm" id="empty-refresh-btn">${svgIcon('refresh', 16)} Обновить</button>
+      </div>
+    `;
+  }
+  return visible.map((t) => {
+    const queued = state.outboxByTaskId.get(t.id);
+    const isCurRepaired = String(t.statusName || '').toLowerCase().includes('починил');
+    const pillVar = statusPillVariant(t.statusName, t.isOverdue && !isCurRepaired);
+    return `
+      <button type="button" class="ticket-card ${t.isOverdue ? 'overdue' : ''}" data-task-id="${t.id}">
+        <div class="ticket-top-row">
+          <div class="ticket-id-group">
+            <span class="ticket-id">#${t.id}</span>
+            ${t.priorityName ? `
+              <span style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-secondary);font-weight:600;">
+                <span class="priority-dot ${priorityDotClass(t.priorityName)}"></span>
+                ${esc(t.priorityName)}
+              </span>
+            ` : ''}
+          </div>
+          <span class="pill pill-${pillVar}">${esc(t.statusName)}</span>
+        </div>
+
+        <div class="ticket-title">${esc(t.name)}</div>
+        ${t.descriptionPreview ? `<div class="ticket-desc">${esc(t.descriptionPreview)}</div>` : ''}
+
+        <div class="ticket-meta-row">
+          <div>
+            ${t.serviceName ? `<div style="color:var(--brand-steel);font-weight:600;">${esc(t.serviceName)}</div>` : ''}
+            ${t.creatorName ? `<div style="color:var(--text-tertiary);">Заявитель: ${esc(t.creatorName)}</div>` : ''}
+          </div>
+          <div class="badges-row">
+            ${t.attachmentCount > 0 ? `<span class="pill pill-neutral" style="border-radius:8px;padding:3px 7px;">${svgIcon('paperclip', 13)} ${t.attachmentCount}</span>` : ''}
+            ${queued ? `<span class="pill pill-amber" style="border-radius:8px;padding:3px 7px;">${svgIcon('cloudUpload', 13)} В очереди: ${esc(queued.recordedAtText)}</span>` : ''}
+            ${t.hasHadRepairedStatus && !isCurRepaired ? `<span class="pill pill-emerald" style="border-radius:8px;padding:3px 7px;">${svgIcon('checkCircle', 13)} ${REPAIRED_STATUS_NAME}</span>` : ''}
+          </div>
+        </div>
+
+        <div class="ticket-meta-row" style="border-top:1px solid var(--subtle-border);padding-top:6px;">
+          <span style="display:inline-flex;align-items:center;gap:4px;color:${t.isOverdue ? 'var(--red)' : 'var(--text-tertiary)'};font-weight:${t.isOverdue ? '700' : '500'};">
+            ${svgIcon('schedule', 13)}
+            ${t.deadlineText ? (t.isOverdue ? `Просрочено (${esc(t.deadlineText)})` : `Срок: ${esc(t.deadlineText)}`) : 'Без срока'}
+          </span>
+          <span style="color:var(--text-tertiary);">${esc(t.changedText)}</span>
+        </div>
+      </button>
+    `;
+  }).join('');
+}
+
+function renderListBannersHtml() {
+  return `
+    ${state.notificationPermission !== 'granted' && state.notificationPermission !== 'unsupported' && !state.inAppAlertsEnabled ? `
+      <div class="notif-perm-bar">
+        <span style="display:inline-flex;align-items:center;gap:7px;">
+          <span style="color:var(--amber);display:inline-flex;">${svgIcon('notificationsOff', 18)}</span>
+          <span>${state.notificationPermission === 'denied' ? 'Уведомления заблокированы в браузере' : 'Уведомления о заявках и сроках отключены'}</span>
+        </span>
+        <button type="button" class="notif-perm-btn" id="enable-notif-btn">Включить</button>
+      </div>
+    ` : ''}
+    ${state.outboxCount > 0 ? `
+      <div class="banner banner-warn">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <span style="display:inline-flex;align-items:center;gap:7px;">
+            <span style="color:var(--amber);">${svgIcon('cloudUpload', 18)}</span>
+            <strong>Ожидают отправки в Интру: ${state.outboxCount}</strong>
+          </span>
+          <button type="button" class="btn btn-sm" style="color:var(--amber);font-weight:700;padding:4px 8px;" id="sync-outbox-btn" ${state.isSyncingOutbox ? 'disabled' : ''}>
+            ${state.isSyncingOutbox ? 'Отправка...' : 'Отправить'}
+          </button>
+        </div>
+      </div>
+    ` : ''}
+    ${state.listError ? `
+      <div class="banner banner-error">
+        <div style="display:flex;align-items:flex-start;gap:8px;">
+          <span>${svgIcon('errorOutline', 18)}</span>
+          <span>${esc(state.listError)}</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-soft-danger btn-sm" id="retry-list-btn">Повторить</button>
+          ${state.listVpnHint ? `
+            <button type="button" class="btn btn-outline btn-sm" id="copy-vpn-host-list">
+              ${svgIcon('copy', 15)} Скопировать ${esc(SERVER_HOST_DISPLAY)}
+            </button>
+          ` : ''}
+        </div>
+      </div>
+    ` : ''}
+  `;
+}
+
+function bindListDynamicActions() {
+  document.getElementById('search-show-all-btn')?.addEventListener('click', () => {
+    state.searchScopedToTab = false;
+    if (!patchListUiInPlace()) render();
+  });
+  document.getElementById('enable-notif-btn')?.addEventListener('click', () => {
+    requestNotificationPermissionSync(true);
+  });
+  document.getElementById('empty-refresh-btn')?.addEventListener('click', () => loadTickets(true));
+  document.getElementById('retry-list-btn')?.addEventListener('click', () => loadTickets(true));
+  document.getElementById('copy-vpn-host-list')?.addEventListener('click', copyDomainToClipboard);
+  document.getElementById('sync-outbox-btn')?.addEventListener('click', syncOutboxWithUi);
+  document.querySelectorAll('#list-cards-slot [data-task-id]').forEach((card) => {
+    card.addEventListener('click', () => {
+      openTicketDetail(Number(card.dataset.taskId));
+    });
+  });
+}
+
+function patchListUiInPlace() {
+  if (state.screen !== 'LIST') return false;
+  const cardsSlot = document.getElementById('list-cards-slot');
+  if (!cardsSlot) return false;
+  const { tabCounts, totalSearchMatches, selectedTabMatchCount, visibleTickets: visible } = getFilteredTickets();
+  const activeBusy = state.listLoading || state.listRefreshing || state.isSyncingOutbox;
+  const activeTabMeta = TICKET_TABS.find((t) => t.key === state.selectedTab) || TICKET_TABS[0];
+
+  document.querySelectorAll('[data-tab]').forEach((btn) => {
+    const tKey = btn.dataset.tab;
+    const tMeta = TICKET_TABS.find((t) => t.key === tKey);
+    const active = state.selectedTab === tKey;
+    btn.className = `tab-btn ${active && tMeta ? `active-${tMeta.tone}` : ''}`;
+    const cntEl = btn.querySelector('[data-tab-count]');
+    if (cntEl) cntEl.textContent = String(tabCounts[tKey] ?? 0);
+  });
+
+  const clearSlot = document.getElementById('clear-search-slot');
+  if (clearSlot) {
+    const hasQ = Boolean(state.searchQuery);
+    const hasBtn = Boolean(clearSlot.querySelector('#clear-search-btn'));
+    if (hasQ && !hasBtn) {
+      clearSlot.innerHTML = `<button type="button" id="clear-search-btn" style="color:var(--text-secondary);padding:4px;" title="Очистить">${svgIcon('close', 16)}</button>`;
+      document.getElementById('clear-search-btn')?.addEventListener('click', () => {
+        state.searchQuery = '';
+        state.searchScopedToTab = false;
+        const inp = document.getElementById('search-input');
+        if (inp) inp.value = '';
+        if (!patchListUiInPlace()) render();
+        inp?.focus();
+      });
+    } else if (!hasQ && hasBtn) {
+      clearSlot.innerHTML = '';
+    }
+  }
+
+  const scopeSlot = document.getElementById('search-scope-slot');
+  if (scopeSlot) {
+    scopeSlot.innerHTML = renderSearchScopeHtml(activeTabMeta, selectedTabMatchCount, totalSearchMatches);
+  }
+
+  const refreshMetaEl = document.getElementById('refresh-meta-status');
+  if (refreshMetaEl) {
+    refreshMetaEl.textContent = state.listRefreshing ? 'Синхронизация...' : (state.lastUpdatedTime ? `Обновлено: ${state.lastUpdatedTime}` : 'Загрузка...');
+  }
+
+  const progressSlot = document.getElementById('list-progress-slot');
+  if (progressSlot) {
+    progressSlot.innerHTML = activeBusy ? '<div class="progress-line"><div class="progress-line-bar"></div></div>' : '';
+  }
+
+  const bannersSlot = document.getElementById('list-banners-slot');
+  if (bannersSlot) {
+    bannersSlot.innerHTML = renderListBannersHtml();
+  }
+
+  cardsSlot.innerHTML = renderListCardsHtml(visible);
+  bindListDynamicActions();
+  return true;
+}
+
 function renderList() {
   const user = repo.session;
   const { tabCounts, totalSearchMatches, selectedTabMatchCount, visibleTickets: visible } = getFilteredTickets();
   const activeBusy = state.listLoading || state.listRefreshing || state.isSyncingOutbox;
-  const hasSearch = Boolean(state.searchQuery.trim());
   const activeTabMeta = TICKET_TABS.find((t) => t.key === state.selectedTab) || TICKET_TABS[0];
 
   return `
@@ -1305,11 +1519,11 @@ function renderList() {
         <div class="input-box">
           <span class="input-ico">${svgIcon('search', 18)}</span>
           <input id="search-input" type="text" placeholder="Поиск по всем разделам..." value="${esc(state.searchQuery)}">
-          ${state.searchQuery ? `
+          <span id="clear-search-slot">${state.searchQuery ? `
             <button type="button" id="clear-search-btn" style="color:var(--text-secondary);padding:4px;" title="Очистить">
               ${svgIcon('close', 16)}
             </button>
-          ` : ''}
+          ` : ''}</span>
         </div>
 
         <div class="tabs-grid-6" role="tablist" aria-label="Разделы заявок">
@@ -1320,135 +1534,26 @@ function renderList() {
             return `
               <button type="button" class="tab-btn ${activeCls}" data-tab="${t.key}">
                 <span class="tab-btn-label">${esc(t.label)}</span>
-                <span class="tab-count">${countVal}</span>
+                <span class="tab-count" data-tab-count="${t.key}">${countVal}</span>
               </button>
             `;
           }).join('')}
         </div>
 
-        ${hasSearch ? `
-          <div class="search-scope-bar">
-            <span>${state.searchScopedToTab
-              ? `Раздел «${esc(activeTabMeta.label)}»: найдено ${selectedTabMatchCount}`
-              : `Поиск по всем разделам: найдено ${totalSearchMatches}`}</span>
-            ${state.searchScopedToTab && totalSearchMatches > selectedTabMatchCount ? `
-              <button type="button" class="search-scope-btn" id="search-show-all-btn">Показать все (${totalSearchMatches})</button>
-            ` : ''}
-          </div>
-        ` : ''}
+        <div id="search-scope-slot">${renderSearchScopeHtml(activeTabMeta, selectedTabMatchCount, totalSearchMatches)}</div>
 
         <div class="refresh-meta">
           <span style="display:inline-flex;align-items:center;"><span class="live-dot"></span>Автообновление: 1 мин</span>
-          <span>${state.listRefreshing ? 'Синхронизация...' : (state.lastUpdatedTime ? `Обновлено: ${esc(state.lastUpdatedTime)}` : 'Загрузка...')}</span>
+          <span id="refresh-meta-status">${state.listRefreshing ? 'Синхронизация...' : (state.lastUpdatedTime ? `Обновлено: ${esc(state.lastUpdatedTime)}` : 'Загрузка...')}</span>
         </div>
       </div>
     </section>
 
-    ${activeBusy ? '<div class="progress-line"><div class="progress-line-bar"></div></div>' : ''}
+    <div id="list-progress-slot">${activeBusy ? '<div class="progress-line"><div class="progress-line-bar"></div></div>' : ''}</div>
 
     <main class="page-list">
-      ${state.notificationPermission !== 'granted' && state.notificationPermission !== 'unsupported' && !state.inAppAlertsEnabled ? `
-        <div class="notif-perm-bar">
-          <span style="display:inline-flex;align-items:center;gap:7px;">
-            <span style="color:var(--amber);display:inline-flex;">${svgIcon('notificationsOff', 18)}</span>
-            <span>${state.notificationPermission === 'denied' ? 'Уведомления заблокированы в браузере' : 'Уведомления о заявках и сроках отключены'}</span>
-          </span>
-          <button type="button" class="notif-perm-btn" id="enable-notif-btn">Включить</button>
-        </div>
-      ` : ''}
-      ${state.outboxCount > 0 ? `
-        <div class="banner banner-warn">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <span style="display:inline-flex;align-items:center;gap:7px;">
-              <span style="color:var(--amber);">${svgIcon('cloudUpload', 18)}</span>
-              <strong>Ожидают отправки в Интру: ${state.outboxCount}</strong>
-            </span>
-            <button type="button" class="btn btn-sm" style="color:var(--amber);font-weight:700;padding:4px 8px;" id="sync-outbox-btn" ${state.isSyncingOutbox ? 'disabled' : ''}>
-              ${state.isSyncingOutbox ? 'Отправка...' : 'Отправить'}
-            </button>
-          </div>
-        </div>
-      ` : ''}
-
-      ${state.listError ? `
-        <div class="banner banner-error">
-          <div style="display:flex;align-items:flex-start;gap:8px;">
-            <span>${svgIcon('errorOutline', 18)}</span>
-            <span>${esc(state.listError)}</span>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="btn btn-soft-danger btn-sm" id="retry-list-btn">Повторить</button>
-            ${state.listVpnHint ? `
-              <button type="button" class="btn btn-outline btn-sm" id="copy-vpn-host-list">
-                ${svgIcon('copy', 15)} Скопировать ${esc(SERVER_HOST_DISPLAY)}
-              </button>
-            ` : ''}
-          </div>
-        </div>
-      ` : ''}
-
-      ${state.listLoading && visible.length === 0 ? Array.from({ length: 5 }, () => `
-        <div class="shimmer-card">
-          <div style="display:flex;justify-content:space-between;">
-            <div class="shimmer-line" style="width:28%;"></div>
-            <div class="shimmer-line" style="width:26%;"></div>
-          </div>
-          <div class="shimmer-line" style="width:82%;height:18px;"></div>
-          <div class="shimmer-line" style="width:60%;"></div>
-        </div>
-      `).join('') : visible.length === 0 ? `
-        <div class="card" style="text-align:center;padding:34px 20px;display:flex;flex-direction:column;align-items:center;gap:10px;">
-          <div style="width:58px;height:58px;border-radius:50%;background:var(--sky-tint);color:var(--brand-primary);display:flex;align-items:center;justify-content:center;">
-            ${svgIcon('taskAlt', 30)}
-          </div>
-          <div style="font-size:17px;font-weight:700;color:var(--text-primary);">Заявок не найдено</div>
-          <div style="font-size:13px;color:var(--text-secondary);">В выбранной вкладке нет активных заявок</div>
-          <button type="button" class="btn btn-primary btn-sm" id="empty-refresh-btn">${svgIcon('refresh', 16)} Обновить</button>
-        </div>
-      ` : visible.map((t) => {
-        const queued = state.outboxByTaskId.get(t.id);
-        const isCurRepaired = String(t.statusName || '').toLowerCase().includes('починил');
-        const pillVar = statusPillVariant(t.statusName, t.isOverdue && !isCurRepaired);
-        return `
-          <button type="button" class="ticket-card ${t.isOverdue ? 'overdue' : ''}" data-task-id="${t.id}">
-            <div class="ticket-top-row">
-              <div class="ticket-id-group">
-                <span class="ticket-id">#${t.id}</span>
-                ${t.priorityName ? `
-                  <span style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-secondary);font-weight:600;">
-                    <span class="priority-dot ${priorityDotClass(t.priorityName)}"></span>
-                    ${esc(t.priorityName)}
-                  </span>
-                ` : ''}
-              </div>
-              <span class="pill pill-${pillVar}">${esc(t.statusName)}</span>
-            </div>
-
-            <div class="ticket-title">${esc(t.name)}</div>
-            ${t.descriptionPreview ? `<div class="ticket-desc">${esc(t.descriptionPreview)}</div>` : ''}
-
-            <div class="ticket-meta-row">
-              <div>
-                ${t.serviceName ? `<div style="color:var(--brand-steel);font-weight:600;">${esc(t.serviceName)}</div>` : ''}
-                ${t.creatorName ? `<div style="color:var(--text-tertiary);">Заявитель: ${esc(t.creatorName)}</div>` : ''}
-              </div>
-              <div class="badges-row">
-                ${t.attachmentCount > 0 ? `<span class="pill pill-neutral" style="border-radius:8px;padding:3px 7px;">${svgIcon('paperclip', 13)} ${t.attachmentCount}</span>` : ''}
-                ${queued ? `<span class="pill pill-amber" style="border-radius:8px;padding:3px 7px;">${svgIcon('cloudUpload', 13)} В очереди: ${esc(queued.recordedAtText)}</span>` : ''}
-                ${t.hasHadRepairedStatus && !isCurRepaired ? `<span class="pill pill-emerald" style="border-radius:8px;padding:3px 7px;">${svgIcon('checkCircle', 13)} ${REPAIRED_STATUS_NAME}</span>` : ''}
-              </div>
-            </div>
-
-            <div class="ticket-meta-row" style="border-top:1px solid var(--subtle-border);padding-top:6px;">
-              <span style="display:inline-flex;align-items:center;gap:4px;color:${t.isOverdue ? 'var(--red)' : 'var(--text-tertiary)'};font-weight:${t.isOverdue ? '700' : '500'};">
-                ${svgIcon('schedule', 13)}
-                ${t.deadlineText ? (t.isOverdue ? `Просрочено (${esc(t.deadlineText)})` : `Срок: ${esc(t.deadlineText)}`) : 'Без срока'}
-              </span>
-              <span style="color:var(--text-tertiary);">${esc(t.changedText)}</span>
-            </div>
-          </button>
-        `;
-      }).join('')}
+      <div id="list-banners-slot" style="display:flex;flex-direction:column;gap:10px;">${renderListBannersHtml()}</div>
+      <div id="list-cards-slot" style="display:flex;flex-direction:column;gap:10px;">${renderListCardsHtml(visible)}</div>
     </main>
   `;
 }
@@ -1629,7 +1734,7 @@ function renderDetail() {
 }
 
 function renderDetailBody(d, queued) {
-  const skipTestAndCounter = Boolean(d.isCartridgeCategory || state.noAccess);
+  const skipTestAndCounter = Boolean(state.noAccess);
   const readiness = TaskSaveValidator.evaluate({
     pendingPhotos: state.pendingPhotos,
     existingAttachments: d.attachments,
@@ -1888,13 +1993,6 @@ function renderDetailBody(d, queued) {
 
         ${state.isDocsExpanded ? `
           <div class="card-collapse-body">
-            ${d.isCartridgeCategory ? `
-              <div class="banner banner-emerald" style="flex-direction:row;align-items:center;padding:8px 12px;font-size:12.5px;">
-                ${svgIcon('checkCircle', 18)}
-                <strong>Категория «Картриджи» - тест-лист и счётчик не обязательны</strong>
-              </div>
-            ` : ''}
-
             <label class="no-access-row ${state.noAccess ? 'checked' : ''}" for="no-access-checkbox">
               <input type="checkbox" id="no-access-checkbox" ${state.noAccess ? 'checked' : ''} ${state.isSaving ? 'disabled' : ''}>
               <div style="flex:1;min-width:0;">
@@ -2605,25 +2703,15 @@ function bindEvents() {
     searchEl?.addEventListener('input', (e) => {
       state.searchQuery = e.target.value;
       state.searchScopedToTab = false;
-      const pos = e.target.selectionStart;
-      render();
-      const restored = document.getElementById('search-input');
-      if (restored) {
-        restored.focus();
-        try { restored.setSelectionRange(pos, pos); } catch {}
-      }
+      if (!patchListUiInPlace()) render();
     });
 
     document.getElementById('clear-search-btn')?.addEventListener('click', () => {
       state.searchQuery = '';
       state.searchScopedToTab = false;
-      render();
+      if (searchEl) searchEl.value = '';
+      if (!patchListUiInPlace()) render();
       document.getElementById('search-input')?.focus();
-    });
-
-    document.getElementById('search-show-all-btn')?.addEventListener('click', () => {
-      state.searchScopedToTab = false;
-      render();
     });
 
     document.querySelectorAll('[data-tab]').forEach((b) => {
@@ -2634,29 +2722,17 @@ function bindEvents() {
           state.searchScopedToTab = true;
         }
         state.tickets = state.buckets[nextTab] || [];
-        render();
+        if (!patchListUiInPlace()) render();
       });
     });
 
-    document.getElementById('enable-notif-btn')?.addEventListener('click', () => {
-      requestNotificationPermissionSync(true);
-    });
-
     document.getElementById('list-refresh-btn')?.addEventListener('click', () => loadTickets(true));
-    document.getElementById('empty-refresh-btn')?.addEventListener('click', () => loadTickets(true));
-    document.getElementById('retry-list-btn')?.addEventListener('click', () => loadTickets(true));
-    document.getElementById('copy-vpn-host-list')?.addEventListener('click', copyDomainToClipboard);
-    document.getElementById('sync-outbox-btn')?.addEventListener('click', syncOutboxWithUi);
     document.getElementById('logout-btn')?.addEventListener('click', () => {
       state.modal = { kind: 'LOGOUT_CONFIRM' };
       renderModal();
     });
 
-    document.querySelectorAll('[data-task-id]').forEach((card) => {
-      card.addEventListener('click', () => {
-        openTicketDetail(Number(card.dataset.taskId));
-      });
-    });
+    bindListDynamicActions();
     return;
   }
 

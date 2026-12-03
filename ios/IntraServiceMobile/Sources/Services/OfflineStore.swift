@@ -37,6 +37,25 @@ final class OfflineStore {
         read([TicketItem].self, from: baseDir.appendingPathComponent("cache_tickets_\(userId).json")) ?? []
     }
 
+    func saveBucketCache(userId: Int, buckets: [TicketTab: [TicketItem]]) {
+        var rawMap: [String: [TicketItem]] = [:]
+        for tab in TicketTab.allCases {
+            rawMap[tab.rawValue] = buckets[tab] ?? []
+        }
+        writeAtomic(rawMap, to: baseDir.appendingPathComponent("cache_buckets_\(userId).json"))
+    }
+
+    func loadBucketCache(userId: Int) -> [TicketTab: [TicketItem]]? {
+        guard let rawMap = read([String: [TicketItem]].self, from: baseDir.appendingPathComponent("cache_buckets_\(userId).json")) else {
+            return nil
+        }
+        var out: [TicketTab: [TicketItem]] = [:]
+        for tab in TicketTab.allCases {
+            out[tab] = rawMap[tab.rawValue] ?? []
+        }
+        return out
+    }
+
     func saveAppCompletedRepaired(userId: Int, tickets: [TicketItem]) {
         let trimmed = Array(tickets.prefix(300))
         writeAtomic(trimmed, to: baseDir.appendingPathComponent("cache_app_completed_repaired_\(userId).json"))

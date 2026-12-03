@@ -2330,7 +2330,7 @@ class IntraLogicTest {
     }
 
     @Test
-    fun cartridgeCategoryAndNoAccessAllowSavingWithAvrOnly() {
+    fun noAccessAllowsSavingWithAvrOnlyAndCartridgeRequiresTestListByDefault() {
         assertTrue(TaskSaveValidator.isCartridgeCategory("Картриджи"))
         assertTrue(TaskSaveValidator.isCartridgeCategory("Замена картриджей"))
         assertTrue(TaskSaveValidator.isCartridgeCategory(null, serviceName = "Доставка картриджа", typeName = null))
@@ -2344,27 +2344,27 @@ class IntraLogicTest {
             documentType = PhotoDocumentType.AVR
         )
 
-        // Normal ticket without Test-List and Counter is NOT ready
-        val normalBlocked = TaskSaveValidator.evaluate(
+        // By default (even for "Картриджи" without "Нет доступа"), Test-List and Counter are required
+        val defaultBlocked = TaskSaveValidator.evaluate(
             pendingPhotos = listOf(avrPhoto),
             existingAttachments = emptyList(),
             counterValue = "",
             hasChanges = true,
             skipTestListAndCounter = false
         )
-        assertFalse(normalBlocked.isReadyToSave)
-        assertEquals(listOf("Тест-лист", "Счётчик копий"), normalBlocked.missingItems())
+        assertFalse(defaultBlocked.isReadyToSave)
+        assertEquals(listOf("Тест-лист", "Счётчик копий"), defaultBlocked.missingItems())
 
-        // Cartridge or "Нет доступа" ticket IS ready with AVR only
-        val skippedReady = TaskSaveValidator.evaluate(
+        // Only checking "Нет доступа" (skipTestListAndCounter = true) makes Test-List and Counter optional
+        val noAccessReady = TaskSaveValidator.evaluate(
             pendingPhotos = listOf(avrPhoto),
             existingAttachments = emptyList(),
             counterValue = "",
             hasChanges = true,
             skipTestListAndCounter = true
         )
-        assertTrue(skippedReady.isReadyToSave)
-        assertTrue(skippedReady.missingItems().isEmpty())
+        assertTrue(noAccessReady.isReadyToSave)
+        assertTrue(noAccessReady.missingItems().isEmpty())
 
         // AVR itself MUST still remain mandatory even when skipTestListAndCounter = true
         val skippedWithoutAvr = TaskSaveValidator.evaluate(

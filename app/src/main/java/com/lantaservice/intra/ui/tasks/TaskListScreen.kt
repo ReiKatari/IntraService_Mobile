@@ -6,6 +6,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -647,7 +648,7 @@ fun TaskListScreen(
                     AnimatedContent(
                         targetState = Pair(state.selectedTab, state.searchScopedToTab),
                         transitionSpec = {
-                            fadeIn(tweenSpring()) togetherWith fadeOut(tweenSpring())
+                            fadeIn(tween(110)) togetherWith fadeOut(tween(80))
                         },
                         label = "tab_list_transition"
                     ) { _ ->
@@ -684,11 +685,6 @@ fun TaskListScreen(
         }
     }
 }
-
-private fun <T> tweenSpring() = spring<T>(
-    dampingRatio = Spring.DampingRatioNoBouncy,
-    stiffness = Spring.StiffnessMedium
-)
 
 @Composable
 private fun UpdateAvailableBanner(

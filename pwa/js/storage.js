@@ -7,6 +7,7 @@ const LS_KEYS = {
   LAST_GEO: 'intra_pwa_last_good_geo',
   GEO_CACHE: 'intra_pwa_geo_address_cache',
   TICKET_CACHE_PREFIX: 'intra_pwa_tickets_user_',
+  BUCKET_CACHE_PREFIX: 'intra_pwa_buckets_user_',
   COMPLETED_REPAIRED_PREFIX: 'intra_pwa_completed_repaired_user_',
   REPAIRED_HISTORY_PREFIX: 'intra_pwa_repaired_history_user_',
   AVR_CROP_ROI_TEMPLATE: 'intra_pwa_avr_crop_roi_template',
@@ -88,6 +89,32 @@ export const StorageService = {
   saveTicketCache(userId, tickets) {
     if (!userId) return;
     writeJson(`${LS_KEYS.TICKET_CACHE_PREFIX}${userId}`, Array.isArray(tickets) ? tickets : []);
+  },
+
+  loadBucketCache(userId) {
+    if (!userId) return null;
+    const raw = readJson(`${LS_KEYS.BUCKET_CACHE_PREFIX}${userId}`, null);
+    if (!raw || typeof raw !== 'object') return null;
+    return {
+      IN_WORK: Array.isArray(raw.IN_WORK) ? raw.IN_WORK : [],
+      COMPLETED: Array.isArray(raw.COMPLETED) ? raw.COMPLETED : [],
+      REQUIRES_DOCUMENT: Array.isArray(raw.REQUIRES_DOCUMENT) ? raw.REQUIRES_DOCUMENT : [],
+      OBSERVER: Array.isArray(raw.OBSERVER) ? raw.OBSERVER : [],
+      CLOSED: Array.isArray(raw.CLOSED) ? raw.CLOSED : [],
+      REJECTED: Array.isArray(raw.REJECTED) ? raw.REJECTED : []
+    };
+  },
+
+  saveBucketCache(userId, buckets) {
+    if (!userId || !buckets || typeof buckets !== 'object') return;
+    writeJson(`${LS_KEYS.BUCKET_CACHE_PREFIX}${userId}`, {
+      IN_WORK: Array.isArray(buckets.IN_WORK) ? buckets.IN_WORK : [],
+      COMPLETED: Array.isArray(buckets.COMPLETED) ? buckets.COMPLETED : [],
+      REQUIRES_DOCUMENT: Array.isArray(buckets.REQUIRES_DOCUMENT) ? buckets.REQUIRES_DOCUMENT : [],
+      OBSERVER: Array.isArray(buckets.OBSERVER) ? buckets.OBSERVER : [],
+      CLOSED: Array.isArray(buckets.CLOSED) ? buckets.CLOSED : [],
+      REJECTED: Array.isArray(buckets.REJECTED) ? buckets.REJECTED : []
+    });
   },
 
   loadAppCompletedRepaired(userId) {

@@ -158,6 +158,12 @@ class IntraRepository(
         val completion: Deferred<Result<TicketListSnapshot>>
     )
 
+    private class LiveBucketsPrefetch(
+        val userId: Int,
+        val latestSnapshot: MutableStateFlow<TicketBucketsSnapshot?>,
+        val completion: Deferred<Result<TicketBucketsSnapshot>>
+    )
+
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val perfPrefs by lazy {
         context.getSharedPreferences("intra_perf_hints", Context.MODE_PRIVATE)
@@ -174,6 +180,9 @@ class IntraRepository(
     private var prewarmedUserId: Int = -1
     @Volatile
     private var activePrefetchJob: LivePrefetch? = null
+    @Volatile
+    private var activeBucketsPrefetchJob: LiveBucketsPrefetch? = null
+    private val cachedBucketsByUser = ConcurrentHashMap<Int, TicketBucketsSnapshot>()
     private val repairedHistoryCache = ConcurrentHashMap<String, Boolean>()
     private val locallyRepairedTaskIds = ConcurrentHashMap.newKeySet<Int>()
     private val appCompletedRepairedTickets = ConcurrentHashMap<Int, TicketItem>()
@@ -224,6 +233,9 @@ class IntraRepository(
     private fun resetInMemoryCaches() {
         activePrefetchJob?.completion?.cancel()
         activePrefetchJob = null
+        activeBucketsPrefetchJob?.completion?.cancel()
+        activeBucketsPrefetchJob = null
+        cachedBucketsByUser.clear()
         statusesById.clear()
         prioritiesById.clear()
         servicesById.clear()
@@ -296,6 +308,12 @@ class IntraRepository(
     fun getCachedTicketsForCurrentUser(): List<TicketItem> {
         val session = credentialsProvider.currentSession() ?: return emptyList()
         return getCachedTicketsForUser(session.userId)
+    }
+
+    fun getCachedBucketsForCurrentUser(): TicketBucketsSnapshot? {
+        val session = credentialsProvider.currentSession() ?: return null
+        warmCachesFromDisk(session.userId)
+        return cachedBucketsByUser[session.userId]
     }
 
     fun notifyForCurrentUserTicketsAsync() {
@@ -567,8 +585,8 @@ class IntraRepository(
         credentialsProvider.setSession(session)
         warmCachesFromDisk(session.userId)
         refreshOutboxFlowForUser(session.userId)
-        // Start live streaming ticket fetch immediately BEFORE switching Compose navigation gate
-        startPrefetchOpenTickets(session.userId)
+        // Start two-wave 6-bucket prefetch immediately BEFORE switching Compose navigation gate
+        startPrefetchBuckets(session.userId)
         _authState.value = AuthState.Authenticated(session)
 
         repoScope.launch {
@@ -623,6 +641,13 @@ class IntraRepository(
                 .forEach { ticketItemCache[it.id] = it }
             appCompletedRepairedTickets.values.forEach { completed ->
                 ticketItemCache.putIfAbsent(completed.id, completed)
+            }
+        }
+        if (!cachedBucketsByUser.containsKey(userId)) {
+            loadBucketCacheFromDisk(userId)?.let { snap ->
+                cachedBucketsByUser[userId] = snap
+                (snap.inWork + snap.completed + snap.requiresDocument + snap.observer + snap.closed + snap.rejected)
+                    .forEach { ticketItemCache.putIfAbsent(it.id, it) }
             }
         }
     }
@@ -734,6 +759,18 @@ class IntraRepository(
             }
         }
         return null
+    }
+
+    private fun startPrefetchBuckets(userId: Int) {
+        val current = activeBucketsPrefetchJob
+        if (current != null && current.userId == userId && current.completion.isActive) return
+        val latestSnap = MutableStateFlow<TicketBucketsSnapshot?>(null)
+        val deferred = repoScope.async {
+            executeAllTicketBucketsProgressive { snap ->
+                latestSnap.value = snap
+            }
+        }
+        activeBucketsPrefetchJob = LiveBucketsPrefetch(userId, latestSnap, deferred)
     }
 
     private fun startPrefetchOpenTickets(userId: Int) {
@@ -1178,19 +1215,51 @@ class IntraRepository(
     }
 
     /**
-     * Parallel upfront fetch for all 6 unified peer switchers:
-     * IN_WORK, COMPLETED, REQUIRES_DOCUMENT, OBSERVER, CLOSED, REJECTED.
+     * Two-Wave Progressive consolidated fetch for all 6 unified peer switchers:
+     * Wave 1: 3 fast live (archive=false) queries -> emits immediately (~250ms).
+     * Wave 2: 2 background archive (archive=true) queries -> merges & persists 6-bucket cache.
      */
     suspend fun loadAllTicketBucketsProgressive(
+        onProgress: suspend (TicketBucketsSnapshot) -> Unit
+    ): Result<TicketBucketsSnapshot> = withContext(Dispatchers.IO) {
+        val session = try {
+            requireAuthenticatedSession()
+        } catch (t: Throwable) {
+            return@withContext Result.failure(toIntraException(t))
+        }
+        val inFlight = activeBucketsPrefetchJob
+        if (inFlight != null && inFlight.userId == session.userId) {
+            activeBucketsPrefetchJob = null
+            val prefetched = coroutineScope {
+                val forwarder = launch {
+                    inFlight.latestSnapshot.filterNotNull().collect { snap ->
+                        onProgress(snap)
+                    }
+                }
+                val res = inFlight.completion.await()
+                forwarder.cancel()
+                res
+            }
+            if (prefetched.isSuccess) {
+                prefetched.getOrNull()?.let { onProgress(it) }
+                return@withContext prefetched
+            }
+        }
+        executeAllTicketBucketsProgressive(onProgress)
+    }
+
+    private suspend fun executeAllTicketBucketsProgressive(
         onProgress: suspend (TicketBucketsSnapshot) -> Unit
     ): Result<TicketBucketsSnapshot> = withContext(Dispatchers.IO) {
         try {
             val session = requireAuthenticatedSession()
             warmCachesFromDisk(session.userId)
-            if (statusesById.isEmpty() || !hasFullStatusCatalog ||
+            val isStaleCatalog = statusesById.isEmpty() || !hasFullStatusCatalog ||
                 (System.currentTimeMillis() - statusesLastLoadedAtMs) >= STATUS_CACHE_TTL_MS
-            ) {
+            if (statusesById.isEmpty()) {
                 runCatching { refreshStatusCatalog(forceRefresh = true) }
+            } else if (isStaleCatalog) {
+                repoScope.launch { runCatching { refreshStatusCatalog(forceRefresh = true) } }
             }
 
             val mergedStatuses = LinkedHashMap<Int, TaskStatusDto>(statusesById)
@@ -1198,78 +1267,23 @@ class IntraRepository(
             val mergedServices = LinkedHashMap<Int, String>(servicesById)
             val catalog = mergedStatuses.values.toList()
 
-            val targetIdsCsv = findAllowedListStatusIds(catalog).takeIf { it.isNotEmpty() }?.joinToString(",")
+            val targetIds = findAllowedListStatusIds(catalog)
+            val docIds = findDocumentRequiredStatusIds(catalog)
             val repairedIds = findRepairedStatusIds(catalog)
             val closedIds = findClosedStatusIds(catalog)
-            val docIdsCsv = findDocumentRequiredStatusIds(catalog).takeIf { it.isNotEmpty() }?.joinToString(",")
-            val rejectedIdsCsv = findRejectedStatusIds(catalog).takeIf { it.isNotEmpty() }?.joinToString(",")
-            val completedIdsCsv = (repairedIds + closedIds).takeIf { it.isNotEmpty() }?.joinToString(",")
+            val rejectedIds = findRejectedStatusIds(catalog)
+
+            val activeDocIdsCsv = (targetIds + docIds).takeIf { it.isNotEmpty() }?.joinToString(",")
+            val doneRejIdsCsv = (repairedIds + closedIds + rejectedIds).takeIf { it.isNotEmpty() }?.joinToString(",")
             val since30Iso = IntraCustomFieldsLogic.thirtyDaysAgoIsoDate()
 
-            val openD = async {
-                fetchPagedFilteredTasks(
-                    executorIds = session.userId.toString(),
-                    observerIds = null,
-                    statusIds = targetIdsCsv,
-                    archive = null,
-                    changedMoreThan = null,
-                    maxPages = 8,
-                    mergedStatuses = mergedStatuses,
-                    mergedPriorities = mergedPriorities,
-                    mergedServices = mergedServices
-                )
-            }
-            val doneLiveD = async {
-                if (completedIdsCsv.isNullOrBlank()) emptyList() else runCatching {
+            // Wave 1: 3 fast non-archive queries (critical path)
+            val (activeDocTasks, doneRejLiveTasks, obsLiveTasks) = coroutineScope {
+                val activeDocD = async {
                     fetchPagedFilteredTasks(
                         executorIds = session.userId.toString(),
                         observerIds = null,
-                        statusIds = completedIdsCsv,
-                        archive = false,
-                        changedMoreThan = since30Iso,
-                        maxPages = 3,
-                        mergedStatuses = mergedStatuses,
-                        mergedPriorities = mergedPriorities,
-                        mergedServices = mergedServices
-                    )
-                }.getOrDefault(emptyList())
-            }
-            val doneArchD = async {
-                if (completedIdsCsv.isNullOrBlank()) emptyList() else runCatching {
-                    fetchPagedFilteredTasks(
-                        executorIds = session.userId.toString(),
-                        observerIds = null,
-                        statusIds = completedIdsCsv,
-                        archive = true,
-                        changedMoreThan = since30Iso,
-                        maxPages = 3,
-                        mergedStatuses = mergedStatuses,
-                        mergedPriorities = mergedPriorities,
-                        mergedServices = mergedServices
-                    )
-                }.getOrDefault(emptyList())
-            }
-            val docD = async {
-                if (docIdsCsv.isNullOrBlank()) emptyList() else runCatching {
-                    fetchPagedFilteredTasks(
-                        executorIds = session.userId.toString(),
-                        observerIds = null,
-                        statusIds = docIdsCsv,
-                        archive = null,
-                        changedMoreThan = null,
-                        maxPages = 5,
-                        mergedStatuses = mergedStatuses,
-                        mergedPriorities = mergedPriorities,
-                        mergedServices = mergedServices
-                    )
-                }.getOrDefault(emptyList())
-            }
-            val obsLiveD = async {
-                runCatching {
-                    fetchPagedFilteredTasks(
-                        executorIds = null,
-                        observerIds = session.userId.toString(),
-                        statusIds = null,
+                        statusIds = activeDocIdsCsv,
                         archive = false,
                         changedMoreThan = null,
                         maxPages = 6,
@@ -1277,195 +1291,260 @@ class IntraRepository(
                         mergedPriorities = mergedPriorities,
                         mergedServices = mergedServices
                     )
-                }.getOrDefault(emptyList())
-            }
-            val obsArchD = async {
-                runCatching {
-                    fetchPagedFilteredTasks(
-                        executorIds = null,
-                        observerIds = session.userId.toString(),
-                        statusIds = null,
-                        archive = true,
-                        changedMoreThan = since30Iso,
-                        maxPages = 3,
-                        mergedStatuses = mergedStatuses,
-                        mergedPriorities = mergedPriorities,
-                        mergedServices = mergedServices
-                    )
-                }.getOrDefault(emptyList())
-            }
-            val rejLiveD = async {
-                if (rejectedIdsCsv.isNullOrBlank()) emptyList() else runCatching {
-                    fetchPagedFilteredTasks(
-                        executorIds = session.userId.toString(),
-                        observerIds = null,
-                        statusIds = rejectedIdsCsv,
-                        archive = false,
-                        changedMoreThan = since30Iso,
-                        maxPages = 3,
-                        mergedStatuses = mergedStatuses,
-                        mergedPriorities = mergedPriorities,
-                        mergedServices = mergedServices
-                    )
-                }.getOrDefault(emptyList())
-            }
-            val rejArchD = async {
-                if (rejectedIdsCsv.isNullOrBlank()) emptyList() else runCatching {
-                    fetchPagedFilteredTasks(
-                        executorIds = session.userId.toString(),
-                        observerIds = null,
-                        statusIds = rejectedIdsCsv,
-                        archive = true,
-                        changedMoreThan = since30Iso,
-                        maxPages = 3,
-                        mergedStatuses = mergedStatuses,
-                        mergedPriorities = mergedPriorities,
-                        mergedServices = mergedServices
-                    )
-                }.getOrDefault(emptyList())
+                }
+                val doneRejLiveD = async {
+                    if (doneRejIdsCsv.isNullOrBlank()) emptyList() else runCatching {
+                        fetchPagedFilteredTasks(
+                            executorIds = session.userId.toString(),
+                            observerIds = null,
+                            statusIds = doneRejIdsCsv,
+                            archive = false,
+                            changedMoreThan = since30Iso,
+                            maxPages = 3,
+                            mergedStatuses = mergedStatuses,
+                            mergedPriorities = mergedPriorities,
+                            mergedServices = mergedServices
+                        )
+                    }.getOrDefault(emptyList())
+                }
+                val obsLiveD = async {
+                    runCatching {
+                        fetchPagedFilteredTasks(
+                            executorIds = null,
+                            observerIds = session.userId.toString(),
+                            statusIds = null,
+                            archive = false,
+                            changedMoreThan = null,
+                            maxPages = 5,
+                            mergedStatuses = mergedStatuses,
+                            mergedPriorities = mergedPriorities,
+                            mergedServices = mergedServices
+                        )
+                    }.getOrDefault(emptyList())
+                }
+                Triple(activeDocD.await(), doneRejLiveD.await(), obsLiveD.await())
             }
 
-            val openTasks = openD.await()
-            val doneTasks = doneLiveD.await() + doneArchD.await()
-            val docTasks = docD.await()
-            val obsTasks = obsLiveD.await() + obsArchD.await()
-            val rejTasks = rejLiveD.await() + rejArchD.await()
+            fun assembleBuckets(
+                doneRejTasks: List<TaskSummaryDto>,
+                obsTasks: List<TaskSummaryDto>,
+                prevCached: TicketBucketsSnapshot?,
+                isPartial: Boolean
+            ): TicketBucketsSnapshot {
+                val allRepairedIds = findRepairedStatusIds(mergedStatuses.values) + repairedIds
+                val docIdSet = findDocumentRequiredStatusIds(mergedStatuses.values) + docIds
+                val rejIdSet = findRejectedStatusIds(mergedStatuses.values) + rejectedIds
 
-            statusesById.putAll(mergeStatusCatalog(statusesById, mergedStatuses.values))
-            persistRepairedHintIfPresent(statusesById.values)
-            prioritiesById.putAll(mergedPriorities)
-            servicesById.putAll(mergedServices)
-            val allRepairedIds = findRepairedStatusIds(statusesById.values) + repairedIds
+                val rawActive = buildTicketItems(
+                    collectedTasks = activeDocTasks,
+                    mergedStatuses = mergedStatuses,
+                    mergedPriorities = mergedPriorities,
+                    mergedServices = mergedServices,
+                    allRepairedIds = allRepairedIds,
+                    applyAllowedStatusFilter = true,
+                    includeClosed = false,
+                    mergeAppCompleted = false
+                ).filter { !it.isRejected }
 
-            val rawActive = buildTicketItems(
-                collectedTasks = openTasks,
-                mergedStatuses = mergedStatuses,
-                mergedPriorities = mergedPriorities,
-                mergedServices = mergedServices,
-                allRepairedIds = allRepairedIds,
-                applyAllowedStatusFilter = true,
-                includeClosed = false,
-                mergeAppCompleted = false
-            ).filter { !it.isRejected }
-
-            val builtDone = buildTicketItems(
-                collectedTasks = doneTasks,
-                mergedStatuses = mergedStatuses,
-                mergedPriorities = mergedPriorities,
-                mergedServices = mergedServices,
-                allRepairedIds = allRepairedIds,
-                applyAllowedStatusFilter = false,
-                includeClosed = true,
-                mergeAppCompleted = false
-            )
-            val serverCompletedItems = builtDone
-                .filter { !it.isRejected && IntraCustomFieldsLogic.isWithinLast30Days(it.changedRaw, it.changedText) }
-                .map { it.copy(hasHadRepairedStatus = true, isLifetimeChecked = true) }
-
-            val localCompleted30 = appCompletedRepairedTickets.values
-                .filter { !isRejectedStatusName(it.statusName) && IntraCustomFieldsLogic.isWithinLast30Days(it.changedRaw, it.changedText) }
-            val completedMap = LinkedHashMap<Int, TicketItem>()
-            for (c in (serverCompletedItems + localCompleted30)) {
-                if (!completedMap.containsKey(c.id)) completedMap[c.id] = c
-            }
-            appCompletedRepairedTickets.clear()
-            completedMap.values.forEach { appCompletedRepairedTickets[it.id] = it }
-            saveAppCompletedRepairedDiskCache(session.userId)
-            val completedList = completedMap.values.sortedByDescending { it.id }
-
-            val inWorkList = rawActive.filter { !completedMap.containsKey(it.id) && !it.hasHadRepairedStatus && !it.isClosed && !it.isRejected }
-
-            val docsList = if (!docIdsCsv.isNullOrBlank()) {
-                buildTicketItems(
-                    collectedTasks = docTasks,
+                val builtDoneRej = buildTicketItems(
+                    collectedTasks = doneRejTasks,
                     mergedStatuses = mergedStatuses,
                     mergedPriorities = mergedPriorities,
                     mergedServices = mergedServices,
                     allRepairedIds = allRepairedIds,
                     applyAllowedStatusFilter = false,
-                    includeClosed = false,
+                    includeClosed = true,
                     mergeAppCompleted = false
-                ).filter { !it.isRejected && !it.isClosed }
-            } else {
-                inWorkList.filter { !it.hasAvrAttached }
-            }
+                )
+                val execRejected = builtDoneRej
+                    .filter { item ->
+                        (item.isRejected || isRejectedStatusName(item.statusName) || (item.statusId != null && item.statusId in rejIdSet)) &&
+                            IntraCustomFieldsLogic.isWithinLast30Days(item.changedRaw, item.changedText)
+                    }
+                    .map { it.copy(isRejected = true) }
 
-            val obsBuilt = buildTicketItems(
-                collectedTasks = obsTasks,
-                mergedStatuses = mergedStatuses,
-                mergedPriorities = mergedPriorities,
-                mergedServices = mergedServices,
-                allRepairedIds = allRepairedIds,
-                applyAllowedStatusFilter = false,
-                includeClosed = true,
-                isObserverFlag = true,
-                mergeAppCompleted = false
-            )
-            val observerList = mutableListOf<TicketItem>()
-            val obsRejectedList = mutableListOf<TicketItem>()
-            for (item in obsBuilt) {
-                if (item.isRejected || isRejectedStatusName(item.statusName)) {
-                    if (IntraCustomFieldsLogic.isWithinLast30Days(item.changedRaw, item.changedText)) {
-                        obsRejectedList += item.copy(isRejected = true)
+                val serverCompletedItems = builtDoneRej
+                    .filter { item ->
+                        !item.isRejected &&
+                            !isRejectedStatusName(item.statusName) &&
+                            (item.statusId == null || item.statusId !in rejIdSet) &&
+                            IntraCustomFieldsLogic.isWithinLast30Days(item.changedRaw, item.changedText)
                     }
-                    continue
+                    .map { it.copy(hasHadRepairedStatus = true, isLifetimeChecked = true) }
+
+                val localCompleted30 = appCompletedRepairedTickets.values
+                    .filter { !isRejectedStatusName(it.statusName) && IntraCustomFieldsLogic.isWithinLast30Days(it.changedRaw, it.changedText) }
+                val cachedDone30 = prevCached?.completed.orEmpty()
+                    .filter { !isRejectedStatusName(it.statusName) && IntraCustomFieldsLogic.isWithinLast30Days(it.changedRaw, it.changedText) }
+
+                val completedMap = LinkedHashMap<Int, TicketItem>()
+                for (c in (serverCompletedItems + localCompleted30 + cachedDone30)) {
+                    if (!completedMap.containsKey(c.id)) completedMap[c.id] = c
                 }
-                val isDone = item.hasHadRepairedStatus || item.isClosed || normalizeStatusKey(item.statusName).contains("закрыт")
-                if (isDone) {
-                    if (IntraCustomFieldsLogic.isWithinLast30Days(item.changedRaw, item.changedText)) {
-                        observerList += item.copy(hasHadRepairedStatus = true, isLifetimeChecked = true)
+                if (!isPartial) {
+                    appCompletedRepairedTickets.clear()
+                    (serverCompletedItems + localCompleted30).distinctBy { it.id }.forEach {
+                        appCompletedRepairedTickets[it.id] = it
                     }
+                    saveAppCompletedRepairedDiskCache(session.userId)
+                }
+                val completedList = completedMap.values.sortedByDescending { it.id }
+
+                val inWorkList = rawActive.filter { !completedMap.containsKey(it.id) && !it.hasHadRepairedStatus && !it.isClosed && !it.isRejected }
+
+                val docsList = if (docIdSet.isNotEmpty()) {
+                    val docTaskCandidates = activeDocTasks.filter { t -> t.statusId != null && t.statusId in docIdSet }
+                    buildTicketItems(
+                        collectedTasks = docTaskCandidates,
+                        mergedStatuses = mergedStatuses,
+                        mergedPriorities = mergedPriorities,
+                        mergedServices = mergedServices,
+                        allRepairedIds = allRepairedIds,
+                        applyAllowedStatusFilter = false,
+                        includeClosed = false,
+                        mergeAppCompleted = false
+                    ).filter { !it.isRejected && !it.isClosed }
                 } else {
-                    observerList += item
+                    inWorkList.filter { !it.hasAvrAttached }
                 }
+
+                val obsBuilt = buildTicketItems(
+                    collectedTasks = obsTasks,
+                    mergedStatuses = mergedStatuses,
+                    mergedPriorities = mergedPriorities,
+                    mergedServices = mergedServices,
+                    allRepairedIds = allRepairedIds,
+                    applyAllowedStatusFilter = false,
+                    includeClosed = true,
+                    isObserverFlag = true,
+                    mergeAppCompleted = false
+                )
+                val obsMap = LinkedHashMap<Int, TicketItem>()
+                val obsRejectedList = mutableListOf<TicketItem>()
+                for (item in obsBuilt) {
+                    if (item.isRejected || isRejectedStatusName(item.statusName)) {
+                        if (IntraCustomFieldsLogic.isWithinLast30Days(item.changedRaw, item.changedText)) {
+                            obsRejectedList += item.copy(isRejected = true)
+                        }
+                        continue
+                    }
+                    val isDone = item.hasHadRepairedStatus || item.isClosed || normalizeStatusKey(item.statusName).contains("закрыт")
+                    if (isDone) {
+                        if (IntraCustomFieldsLogic.isWithinLast30Days(item.changedRaw, item.changedText)) {
+                            obsMap.putIfAbsent(item.id, item.copy(hasHadRepairedStatus = true, isLifetimeChecked = true))
+                        }
+                    } else {
+                        obsMap.putIfAbsent(item.id, item)
+                    }
+                }
+                prevCached?.observer.orEmpty().forEach { item ->
+                    if (!item.isRejected && !obsMap.containsKey(item.id)) {
+                        val isDone = item.hasHadRepairedStatus || item.isClosed
+                        if (!isDone || IntraCustomFieldsLogic.isWithinLast30Days(item.changedRaw, item.changedText)) {
+                            obsMap[item.id] = item
+                        }
+                    }
+                }
+                val observerList = obsMap.values.sortedByDescending { it.id }
+
+                val closedMap = LinkedHashMap<Int, TicketItem>()
+                serverCompletedItems
+                    .filter { t ->
+                        t.isClosed || normalizeStatusKey(t.statusName).contains("закрыт")
+                    }
+                    .forEach { t ->
+                        closedMap.putIfAbsent(t.id, t.copy(hasHadRepairedStatus = true, isClosed = true, isRejected = false, isLifetimeChecked = true))
+                    }
+                prevCached?.closed.orEmpty()
+                    .filter { IntraCustomFieldsLogic.isWithinLast30Days(it.changedRaw, it.changedText) }
+                    .forEach { closedMap.putIfAbsent(it.id, it) }
+                val closedList = closedMap.values.sortedByDescending { it.id }
+
+                val rejectedMap = LinkedHashMap<Int, TicketItem>()
+                for (r in (execRejected + obsRejectedList + prevCached?.rejected.orEmpty().filter {
+                    IntraCustomFieldsLogic.isWithinLast30Days(it.changedRaw, it.changedText)
+                })) {
+                    if (!rejectedMap.containsKey(r.id)) rejectedMap[r.id] = r.copy(isRejected = true)
+                }
+                val rejectedList = rejectedMap.values.sortedByDescending { it.id }
+
+                return TicketBucketsSnapshot(
+                    inWork = inWorkList,
+                    completed = completedList,
+                    requiresDocument = docsList,
+                    observer = observerList,
+                    closed = closedList,
+                    rejected = rejectedList,
+                    isResolvingHistory = isPartial
+                )
             }
 
-            val closedList = builtDone
-                .filter { t ->
-                    !t.isRejected && !isRejectedStatusName(t.statusName) &&
-                        (t.isClosed || normalizeStatusKey(t.statusName).contains("закрыт")) &&
-                        IntraCustomFieldsLogic.isWithinLast30Days(t.changedRaw, t.changedText)
+            // Emit Wave 1 immediately (all active + live completed/observer/rejected)
+            val prevCached = cachedBucketsByUser[session.userId]
+            val wave1Snap = assembleBuckets(doneRejLiveTasks, obsLiveTasks, prevCached, isPartial = true)
+            onProgress(wave1Snap)
+
+            // Wave 2: 2 background archive queries (last 30 days)
+            val (doneRejArchTasks, obsArchTasks) = coroutineScope {
+                val doneRejArchD = async {
+                    if (doneRejIdsCsv.isNullOrBlank()) emptyList() else runCatching {
+                        fetchPagedFilteredTasks(
+                            executorIds = session.userId.toString(),
+                            observerIds = null,
+                            statusIds = doneRejIdsCsv,
+                            archive = true,
+                            changedMoreThan = since30Iso,
+                            maxPages = 3,
+                            mergedStatuses = mergedStatuses,
+                            mergedPriorities = mergedPriorities,
+                            mergedServices = mergedServices
+                        )
+                    }.getOrDefault(emptyList())
                 }
-                .map { it.copy(hasHadRepairedStatus = true, isClosed = true, isRejected = false, isLifetimeChecked = true) }
-
-            val execRejected = buildTicketItems(
-                collectedTasks = rejTasks,
-                mergedStatuses = mergedStatuses,
-                mergedPriorities = mergedPriorities,
-                mergedServices = mergedServices,
-                allRepairedIds = allRepairedIds,
-                applyAllowedStatusFilter = false,
-                includeClosed = true,
-                mergeAppCompleted = false
-            ).filter { IntraCustomFieldsLogic.isWithinLast30Days(it.changedRaw, it.changedText) }
-                .map { it.copy(isRejected = true) }
-
-            val rejectedMap = LinkedHashMap<Int, TicketItem>()
-            for (r in (execRejected + obsRejectedList)) {
-                if (!rejectedMap.containsKey(r.id)) rejectedMap[r.id] = r.copy(isRejected = true)
+                val obsArchD = async {
+                    runCatching {
+                        fetchPagedFilteredTasks(
+                            executorIds = null,
+                            observerIds = session.userId.toString(),
+                            statusIds = null,
+                            archive = true,
+                            changedMoreThan = since30Iso,
+                            maxPages = 3,
+                            mergedStatuses = mergedStatuses,
+                            mergedPriorities = mergedPriorities,
+                            mergedServices = mergedServices
+                        )
+                    }.getOrDefault(emptyList())
+                }
+                Pair(doneRejArchD.await(), obsArchD.await())
             }
-            val rejectedList = rejectedMap.values.sortedByDescending { it.id }
 
-            val allCached = inWorkList + completedList + docsList + observerList + closedList + rejectedList
-            allCached.forEach { ticketItemCache[it.id] = it }
-            saveTicketListCache(session.userId, inWorkList + completedList)
+            statusesById.putAll(mergeStatusCatalog(statusesById, mergedStatuses.values))
+            persistRepairedHintIfPresent(statusesById.values)
+            prioritiesById.putAll(mergedPriorities)
+            servicesById.putAll(mergedServices)
 
-            val snap = TicketBucketsSnapshot(
-                inWork = inWorkList,
-                completed = completedList,
-                requiresDocument = docsList,
-                observer = observerList,
-                closed = closedList,
-                rejected = rejectedList,
-                isResolvingHistory = false
+            val finalSnap = assembleBuckets(
+                doneRejTasks = doneRejLiveTasks + doneRejArchTasks,
+                obsTasks = obsLiveTasks + obsArchTasks,
+                prevCached = null,
+                isPartial = false
             )
-            onProgress(snap)
+
+            val allCached = finalSnap.inWork + finalSnap.completed + finalSnap.requiresDocument +
+                finalSnap.observer + finalSnap.closed + finalSnap.rejected
+            allCached.forEach { ticketItemCache[it.id] = it }
+            cachedBucketsByUser[session.userId] = finalSnap
+            saveBucketCacheToDisk(session.userId, finalSnap)
+            saveTicketListCache(session.userId, finalSnap.inWork + finalSnap.completed)
+
+            onProgress(finalSnap)
             repoScope.launch {
                 runCatching {
-                    TicketNotificationHelper.processTicketsAndNotify(context, session.userId, inWorkList)
+                    TicketNotificationHelper.processTicketsAndNotify(context, session.userId, finalSnap.inWork)
                 }
             }
-            Result.success(snap)
+            Result.success(finalSnap)
         } catch (t: Throwable) {
             Result.failure(toIntraException(t))
         }
@@ -2558,6 +2637,28 @@ class IntraRepository(
             runCatching {
                 val file = File(context.filesDir, "cache_app_completed_repaired_$userId.json")
                 val encoded = json.encodeToString(ListSerializer(TicketItem.serializer()), snapshot)
+                file.writeText(encoded, Charsets.UTF_8)
+            }
+        }
+    }
+
+    private fun loadBucketCacheFromDisk(userId: Int): TicketBucketsSnapshot? {
+        val file = File(context.filesDir, "cache_buckets_$userId.json")
+        if (!file.exists()) return null
+        return runCatching {
+            json.decodeFromString(TicketBucketsSnapshot.serializer(), file.readText(Charsets.UTF_8))
+                .copy(isResolvingHistory = false)
+        }.getOrNull()
+    }
+
+    private fun saveBucketCacheToDisk(userId: Int, snapshot: TicketBucketsSnapshot) {
+        repoScope.launch {
+            runCatching {
+                val file = File(context.filesDir, "cache_buckets_$userId.json")
+                val encoded = json.encodeToString(
+                    TicketBucketsSnapshot.serializer(),
+                    snapshot.copy(isResolvingHistory = false)
+                )
                 file.writeText(encoded, Charsets.UTF_8)
             }
         }

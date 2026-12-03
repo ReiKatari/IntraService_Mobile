@@ -430,7 +430,8 @@ struct TaskListView: View {
     }
 
     private func reloadAsync() async {
-        isLoading = true
+        let hasCachedAny = repository.bucketTickets.values.contains { !$0.isEmpty }
+        isLoading = !hasCachedAny
         errorMessage = nil
         showVpnHint = false
         if !repository.outboxEntries.isEmpty {
@@ -439,8 +440,10 @@ struct TaskListView: View {
         do {
             try await repository.loadAllTicketBuckets()
         } catch {
-            errorMessage = error.localizedDescription
-            showVpnHint = (error as? IntraApiError)?.isVpnBlocked == true
+            if !hasCachedAny {
+                errorMessage = error.localizedDescription
+                showVpnHint = (error as? IntraApiError)?.isVpnBlocked == true
+            }
         }
         isLoading = false
     }

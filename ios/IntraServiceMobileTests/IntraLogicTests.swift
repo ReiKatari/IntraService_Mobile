@@ -171,7 +171,7 @@ final class IntraLogicTests: XCTestCase {
         XCTAssertNil(decoded.creatorPhone)
     }
 
-    func testCartridgeCategoryAndNoAccessSkipTestListAndCounter() {
+    func testCartridgeCategoryRequiresTestListByDefaultAndOnlyNoAccessSkipsIt() {
         XCTAssertTrue(TaskSaveValidator.isCartridgeCategory(categories: "Замена картриджа", serviceName: "ТО"))
         XCTAssertTrue(TaskSaveValidator.isCartridgeCategory(categories: nil, serviceName: "Картриджи для МФУ"))
         XCTAssertFalse(TaskSaveValidator.isCartridgeCategory(categories: "Ремонт принтера", serviceName: "Выездной сервис"))
@@ -179,6 +179,7 @@ final class IntraLogicTests: XCTestCase {
         let avrOnly = [
             PendingPhoto(id: "1", fileURL: URL(fileURLWithPath: "/tmp/a.jpg"), nameWithoutExt: "AVR_1", sizeBytes: 100, documentType: .avr, createdAtEpochMs: 1)
         ]
+        // By default (even for cartridges without "Нет доступа"), Test-List and Counter are required
         let blocked = TaskSaveValidator.evaluate(
             pendingPhotos: avrOnly,
             existingAttachments: [],
@@ -189,6 +190,7 @@ final class IntraLogicTests: XCTestCase {
         XCTAssertFalse(blocked.isReadyToSave)
         XCTAssertEqual(blocked.missingItems(), ["Тест-лист", "Счётчик копий"])
 
+        // Only checking "Нет доступа" (skipTestListAndCounter: true) allows AVR-only
         let allowed = TaskSaveValidator.evaluate(
             pendingPhotos: avrOnly,
             existingAttachments: [],
@@ -198,6 +200,16 @@ final class IntraLogicTests: XCTestCase {
         )
         XCTAssertTrue(allowed.isReadyToSave)
         XCTAssertTrue(allowed.missingItems().isEmpty)
+
+        let missingAvr = TaskSaveValidator.evaluate(
+            pendingPhotos: [],
+            existingAttachments: [],
+            counterValue: "",
+            hasChanges: true,
+            skipTestListAndCounter: true
+        )
+        XCTAssertFalse(missingAvr.isReadyToSave)
+        XCTAssertEqual(missingAvr.missingItems(), ["АВР"])
 
         let noAccessComment = IntraDomainLogic.buildSubmissionComment(
             userComment: "",
