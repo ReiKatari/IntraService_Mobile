@@ -4,7 +4,7 @@
 
 Построено на современном стеке (**Kotlin + Jetpack Compose + Material 3 + CameraX + ML Kit**) с акцентом на минимальный вес APK, плавные анимации, защищённое хранение учётных данных и надёжную работу на мобильных и Wi-Fi сетях.
 
-- **Релизы (Android APK и iOS IPA)**: [Releases (`IntraService Mobile 2.4.1`)](https://github.com/ReiKatari/IntraService_Mobile/releases/latest)
+- **Релизы (Android APK и iOS IPA)**: [Releases (`IntraService Mobile 2.4.2`)](https://github.com/ReiKatari/IntraService_Mobile/releases/latest)
 - **Веб-версия PWA для iPhone (бесплатно, без слета каждые 7 дней)**: [Открыть PWA на LantaService GitHub Pages](https://lantaservice.github.io/IntraService_Mobile/)
 
 ---
@@ -33,7 +33,9 @@
 
 ---
 
-## Возможности (версия 2.4.1)
+## Возможности (версия 2.4.2)
+
+- **Встроенные корневые сертификаты GlobalSign Root R46 и E46 (Android 2.4.2)**: в [`network_security_config.xml`](app/src/main/res/xml/network_security_config.xml) добавлены официальные корневые якоря `GlobalSign Root R46` / `Root E46` для `lantaservice.com`, что устраняет ошибку `Ошибка защищенного соединения (TLS/SSL)` на устройствах с Android 8-13 и без свежих обновлений Google Play (Xiaomi/Redmi MIUI и др.), а диагностика `SSLException` теперь точно различает проверку корня, дату/время устройства, несовпадение имени хоста и обрыв handshake.
 
 - **Стабильная авторизация и работа через VPN (Android, iOS, PWA)**: добавлен компактный TLSv1.2-only профиль (`COMPACT_IIS_TLS_1_2` под сервер IIS 8.5 `ECDHE-RSA-AES256-SHA384`), исключающий фрагментацию крупного PQ TLS 1.3 ClientHello через VPN-туннели с низким MTU; ранняя регистрация не-VPN интерфейсов при старте приложения, параллельная гонка маршрутов VPN для GET/HEAD запросов с запоминанием рабочего маршрута и нативный TLS 1.2 фоллбэк на iOS.
 - **Гарантированное определение статуса «Починил» и перевод из 4 статусов (Android, iOS, PWA)**: исправлена перезапись справочника статусов одноэлементным массивом `TaskForm.Statuses`, добавлен многоступенчатый поиск «Починил» (`/api/taskstatus`, `?IsFixed=true`, выборки задач и `UserTaskRights.ToStatuses`) с сохранением найденного ID в кэш, а перевод в «Починил» разрешён из **«Доведена до СП»**, **«Направлен СИ»**, **«В работе»** и **«Эскалация Исполнителю»**.

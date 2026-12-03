@@ -2244,4 +2244,83 @@ class IntraLogicTest {
         assertEquals("Петров П.П.", roundTrip.executors)
         assertEquals("+79001112233", roundTrip.creatorPhone)
     }
+
+    private fun resolveAppResourceFile(relFromMain: String): File {
+        val candidates = listOf(
+            File("src/main/$relFromMain"),
+            File("app/src/main/$relFromMain")
+        )
+        return candidates.firstOrNull { it.isFile }
+            ?: error("Could not locate src/main/$relFromMain from cwd=${File(".").absolutePath}")
+    }
+
+    @Test
+    fun bundledGlobalSignRootR46AndE46MatchOfficialFingerprintsAndConfig() {
+        val cf = java.security.cert.CertificateFactory.getInstance("X.509")
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val expected = mapOf(
+            "res/raw/globalsign_root_r46.pem" to "4FA3126D8D3A11D1C4855A4F807CBAD6CF919D3A5A88B03BEA2C6372D93C40C9",
+            "res/raw/globalsign_root_e46.pem" to "CBB9C44D84B8043E1050EA31A69F514955D7BFD2E2C6B49301019AD61D9F5058"
+        )
+        for ((relPath, expectedSha) in expected) {
+            val file = resolveAppResourceFile(relPath)
+            val cert = file.inputStream().use {
+                cf.generateCertificate(it) as java.security.cert.X509Certificate
+            }
+            val actualSha = digest.digest(cert.encoded)
+                .joinToString("") { b -> "%02X".format(b) }
+            assertEquals("Fingerprint mismatch for $relPath", expectedSha, actualSha)
+            assertEquals("Root must be self-signed: $relPath", cert.subjectX500Principal, cert.issuerX500Principal)
+            val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+                time = cert.notAfter
+            }
+            assertTrue("Expected root validity >= 2046 for $relPath", cal.get(java.util.Calendar.YEAR) >= 2046)
+        }
+
+        val nscXml = resolveAppResourceFile("res/xml/network_security_config.xml").readText()
+        assertTrue(nscXml.contains("lantaservice.com"))
+        assertTrue(nscXml.contains("cleartextTrafficPermitted=\"false\""))
+        assertTrue(nscXml.contains("@raw/globalsign_root_r46"))
+        assertTrue(nscXml.contains("@raw/globalsign_root_e46"))
+
+        val keepXml = resolveAppResourceFile("res/raw/keep.xml").readText()
+        assertTrue(keepXml.contains("@raw/globalsign_root_r46"))
+        assertTrue(keepXml.contains("@raw/globalsign_root_e46"))
+    }
+
+    @Test
+    fun formatSslExceptionMessageClassifiesRootDateHostnameAndReset() {
+        val trustErr = javax.net.ssl.SSLHandshakeException(
+            "Chain validation failed"
+        ).apply {
+            initCause(java.security.cert.CertPathValidatorException("Trust anchor for certification path not found."))
+        }
+        assertTrue(
+            IntraRepository.formatSslExceptionMessage(trustErr)
+                .contains("проверки сертификата сервера", ignoreCase = true)
+        )
+
+        val dateErr = javax.net.ssl.SSLException(
+            java.security.cert.CertificateNotYetValidException("Certificate not yet valid")
+        )
+        assertTrue(
+            IntraRepository.formatSslExceptionMessage(dateErr)
+                .contains("дату и время", ignoreCase = true)
+        )
+
+        val hostErr = javax.net.ssl.SSLPeerUnverifiedException("Hostname intra.lantaservice.com not verified")
+        assertTrue(
+            IntraRepository.formatSslExceptionMessage(hostErr)
+                .contains("не совпадает с сертификатом", ignoreCase = true)
+        )
+
+        val resetErr = javax.net.ssl.SSLHandshakeException("Connection reset by peer")
+        assertTrue(
+            IntraRepository.formatSslExceptionMessage(resetErr)
+                .contains("Сбой защищенного соединения", ignoreCase = true)
+        )
+
+        val genericErr = javax.net.ssl.SSLException("unexpected failure")
+        assertEquals("Ошибка защищенного соединения (TLS/SSL) с сервером", IntraRepository.formatSslExceptionMessage(genericErr))
+    }
 }

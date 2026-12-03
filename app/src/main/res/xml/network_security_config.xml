@@ -9,6 +9,8 @@
         <domain includeSubdomains="true">lantaservice.com</domain>
         <trust-anchors>
             <certificates src="system" />
+            <certificates src="@raw/globalsign_root_r46" />
+            <certificates src="@raw/globalsign_root_e46" />
             <certificates src="user" />
         </trust-anchors>
     </domain-config>

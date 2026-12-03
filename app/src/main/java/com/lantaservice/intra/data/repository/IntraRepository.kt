@@ -80,9 +80,13 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.cert.CertPathValidatorException
+import java.security.cert.CertificateExpiredException
+import java.security.cert.CertificateNotYetValidException
 import java.time.LocalDateTime
 import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLPeerUnverifiedException
 
 class IntraHttpException(
     val httpCode: Int,
@@ -2017,7 +2021,7 @@ class IntraRepository(
             is ConnectException ->
                 "Сервер intra.lantaservice.com временно недоступен"
             is SSLException ->
-                "Ошибка защищенного соединения (TLS/SSL) с сервером"
+                formatSslExceptionMessage(t)
             else -> t.message?.takeIf { it.isNotBlank() } ?: "Ошибка сети"
         }
         return IntraNetworkException(message = msg, isVpnBlocked = false, cause = t)
@@ -2556,6 +2560,51 @@ class IntraRepository(
 
         private fun lifetimeCacheKey(taskId: Int, changed: String?): String {
             return "$taskId|${changed.orEmpty()}"
+        }
+
+        /**
+         * Maps an SSL/TLS exception and its cause chain to an actionable Russian message
+         * (date validity, untrusted CA root, hostname mismatch, or mid-handshake reset).
+         */
+        fun formatSslExceptionMessage(t: Throwable): String {
+            val chain = mutableListOf<Throwable>()
+            var cur: Throwable? = t
+            while (cur != null && chain.size < 10) {
+                chain += cur
+                cur = cur.cause
+            }
+            val joinedMsg = chain.mapNotNull { it.message }.joinToString(" | ").lowercase()
+
+            if (chain.any { it is CertificateExpiredException || it is CertificateNotYetValidException } ||
+                joinedMsg.contains("not yet valid") ||
+                joinedMsg.contains("expired") ||
+                joinedMsg.contains("validity")
+            ) {
+                return "Ошибка сертификата сервера (проверьте дату и время на телефоне)"
+            }
+            if (chain.any { it is CertPathValidatorException } ||
+                joinedMsg.contains("trust anchor") ||
+                joinedMsg.contains("certpath") ||
+                joinedMsg.contains("certificate_verify_failed") ||
+                joinedMsg.contains("untrusted") ||
+                joinedMsg.contains("unknown ca")
+            ) {
+                return "Ошибка проверки сертификата сервера (убедитесь, что дата на телефоне верна и нет HTTPS-фильтрации)"
+            }
+            if (chain.any { it is SSLPeerUnverifiedException } || joinedMsg.contains("hostname")) {
+                return "Имя сервера intra.lantaservice.com не совпадает с сертификатом (проверьте VPN или прокси)"
+            }
+            if (joinedMsg.contains("reset") ||
+                joinedMsg.contains("abort") ||
+                joinedMsg.contains("eof") ||
+                joinedMsg.contains("closed") ||
+                joinedMsg.contains("broken pipe") ||
+                joinedMsg.contains("protocol") ||
+                joinedMsg.contains("handshake")
+            ) {
+                return "Сбой защищенного соединения (TLS) с сервером. Проверьте сеть, VPN или попробуйте ещё раз"
+            }
+            return "Ошибка защищенного соединения (TLS/SSL) с сервером"
         }
     }
 }
