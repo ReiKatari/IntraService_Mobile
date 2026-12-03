@@ -336,9 +336,6 @@ struct TicketItem: Identifiable, Codable, Equatable {
     let priorityId: Int?
     let priorityName: String
     let serviceName: String
-    let categories: String
-    let typeName: String
-    let isCartridgeCategory: Bool
     let creatorName: String
     let createdText: String
     let changedText: String
