@@ -4,7 +4,7 @@
 
 Построено на современном стеке (**Kotlin + Jetpack Compose + Material 3 + CameraX + ML Kit**) с акцентом на минимальный вес APK, плавные анимации, защищённое хранение учётных данных и надёжную работу на мобильных и Wi-Fi сетях.
 
-- **Релизы (Android APK и iOS IPA)**: [Releases (`IntraService Mobile 2.4.2`)](https://github.com/ReiKatari/IntraService_Mobile/releases/latest)
+- **Релизы (Android APK и iOS IPA)**: [Releases (`IntraService Mobile 2.5.0`)](https://github.com/ReiKatari/IntraService_Mobile/releases/latest)
 - **Веб-версия PWA для iPhone (бесплатно, без слета каждые 7 дней)**: [Открыть PWA на LantaService GitHub Pages](https://lantaservice.github.io/IntraService_Mobile/)
 
 ---
@@ -26,16 +26,19 @@
 ### 2. Нативное iOS-приложение `.ipa` (SwiftUI + Apple Vision + облачная сборка macOS-15)
 Исходники на **SwiftUI / VisionKit / Apple Vision** находятся в каталоге [`ios/`](ios/) и автоматически компилируются на облачном Mac (`macos-15`) через workflow [`.github/workflows/build-ios.yml`](.github/workflows/build-ios.yml):
 - **Бесплатная установка без Mac (SideStore / AltStore / Sideloadly)**:
-  - Скачайте `IntraService-Mobile-iOS-2.4.1.ipa` из [Releases](https://github.com/ReiKatari/IntraService_Mobile/releases/latest) (или добавьте источник SideStore `https://lantaservice.github.io/IntraService_Mobile/sidestore-source.json`).
+  - Скачайте `IntraService-Mobile-iOS-2.5.0.ipa` из [Releases](https://github.com/ReiKatari/IntraService_Mobile/releases/latest) (или добавьте источник SideStore `https://lantaservice.github.io/IntraService_Mobile/sidestore-source.json`).
   - При установке с бесплатным Apple ID переподпись выполняется раз в 7 дней прямо на iPhone по Wi-Fi через SideStore.
 - **Корпоративная подпись Ad Hoc / TestFlight ($99/год Apple Developer)**:
   - Добавьте секреты репозитория `APPLE_P12_BASE64`, `APPLE_P12_PASSWORD`, `APPLE_PROVISIONING_PROFILE_BASE64`, `APPLE_TEAM_ID` и запустите workflow `Build IntraService Mobile iOS (.ipa)` с параметром `signing_mode = adhoc` или `appstore`.
 
 ---
 
-## Возможности (версия 2.4.2)
+## Возможности (версия 2.5.0)
 
-- **Встроенные корневые сертификаты GlobalSign Root R46 и E46 (Android 2.4.2)**: в [`network_security_config.xml`](app/src/main/res/xml/network_security_config.xml) добавлены официальные корневые якоря `GlobalSign Root R46` / `Root E46` для `lantaservice.com`, что устраняет ошибку `Ошибка защищенного соединения (TLS/SSL)` на устройствах с Android 8-13 и без свежих обновлений Google Play (Xiaomi/Redmi MIUI и др.), а диагностика `SSLException` теперь точно различает проверку корня, дату/время устройства, несовпадение имени хоста и обрыв handshake.
+- **Уведомления о новых заявках и сроках за 1 час до просрока + запрос при первом запуске (Android, iOS, PWA)**: при самом первом входе/запуске приложение сразу запрашивает разрешение на уведомления; исправлена потеря уведомлений на Android до выдачи прав, добавлены монохромная иконка и заблаговременно зарегистрированный канал уведомлений, точные одноразовые планировщики предупреждений за 1 час до срока (включая `0-60 мин` до дедлайна), а также фоновый `BGAppRefreshTask` и системные push/уведомления на iOS и в PWA.
+- **Компактная панель фильтров в списке заявок (Android, iOS, PWA)**: компактная горизонтальная лента чипов под поиском (`Все`, `Требуется документ`, `В наблюдателях`, `Закрытые`) для мгновенного переключения выборок без перегрузки интерфейса.
+- **Категория «картриджи» и чекбокс «Нет доступа» (Android, iOS, PWA)**: для заявок категории «картриджи» и при включении флага **«Нет доступа»** прикрепление **Тест-листа** и ввод **Счётчика** становятся необязательными, а их плашки автоматически скрываются в нижней панели - остаётся только центрированная плашка **АВР**; отметка о недоступности оборудования добавляется в комментарий при отправке.
+- **Встроенные корневые сертификаты GlobalSign Root R46 и E46 (Android)**: в [`network_security_config.xml`](app/src/main/res/xml/network_security_config.xml) добавлены официальные корневые якоря `GlobalSign Root R46` / `Root E46` для `lantaservice.com`, что устраняет ошибку TLS/SSL на устройствах без свежих обновлений сертификатов.
 
 - **Стабильная авторизация и работа через VPN (Android, iOS, PWA)**: добавлен компактный TLSv1.2-only профиль (`COMPACT_IIS_TLS_1_2` под сервер IIS 8.5 `ECDHE-RSA-AES256-SHA384`), исключающий фрагментацию крупного PQ TLS 1.3 ClientHello через VPN-туннели с низким MTU; ранняя регистрация не-VPN интерфейсов при старте приложения, параллельная гонка маршрутов VPN для GET/HEAD запросов с запоминанием рабочего маршрута и нативный TLS 1.2 фоллбэк на iOS.
 - **Гарантированное определение статуса «Починил» и перевод из 4 статусов (Android, iOS, PWA)**: исправлена перезапись справочника статусов одноэлементным массивом `TaskForm.Statuses`, добавлен многоступенчатый поиск «Починил» (`/api/taskstatus`, `?IsFixed=true`, выборки задач и `UserTaskRights.ToStatuses`) с сохранением найденного ID в кэш, а перевод в «Починил» разрешён из **«Доведена до СП»**, **«Направлен СИ»**, **«В работе»** и **«Эскалация Исполнителю»**.

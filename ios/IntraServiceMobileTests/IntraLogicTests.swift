@@ -170,4 +170,92 @@ final class IntraLogicTests: XCTestCase {
         XCTAssertEqual(decoded.executors, "")
         XCTAssertNil(decoded.creatorPhone)
     }
+
+    func testCartridgeCategoryAndNoAccessSkipTestListAndCounter() {
+        XCTAssertTrue(TaskSaveValidator.isCartridgeCategory(categories: "Замена картриджа", serviceName: "ТО"))
+        XCTAssertTrue(TaskSaveValidator.isCartridgeCategory(categories: nil, serviceName: "Картриджи для МФУ"))
+        XCTAssertFalse(TaskSaveValidator.isCartridgeCategory(categories: "Ремонт принтера", serviceName: "Выездной сервис"))
+
+        let avrOnly = [
+            PendingPhoto(id: "1", fileURL: URL(fileURLWithPath: "/tmp/a.jpg"), nameWithoutExt: "AVR_1", sizeBytes: 100, documentType: .avr, createdAtEpochMs: 1)
+        ]
+        let blocked = TaskSaveValidator.evaluate(
+            pendingPhotos: avrOnly,
+            existingAttachments: [],
+            counterValue: "",
+            hasChanges: true,
+            skipTestListAndCounter: false
+        )
+        XCTAssertFalse(blocked.isReadyToSave)
+        XCTAssertEqual(blocked.missingItems(), ["Тест-лист", "Счётчик копий"])
+
+        let allowed = TaskSaveValidator.evaluate(
+            pendingPhotos: avrOnly,
+            existingAttachments: [],
+            counterValue: "",
+            hasChanges: true,
+            skipTestListAndCounter: true
+        )
+        XCTAssertTrue(allowed.isReadyToSave)
+        XCTAssertTrue(allowed.missingItems().isEmpty)
+
+        let noAccessComment = IntraDomainLogic.buildSubmissionComment(
+            userComment: "",
+            counterValue: "",
+            serialNumber: "",
+            photoCounts: [.avr: 1],
+            geo: nil,
+            noAccess: true
+        ) ?? ""
+        XCTAssertTrue(noAccessComment.contains("Нет доступа к оборудованию"))
+    }
+
+    func testDeadlineUrgencyDetectorAndFilterHelpers() {
+        let docIds = IntraDomainLogic.findDocumentRequiredStatusIds([
+            TaskStatusDto(Id: 1, Name: "В работе"),
+            TaskStatusDto(Id: 9, Name: "Требуется документ"),
+            TaskStatusDto(Id: 10, Name: "Закрыта", IsFinal: true)
+        ])
+        XCTAssertEqual(docIds, [9])
+
+        let closedIds = IntraDomainLogic.findClosedStatusIds([
+            TaskStatusDto(Id: 1, Name: "В работе"),
+            TaskStatusDto(Id: 10, Name: "Закрыта", IsFinal: false),
+            TaskStatusDto(Id: 11, Name: "Отменена", IsFinal: true)
+        ])
+        XCTAssertEqual(Set(closedIds), Set([10, 11]))
+
+        let now = Date(timeIntervalSince1970: 1_765_000_000)
+        let iso = ISO8601DateFormatter()
+        let in45Min = iso.string(from: now.addingTimeInterval(45 * 60))
+        let in120Min = iso.string(from: now.addingTimeInterval(120 * 60))
+
+        let makeItem: (Int, String, Bool, Bool) -> TicketItem = { id, dl, rep, obs in
+            TicketItem(
+                id: id, name: "Заявка #\(id)", descriptionPreview: "", statusId: 2, statusName: "В работе",
+                priorityId: nil, priorityName: "", serviceName: "", creatorName: "",
+                createdText: "", changedText: "", changedRaw: "", deadlineText: dl, deadlineRaw: dl,
+                isOverdue: false, attachmentCount: 0, hasHadRepairedStatus: rep, isLifetimeChecked: true,
+                isObserverTicket: obs
+            )
+        }
+
+        let tickets = [
+            makeItem(101, in45Min, false, false),
+            makeItem(102, in120Min, false, false),
+            makeItem(103, in45Min, true, false),
+            makeItem(104, in45Min, false, true)
+        ]
+
+        let newOnes = DeadlineUrgencyDetector.findNewTickets(previousSeenIds: [101], currentTickets: tickets)
+        XCTAssertEqual(newOnes.map(\.id), [102])
+
+        let urgent = DeadlineUrgencyDetector.findUrgentDeadlines(
+            tickets: tickets,
+            now: now,
+            alreadyAlertedKeys: []
+        )
+        XCTAssertEqual(urgent.map(\.ticket.id), [101])
+        XCTAssertEqual(urgent.first?.minutesLeft, 45)
+    }
 }

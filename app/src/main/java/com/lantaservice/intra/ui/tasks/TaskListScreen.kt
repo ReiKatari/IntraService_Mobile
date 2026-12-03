@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,14 +37,18 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.TaskAlt
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -79,6 +84,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import com.lantaservice.intra.data.model.TicketFilter
 import com.lantaservice.intra.data.model.TicketItem
 import com.lantaservice.intra.data.model.UserSession
 import com.lantaservice.intra.data.network.IntraConnectionManager
@@ -100,6 +106,8 @@ fun TaskListScreen(
     viewModel: TaskListViewModel,
     hasAvailableUpdate: Boolean = false,
     updateState: UpdateUiState = UpdateUiState.Idle,
+    notificationsEnabled: Boolean = true,
+    onEnableNotifications: () -> Unit = {},
     onOpenUpdateDialog: () -> Unit = {},
     onCheckUpdate: () -> Unit = {},
     onOpenTicket: (Int) -> Unit,
@@ -370,14 +378,16 @@ fun TaskListScreen(
                         compact = true,
                         modifier = Modifier.weight(1.05f)
                     )
-                    TicketTabSwitcher(
-                        selectedTab = state.selectedTab,
-                        countWithoutRepaired = state.countWithoutRepaired,
-                        countHadRepaired = state.countHadRepaired,
-                        compact = true,
-                        onSelectTab = viewModel::selectTab,
-                        modifier = Modifier.weight(1f)
-                    )
+                    if (state.selectedFilter == TicketFilter.ALL) {
+                        TicketTabSwitcher(
+                            selectedTab = state.selectedTab,
+                            countWithoutRepaired = state.countWithoutRepaired,
+                            countHadRepaired = state.countHadRepaired,
+                            compact = true,
+                            onSelectTab = viewModel::selectTab,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             } else {
                 CompactSearchField(
@@ -387,15 +397,23 @@ fun TaskListScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                TicketTabSwitcher(
-                    selectedTab = state.selectedTab,
-                    countWithoutRepaired = state.countWithoutRepaired,
-                    countHadRepaired = state.countHadRepaired,
-                    compact = false,
-                    onSelectTab = viewModel::selectTab,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (state.selectedFilter == TicketFilter.ALL) {
+                    TicketTabSwitcher(
+                        selectedTab = state.selectedTab,
+                        countWithoutRepaired = state.countWithoutRepaired,
+                        countHadRepaired = state.countHadRepaired,
+                        compact = false,
+                        onSelectTab = viewModel::selectTab,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
             }
+
+            CompactFilterChipsRow(
+                selectedFilter = state.selectedFilter,
+                activeResultCount = state.visibleTickets.size,
+                onSelectFilter = viewModel::selectFilter
+            )
 
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -426,6 +444,56 @@ fun TaskListScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = if (state.isAutoRefreshing) IntraColors.BrandPrimary else IntraColors.TextTertiary
                 )
+            }
+        }
+
+        AnimatedVisibility(visible = !notificationsEnabled) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 5.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = IntraColors.WarningTint,
+                border = BorderStroke(1.dp, IntraColors.WarningAmber.copy(alpha = 0.45f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.NotificationsOff,
+                            contentDescription = null,
+                            tint = IntraColors.WarningAmber,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Уведомления о новых заявках и сроках отключены",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = IntraColors.TextPrimary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    TextButton(
+                        onClick = onEnableNotifications,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(
+                            text = "Включить",
+                            color = IntraColors.BrandPrimary,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
             }
         }
 
@@ -794,6 +862,79 @@ private fun CompactSearchField(
                         tint = IntraColors.TextSecondary,
                         modifier = Modifier.size(16.dp)
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactFilterChipsRow(
+    selectedFilter: TicketFilter,
+    activeResultCount: Int,
+    onSelectFilter: (TicketFilter) -> Unit
+) {
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        items(TicketFilter.entries, key = { it.name }) { filter ->
+            val selected = selectedFilter == filter
+            val bgColor by animateColorAsState(
+                targetValue = if (selected) IntraColors.BrandPrimary else IntraColors.BackgroundIce,
+                animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                label = "filter_chip_bg"
+            )
+            val icon = when (filter) {
+                TicketFilter.ALL -> Icons.Rounded.TaskAlt
+                TicketFilter.REQUIRES_DOCUMENT -> Icons.Rounded.Description
+                TicketFilter.OBSERVER -> Icons.Rounded.Visibility
+                TicketFilter.CLOSED -> Icons.Rounded.Inventory2
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = bgColor,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (selected) IntraColors.BrandPrimary else IntraColors.SubtleBorder
+                ),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onSelectFilter(filter) }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (selected) Color.White else IntraColors.TextSecondary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = filter.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (selected) Color.White else IntraColors.TextSecondary,
+                        maxLines = 1
+                    )
+                    if (selected && filter != TicketFilter.ALL) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.22f)
+                        ) {
+                            Text(
+                                text = activeResultCount.toString(),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
                 }
             }
         }

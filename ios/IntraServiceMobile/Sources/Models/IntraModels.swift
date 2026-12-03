@@ -3,7 +3,7 @@ import Foundation
 enum IntraConfig {
     static let fixedBaseURL = "https://intra.lantaservice.com"
     static let serverDisplayHost = "intra.lantaservice.com"
-    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.4.1"
+    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.5.0"
     static let allowedListStatusNames: Set<String> = [
         "доведена до сп",
         "направлен си",
@@ -14,7 +14,9 @@ enum IntraConfig {
         "доведена до сп",
         "направлен си",
         "в работе",
-        "эскалация исполнителю"
+        "эскалация исполнителю",
+        "требуется документ",
+        "требуются документы"
     ]
     static let repairedStatusName = "Починил"
     static let repairedStatusKeyword = "починил"
@@ -112,6 +114,8 @@ struct TaskSummaryDto: Codable {
     let PriorityName: String?
     let ServiceId: Int?
     let ServiceName: String?
+    let Categories: String?
+    let TypeName: String?
     let Created: String?
     let Changed: String?
     let Deadline: String?
@@ -120,6 +124,8 @@ struct TaskSummaryDto: Codable {
     let CreatorPhone: String?
     let CreatorMobilePhone: String?
     let Executors: String?
+    let ObserverIds: String?
+    let Observers: String?
     let FileIds: String?
     let FileNames: String?
     let Files: String?
@@ -287,6 +293,33 @@ enum PhotoDocumentType: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum TicketFilter: String, CaseIterable, Identifiable {
+    case all = "ALL"
+    case requiresDocument = "REQUIRES_DOCUMENT"
+    case observer = "OBSERVER"
+    case closed = "CLOSED"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "Все"
+        case .requiresDocument: return "Требуется документ"
+        case .observer: return "В наблюдателях"
+        case .closed: return "Закрытые"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .all: return "list.bullet"
+        case .requiresDocument: return "doc.badge.exclamationmark"
+        case .observer: return "eye"
+        case .closed: return "archivebox"
+        }
+    }
+}
+
 struct TaskAttachment: Identifiable, Codable, Equatable {
     let id: String
     let name: String
@@ -303,11 +336,15 @@ struct TicketItem: Identifiable, Codable, Equatable {
     let priorityId: Int?
     let priorityName: String
     let serviceName: String
+    let categories: String
+    let typeName: String
+    let isCartridgeCategory: Bool
     let creatorName: String
     let createdText: String
     let changedText: String
     let changedRaw: String
     let deadlineText: String
+    let deadlineRaw: String
     let isOverdue: Bool
     let attachmentCount: Int
     let hasHadRepairedStatus: Bool
@@ -315,6 +352,11 @@ struct TicketItem: Identifiable, Codable, Equatable {
     let executors: String
     let descriptionFull: String
     let creatorPhone: String?
+    let categories: String
+    let typeName: String
+    let isClosed: Bool
+    let hasAvrAttached: Bool
+    let isObserverTicket: Bool
 
     init(
         id: Int,
@@ -330,13 +372,19 @@ struct TicketItem: Identifiable, Codable, Equatable {
         changedText: String,
         changedRaw: String,
         deadlineText: String,
+        deadlineRaw: String = "",
         isOverdue: Bool,
         attachmentCount: Int,
         hasHadRepairedStatus: Bool,
         isLifetimeChecked: Bool,
         executors: String = "",
         descriptionFull: String = "",
-        creatorPhone: String? = nil
+        creatorPhone: String? = nil,
+        categories: String = "",
+        typeName: String = "",
+        isClosed: Bool = false,
+        hasAvrAttached: Bool = false,
+        isObserverTicket: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -351,6 +399,7 @@ struct TicketItem: Identifiable, Codable, Equatable {
         self.changedText = changedText
         self.changedRaw = changedRaw
         self.deadlineText = deadlineText
+        self.deadlineRaw = deadlineRaw
         self.isOverdue = isOverdue
         self.attachmentCount = attachmentCount
         self.hasHadRepairedStatus = hasHadRepairedStatus
@@ -358,6 +407,11 @@ struct TicketItem: Identifiable, Codable, Equatable {
         self.executors = executors
         self.descriptionFull = descriptionFull
         self.creatorPhone = creatorPhone
+        self.categories = categories
+        self.typeName = typeName
+        self.isClosed = isClosed
+        self.hasAvrAttached = hasAvrAttached
+        self.isObserverTicket = isObserverTicket
     }
 
     init(from decoder: Decoder) throws {
@@ -375,6 +429,7 @@ struct TicketItem: Identifiable, Codable, Equatable {
         changedText = try c.decodeIfPresent(String.self, forKey: .changedText) ?? ""
         changedRaw = try c.decodeIfPresent(String.self, forKey: .changedRaw) ?? ""
         deadlineText = try c.decodeIfPresent(String.self, forKey: .deadlineText) ?? ""
+        deadlineRaw = try c.decodeIfPresent(String.self, forKey: .deadlineRaw) ?? ""
         isOverdue = try c.decodeIfPresent(Bool.self, forKey: .isOverdue) ?? false
         attachmentCount = try c.decodeIfPresent(Int.self, forKey: .attachmentCount) ?? 0
         hasHadRepairedStatus = try c.decodeIfPresent(Bool.self, forKey: .hasHadRepairedStatus) ?? false
@@ -382,6 +437,11 @@ struct TicketItem: Identifiable, Codable, Equatable {
         executors = try c.decodeIfPresent(String.self, forKey: .executors) ?? ""
         descriptionFull = try c.decodeIfPresent(String.self, forKey: .descriptionFull) ?? ""
         creatorPhone = try c.decodeIfPresent(String.self, forKey: .creatorPhone)
+        categories = try c.decodeIfPresent(String.self, forKey: .categories) ?? ""
+        typeName = try c.decodeIfPresent(String.self, forKey: .typeName) ?? ""
+        isClosed = try c.decodeIfPresent(Bool.self, forKey: .isClosed) ?? false
+        hasAvrAttached = try c.decodeIfPresent(Bool.self, forKey: .hasAvrAttached) ?? false
+        isObserverTicket = try c.decodeIfPresent(Bool.self, forKey: .isObserverTicket) ?? false
     }
 }
 
@@ -409,6 +469,9 @@ struct TicketDetail: Identifiable, Equatable {
     let statusName: String
     let priorityName: String
     let serviceName: String
+    let categories: String
+    let typeName: String
+    let isCartridgeCategory: Bool
     let creatorName: String
     let creatorPhone: String?
     let executors: String
@@ -528,6 +591,66 @@ struct PendingOutboxEntry: Codable, Identifiable, Equatable {
     var attemptCount: Int
     var lastError: String?
     let photos: [PendingOutboxPhotoRef]
+    let noAccess: Bool
+
+    init(
+        taskId: Int,
+        userId: Int,
+        taskTitle: String,
+        newStatusId: Int?,
+        repairedStatusName: String,
+        ticketSnapshot: TicketItem?,
+        userComment: String,
+        counterValue: String,
+        serialNumber: String,
+        photoCounts: [String: Int],
+        geoSnapshot: GeoAddressSnapshot?,
+        recordedAtEpochMs: Int64,
+        recordedAtText: String,
+        attemptCount: Int,
+        lastError: String?,
+        photos: [PendingOutboxPhotoRef],
+        noAccess: Bool = false
+    ) {
+        self.taskId = taskId
+        self.userId = userId
+        self.taskTitle = taskTitle
+        self.newStatusId = newStatusId
+        self.repairedStatusName = repairedStatusName
+        self.ticketSnapshot = ticketSnapshot
+        self.userComment = userComment
+        self.counterValue = counterValue
+        self.serialNumber = serialNumber
+        self.photoCounts = photoCounts
+        self.geoSnapshot = geoSnapshot
+        self.recordedAtEpochMs = recordedAtEpochMs
+        self.recordedAtText = recordedAtText
+        self.attemptCount = attemptCount
+        self.lastError = lastError
+        self.photos = photos
+        self.noAccess = noAccess
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        taskId = try c.decode(Int.self, forKey: .taskId)
+        userId = try c.decode(Int.self, forKey: .userId)
+        taskTitle = try c.decode(String.self, forKey: .taskTitle)
+        newStatusId = try c.decodeIfPresent(Int.self, forKey: .newStatusId)
+        repairedStatusName = try c.decode(String.self, forKey: .repairedStatusName)
+        ticketSnapshot = try c.decodeIfPresent(TicketItem.self, forKey: .ticketSnapshot)
+        userComment = try c.decode(String.self, forKey: .userComment)
+        counterValue = try c.decode(String.self, forKey: .counterValue)
+        serialNumber = try c.decode(String.self, forKey: .serialNumber)
+        photoCounts = try c.decode([String: Int].self, forKey: .photoCounts)
+        geoSnapshot = try c.decodeIfPresent(GeoAddressSnapshot.self, forKey: .geoSnapshot)
+        recordedAtEpochMs = try c.decode(Int64.self, forKey: .recordedAtEpochMs)
+        recordedAtText = try c.decode(String.self, forKey: .recordedAtText)
+        attemptCount = try c.decode(Int.self, forKey: .attemptCount)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        photos = try c.decode([PendingOutboxPhotoRef].self, forKey: .photos)
+        noAccess = try c.decodeIfPresent(Bool.self, forKey: .noAccess) ?? false
+    }
 }
 
 struct TicketSaveResult {

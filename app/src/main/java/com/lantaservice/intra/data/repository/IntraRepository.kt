@@ -10,13 +10,16 @@ import com.lantaservice.intra.data.model.CurrentUserDto
 import com.lantaservice.intra.data.model.IntraErrorDto
 import com.lantaservice.intra.data.model.PendingPhoto
 import com.lantaservice.intra.data.model.PhotoDocumentType
+import com.lantaservice.intra.data.model.PhotoDocumentTypeLock
 import com.lantaservice.intra.data.model.TaskAttachment
 import com.lantaservice.intra.data.model.TaskFormDto
 import com.lantaservice.intra.data.model.TaskPriorityDto
+import com.lantaservice.intra.data.model.TaskSaveValidator
 import com.lantaservice.intra.data.model.TaskStatusDto
 import com.lantaservice.intra.data.model.TaskStatusSimpleViewDto
 import com.lantaservice.intra.data.model.TaskSummaryDto
 import com.lantaservice.intra.data.model.TicketDetail
+import com.lantaservice.intra.data.model.TicketFilter
 import com.lantaservice.intra.data.model.TicketItem
 import com.lantaservice.intra.data.model.TicketLifetimeEvent
 import com.lantaservice.intra.data.model.TicketSaveResult
@@ -260,9 +263,8 @@ class IntraRepository(
         _authState.value = AuthState.Unauthenticated
     }
 
-    fun getCachedTicketsForCurrentUser(): List<TicketItem> {
-        val session = credentialsProvider.currentSession() ?: return emptyList()
-        if (prewarmedUserId == session.userId &&
+    fun getCachedTicketsForUser(userId: Int): List<TicketItem> {
+        if (prewarmedUserId == userId &&
             (ticketItemCache.isNotEmpty() || appCompletedRepairedTickets.isNotEmpty())
         ) {
             val activeCached = ticketItemCache.values
@@ -270,7 +272,7 @@ class IntraRepository(
                 .sortedByDescending { it.id }
             return mergeActiveWithAppCompletedRepaired(activeCached, appCompletedRepairedTickets.values)
         }
-        warmCachesFromDisk(session.userId)
+        warmCachesFromDisk(userId)
         if (ticketItemCache.isNotEmpty() || appCompletedRepairedTickets.isNotEmpty()) {
             val activeCached = ticketItemCache.values
                 .filter { isAllowedListStatusName(it.statusName) }
@@ -278,6 +280,23 @@ class IntraRepository(
             return mergeActiveWithAppCompletedRepaired(activeCached, appCompletedRepairedTickets.values)
         }
         return emptyList()
+    }
+
+    fun getCachedTicketsForCurrentUser(): List<TicketItem> {
+        val session = credentialsProvider.currentSession() ?: return emptyList()
+        return getCachedTicketsForUser(session.userId)
+    }
+
+    fun notifyForCurrentUserTicketsAsync() {
+        val session = credentialsProvider.currentSession() ?: return
+        val items = getCachedTicketsForUser(session.userId)
+        if (items.isNotEmpty()) {
+            repoScope.launch {
+                runCatching {
+                    TicketNotificationHelper.processTicketsAndNotify(context, session.userId, items)
+                }
+            }
+        }
     }
 
     fun getCachedDetailPreview(taskId: Int): TicketDetail? {
@@ -320,6 +339,13 @@ class IntraRepository(
                 title = item.name,
                 description = item.descriptionPreview,
                 explicitAddress = null
+            ),
+            categories = item.categories,
+            typeName = item.typeName,
+            isCartridgeCategory = TaskSaveValidator.isCartridgeCategory(
+                categories = item.categories,
+                serviceName = item.serviceName,
+                typeName = item.typeName
             )
         )
     }
@@ -588,6 +614,115 @@ class IntraRepository(
         }
     }
 
+    /**
+     * Authenticates without mutating _authState; shared by background sync worker and alert polling.
+     */
+    suspend fun refreshTicketsForBackgroundAlerts(): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val currentSession = credentialsProvider.currentSession()
+            if (currentSession != null) {
+                val res = executeOpenTicketsFetch { }
+                return@withContext res.map { }
+            }
+
+            val saved = sessionStorage.load() ?: return@withContext Result.success(Unit)
+            if (!saved.rememberMe || saved.login.isBlank() || saved.password.isEmpty()) {
+                return@withContext Result.success(Unit)
+            }
+            val resolved = authenticateTemporarySession(saved.login.trim(), saved.password)
+                ?: return@withContext Result.success(Unit)
+            if (resolved.isArchive == true) return@withContext Result.success(Unit)
+
+            val tempSession = UserSession(
+                baseUrl = SessionCredentialsProvider.FIXED_BASE_URL,
+                login = resolved.resolvedLogin,
+                password = saved.password,
+                authCookieHeader = resolved.cookieHeader,
+                userId = resolved.user.id,
+                displayName = resolved.user.name?.takeIf { it.isNotBlank() } ?: resolved.resolvedLogin,
+                email = resolved.user.email,
+                phone = resolved.user.mobilePhone?.takeIf { it.isNotBlank() } ?: resolved.user.phone,
+                position = resolved.user.position,
+                roleType = resolved.user.roleType
+            )
+
+            credentialsProvider.setSession(tempSession)
+            try {
+                val res = executeOpenTicketsFetch { }
+                res.map { }
+            } finally {
+                if (_authState.value !is AuthState.Authenticated) {
+                    credentialsProvider.clearSession()
+                }
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    private data class BackgroundAuthResult(
+        val user: CurrentUserDto,
+        val resolvedLogin: String,
+        val cookieHeader: String?,
+        val isArchive: Boolean?
+    )
+
+    private suspend fun authenticateTemporarySession(
+        cleanInput: String,
+        password: String
+    ): BackgroundAuthResult? {
+        val hintedLogin = perfPrefs.getString("auth_hint_${cleanInput.lowercase()}", null)?.takeIf { it.isNotBlank() }
+        if (!hintedLogin.isNullOrBlank() && !hintedLogin.equals(cleanInput, ignoreCase = true)) {
+            val resp = api.getCurrentUserInfo(
+                getCurrentUserInfo = true,
+                explicitAuthHeader = SessionCredentialsProvider.buildBasicAuthHeader(hintedLogin, password)
+            )
+            if (resp.isSuccessful && resp.body() != null) {
+                val u = resp.body()!!
+                return BackgroundAuthResult(u, u.login?.takeIf { it.isNotBlank() } ?: hintedLogin, null, u.isArchive)
+            }
+        }
+
+        val directResp = api.getCurrentUserInfo(
+            getCurrentUserInfo = true,
+            explicitAuthHeader = SessionCredentialsProvider.buildBasicAuthHeader(cleanInput, password)
+        )
+        if (directResp.isSuccessful && directResp.body() != null) {
+            val u = directResp.body()!!
+            return BackgroundAuthResult(u, u.login?.takeIf { it.isNotBlank() } ?: cleanInput, null, u.isArchive)
+        }
+
+        val localPart = extractEmailLocalPart(cleanInput)
+        if (!localPart.isNullOrBlank()) {
+            val localResp = api.getCurrentUserInfo(
+                getCurrentUserInfo = true,
+                explicitAuthHeader = SessionCredentialsProvider.buildBasicAuthHeader(localPart, password)
+            )
+            val u = localResp.body()
+            if (localResp.isSuccessful && u != null &&
+                (u.email.isNullOrBlank() || u.email.trim().equals(cleanInput, ignoreCase = true))
+            ) {
+                return BackgroundAuthResult(u, u.login?.takeIf { it.isNotBlank() } ?: localPart, null, u.isArchive)
+            }
+        }
+
+        val cookieHeader = connectionManager.authenticateViaWebForm(cleanInput, password)
+        if (!cookieHeader.isNullOrBlank()) {
+            connectionManager.fetchCurrentUserWithCookie(cookieHeader).use { userResp ->
+                if (userResp.isSuccessful) {
+                    val user = runCatching {
+                        json.decodeFromString(CurrentUserDto.serializer(), userResp.body?.string().orEmpty())
+                    }.getOrNull()
+                    if (user != null) {
+                        val resolvedLogin = user.login?.trim().orEmpty().ifBlank { cleanInput }
+                        return BackgroundAuthResult(user, resolvedLogin, cookieHeader, user.isArchive)
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     private fun startPrefetchOpenTickets(userId: Int) {
         val current = activePrefetchJob
         if (current != null && current.userId == userId && current.completion.isActive) return
@@ -811,22 +946,219 @@ class IntraRepository(
         }
     }
 
+    suspend fun loadFilteredTickets(filter: TicketFilter): Result<TicketListSnapshot> = withContext(Dispatchers.IO) {
+        if (filter == TicketFilter.ALL) {
+            return@withContext executeOpenTicketsFetch { }
+        }
+        try {
+            val session = requireAuthenticatedSession()
+            warmCachesFromDisk(session.userId)
+            if (statusesById.isEmpty() || !hasFullStatusCatalog) {
+                runCatching { refreshStatusCatalog(forceRefresh = false) }
+            }
+            val mergedStatuses = LinkedHashMap<Int, TaskStatusDto>(statusesById)
+            val mergedPriorities = LinkedHashMap<Int, TaskPriorityDto>(prioritiesById)
+            val mergedServices = LinkedHashMap<Int, String>(servicesById)
+            val catalogValues = mergedStatuses.values
+
+            when (filter) {
+                TicketFilter.REQUIRES_DOCUMENT -> {
+                    val docStatusIds = findDocumentRequiredStatusIds(catalogValues)
+                    if (docStatusIds.isNotEmpty()) {
+                        val collected = fetchPagedFilteredTasks(
+                            executorIds = session.userId.toString(),
+                            observerIds = null,
+                            statusIds = docStatusIds.joinToString(","),
+                            archive = null,
+                            maxPages = 5,
+                            mergedStatuses = mergedStatuses,
+                            mergedPriorities = mergedPriorities,
+                            mergedServices = mergedServices
+                        )
+                        val items = buildTicketItems(
+                            collectedTasks = collected,
+                            mergedStatuses = mergedStatuses,
+                            mergedPriorities = mergedPriorities,
+                            mergedServices = mergedServices,
+                            allRepairedIds = findRepairedStatusIds(mergedStatuses.values),
+                            applyAllowedStatusFilter = false,
+                            includeClosed = false,
+                            mergeAppCompleted = false
+                        )
+                        return@withContext Result.success(TicketListSnapshot(items, isResolvingHistory = false))
+                    }
+                    val openRes = executeOpenTicketsFetch { }
+                    return@withContext openRes.map { snap ->
+                        TicketListSnapshot(
+                            tickets = snap.tickets.filter { !it.hasAvrAttached && !it.hasHadRepairedStatus && !it.isClosed },
+                            isResolvingHistory = false
+                        )
+                    }
+                }
+
+                TicketFilter.OBSERVER -> {
+                    val collected = fetchPagedFilteredTasks(
+                        executorIds = null,
+                        observerIds = session.userId.toString(),
+                        statusIds = null,
+                        archive = null,
+                        maxPages = 5,
+                        mergedStatuses = mergedStatuses,
+                        mergedPriorities = mergedPriorities,
+                        mergedServices = mergedServices
+                    )
+                    val items = buildTicketItems(
+                        collectedTasks = collected,
+                        mergedStatuses = mergedStatuses,
+                        mergedPriorities = mergedPriorities,
+                        mergedServices = mergedServices,
+                        allRepairedIds = findRepairedStatusIds(mergedStatuses.values),
+                        applyAllowedStatusFilter = false,
+                        includeClosed = false,
+                        isObserverFlag = true,
+                        mergeAppCompleted = false
+                    )
+                    return@withContext Result.success(TicketListSnapshot(items, isResolvingHistory = false))
+                }
+
+                TicketFilter.CLOSED -> {
+                    val closedIdsCsv = findClosedStatusIds(catalogValues)
+                        .takeIf { it.isNotEmpty() }
+                        ?.joinToString(",")
+                    val pair = coroutineScope {
+                        val archDeferred = async {
+                            runCatching {
+                                fetchPagedFilteredTasks(
+                                    executorIds = session.userId.toString(),
+                                    observerIds = null,
+                                    statusIds = closedIdsCsv,
+                                    archive = true,
+                                    maxPages = 3,
+                                    mergedStatuses = mergedStatuses,
+                                    mergedPriorities = mergedPriorities,
+                                    mergedServices = mergedServices
+                                )
+                            }.getOrDefault(emptyList())
+                        }
+                        val liveDeferred = async {
+                            runCatching {
+                                fetchPagedFilteredTasks(
+                                    executorIds = session.userId.toString(),
+                                    observerIds = null,
+                                    statusIds = closedIdsCsv,
+                                    archive = false,
+                                    maxPages = 3,
+                                    mergedStatuses = mergedStatuses,
+                                    mergedPriorities = mergedPriorities,
+                                    mergedServices = mergedServices
+                                )
+                            }.getOrDefault(emptyList())
+                        }
+                        archDeferred.await() + liveDeferred.await()
+                    }
+                    val allItems = buildTicketItems(
+                        collectedTasks = pair,
+                        mergedStatuses = mergedStatuses,
+                        mergedPriorities = mergedPriorities,
+                        mergedServices = mergedServices,
+                        allRepairedIds = findRepairedStatusIds(mergedStatuses.values),
+                        applyAllowedStatusFilter = false,
+                        includeClosed = true,
+                        isClosedFlag = true,
+                        mergeAppCompleted = false
+                    ).filter { t ->
+                        val stKey = normalizeStatusKey(t.statusName)
+                        t.isClosed || stKey.contains("закрыт") || stKey.contains("отменен") || stKey.contains("отменён")
+                    }
+                    return@withContext Result.success(TicketListSnapshot(allItems, isResolvingHistory = false))
+                }
+
+                TicketFilter.ALL -> return@withContext executeOpenTicketsFetch { }
+            }
+        } catch (t: Throwable) {
+            Result.failure(toIntraException(t))
+        }
+    }
+
+    private suspend fun fetchPagedFilteredTasks(
+        executorIds: String?,
+        observerIds: String?,
+        statusIds: String?,
+        archive: Boolean?,
+        maxPages: Int,
+        mergedStatuses: LinkedHashMap<Int, TaskStatusDto>,
+        mergedPriorities: LinkedHashMap<Int, TaskPriorityDto>,
+        mergedServices: LinkedHashMap<Int, String>
+    ): List<TaskSummaryDto> = coroutineScope {
+        val resp1 = api.getTasks(
+            executorIds = executorIds,
+            observerIds = observerIds,
+            statusIds = statusIds,
+            archive = archive,
+            pageSize = 200,
+            page = 1
+        )
+        if (!resp1.isSuccessful) {
+            throw IllegalStateException(parseErrorMessage(resp1))
+        }
+        val body1 = resp1.body() ?: return@coroutineScope emptyList()
+        body1.statuses.forEach { mergedStatuses[it.id] = it }
+        body1.priorities.forEach { mergedPriorities[it.id] = it }
+        body1.services.forEach { mergedServices[it.id] = it.name }
+
+        val collected = body1.tasks.toMutableList()
+        val totalPages = (body1.paginator?.pageCount ?: 1).coerceIn(1, maxPages)
+        if (totalPages > 1 && body1.tasks.isNotEmpty()) {
+            val extra = (2..totalPages).map { p ->
+                async {
+                    api.getTasks(
+                        executorIds = executorIds,
+                        observerIds = observerIds,
+                        statusIds = statusIds,
+                        archive = archive,
+                        pageSize = 200,
+                        page = p
+                    )
+                }
+            }.awaitAll()
+            extra.forEach { r ->
+                if (r.isSuccessful) {
+                    r.body()?.let { b ->
+                        collected += b.tasks
+                        b.statuses.forEach { mergedStatuses[it.id] = it }
+                        b.priorities.forEach { mergedPriorities[it.id] = it }
+                        b.services.forEach { mergedServices[it.id] = it.name }
+                    }
+                }
+            }
+        }
+        collected
+    }
+
     private fun buildTicketItems(
         collectedTasks: List<TaskSummaryDto>,
         mergedStatuses: Map<Int, TaskStatusDto>,
         mergedPriorities: Map<Int, TaskPriorityDto>,
         mergedServices: Map<Int, String>,
-        allRepairedIds: Set<Int>
+        allRepairedIds: Set<Int>,
+        applyAllowedStatusFilter: Boolean = true,
+        includeClosed: Boolean = false,
+        isClosedFlag: Boolean = false,
+        isObserverFlag: Boolean = false,
+        mergeAppCompleted: Boolean = true
     ): List<TicketItem> {
-        val openTasks = collectedTasks.distinctBy { it.id }.filter { task ->
+        val filteredTasks = collectedTasks.distinctBy { it.id }.filter { task ->
             val status = task.statusId?.let { mergedStatuses[it] }
             val resolvedStatusName = task.statusName?.takeIf { it.isNotBlank() } ?: status?.name
             val isFinal = (status?.isFinal == true) || (task.statusIsFinal == true)
-            val isClosed = !task.closed.isNullOrBlank()
-            !isFinal && !isClosed && isAllowedListStatusName(resolvedStatusName)
+            val hasClosedDate = !task.closed.isNullOrBlank()
+            val passOpen = includeClosed || (!isFinal && !hasClosedDate)
+            val passStatus = !applyAllowedStatusFilter || isAllowedListStatusName(resolvedStatusName)
+            passOpen && passStatus
         }
 
-        val activeItems = openTasks.map { task ->
+        val sessionBaseUrl = credentialsProvider.currentSession()?.baseUrl ?: SessionCredentialsProvider.FIXED_BASE_URL
+        val activeItems = filteredTasks.map { task ->
             val status = task.statusId?.let { mergedStatuses[it] }
             val statusName = task.statusName?.takeIf { it.isNotBlank() }
                 ?: status?.name
@@ -839,7 +1171,18 @@ class IntraRepository(
                 locallyRepairedTaskIds.contains(task.id) ||
                 appCompletedRepairedTickets.containsKey(task.id)
 
-            val fileCount = DateAndTextFormatter.splitIds(task.fileIds).size
+            val parsedAtts = DateAndTextFormatter.parseAttachments(
+                fileIdsRaw = task.fileIds,
+                fileNamesRaw = task.fileNames,
+                legacyFilesRaw = task.files,
+                baseUrl = sessionBaseUrl
+            )
+            val hasAvr = parsedAtts.any {
+                PhotoDocumentTypeLock.detectTypeFromFileName(it.name) == PhotoDocumentType.AVR
+            }
+            val fileCount = maxOf(DateAndTextFormatter.splitIds(task.fileIds).size, parsedAtts.size)
+            val isFinal = (status?.isFinal == true) || (task.statusIsFinal == true)
+            val hasClosedDate = !task.closed.isNullOrBlank()
 
             TicketItem(
                 id = task.id,
@@ -865,10 +1208,20 @@ class IntraRepository(
                 isLifetimeChecked = currentlyRepaired || cachedHadRepaired != null,
                 executors = task.executors?.trim().orEmpty(),
                 creatorPhone = task.creatorMobilePhone?.takeIf { it.isNotBlank() }
-                    ?: task.creatorPhone?.takeIf { it.isNotBlank() }
+                    ?: task.creatorPhone?.takeIf { it.isNotBlank() },
+                deadlineRaw = task.deadline?.trim().orEmpty(),
+                categories = task.categories?.trim().orEmpty(),
+                typeName = task.typeName?.trim().orEmpty(),
+                isClosed = isClosedFlag || isFinal || hasClosedDate,
+                hasAvrAttached = hasAvr,
+                isObserverTicket = isObserverFlag
             )
         }
-        return mergeActiveWithAppCompletedRepaired(activeItems, appCompletedRepairedTickets.values)
+        return if (mergeAppCompleted) {
+            mergeActiveWithAppCompletedRepaired(activeItems, appCompletedRepairedTickets.values)
+        } else {
+            activeItems
+        }
     }
 
     /**
@@ -994,6 +1347,15 @@ class IntraRepository(
             val resolvedCreatorPhone = task.creatorMobilePhone?.takeIf { it.isNotBlank() }
                 ?: task.creatorPhone?.takeIf { it.isNotBlank() }
                 ?: ticketItemCache[taskId]?.creatorPhone
+            val resolvedCategories = task.categories?.trim().orEmpty()
+                .ifBlank { ticketItemCache[taskId]?.categories.orEmpty() }
+            val resolvedTypeName = task.typeName?.trim().orEmpty()
+                .ifBlank { ticketItemCache[taskId]?.typeName.orEmpty() }
+            val isCartridgeCat = TaskSaveValidator.isCartridgeCategory(
+                categories = resolvedCategories,
+                serviceName = serviceName,
+                typeName = resolvedTypeName
+            )
 
             val detail = TicketDetail(
                 id = task.id,
@@ -1022,7 +1384,10 @@ class IntraRepository(
                 attachments = attachments,
                 history = cachedHistory,
                 addressText = resolvedTicketAddress,
-                availableTransitions = availableTransitions
+                availableTransitions = availableTransitions,
+                categories = resolvedCategories,
+                typeName = resolvedTypeName,
+                isCartridgeCategory = isCartridgeCat
             )
             detailCache[task.id] = detail
             ticketItemCache[task.id]?.let { existingItem ->
@@ -1241,6 +1606,7 @@ class IntraRepository(
         counterValue: String = "",
         geoSnapshot: GeoAddressSnapshot? = null,
         equipmentScan: EquipmentScanResult? = null,
+        noAccess: Boolean = false,
         allowOfflineQueue: Boolean = true,
         forcedRecordedAtText: String? = null,
         onStageChange: (String) -> Unit
@@ -1255,7 +1621,7 @@ class IntraRepository(
         val recordedAtText = DateAndTextFormatter.formatLocalDateTime(LocalDateTime.now())
         val trimmedComment = comment.trim()
         val cleanCounter = counterValue.trim()
-        if (newStatusId == null && pendingPhotos.isEmpty() && trimmedComment.isEmpty() && cleanCounter.isEmpty() && equipmentScan == null) {
+        if (newStatusId == null && pendingPhotos.isEmpty() && trimmedComment.isEmpty() && cleanCounter.isEmpty() && equipmentScan == null && !noAccess) {
             return@withContext Result.failure(IllegalArgumentException("Нет изменений для сохранения"))
         }
 
@@ -1288,6 +1654,7 @@ class IntraRepository(
             photos = effectivePhotos,
             geoSnapshot = effectiveGeo,
             equipmentScan = equipmentScan,
+            noAccess = noAccess,
             deferredRecordedAtText = forcedRecordedAtText
         )
 
@@ -1344,7 +1711,8 @@ class IntraRepository(
                     recordedAtEpochMs = nowEpochMs,
                     recordedAtText = recordedAtText,
                     lastError = toIntraException(t).message,
-                    attemptCount = (getOutboxEntry(taskId)?.attemptCount ?: 0) + 1
+                    attemptCount = (getOutboxEntry(taskId)?.attemptCount ?: 0) + 1,
+                    noAccess = noAccess
                 )
                 val allUpdated = PendingOutboxLogic.upsert(outboxStorage.loadAll(), entry)
                 outboxStorage.saveAll(allUpdated)
@@ -1434,6 +1802,7 @@ class IntraRepository(
                         photos = livePhotos,
                         geoSnapshot = resolvedGeo,
                         equipmentScan = entry.equipmentScan,
+                        noAccess = entry.noAccess,
                         deferredRecordedAtText = entry.recordedAtText
                     )
 
@@ -2061,7 +2430,9 @@ class IntraRepository(
             "доведена до сп",
             "направлен си",
             "в работе",
-            "эскалация исполнителю"
+            "эскалация исполнителю",
+            "требуется документ",
+            "требуются документы"
         )
 
         private val whitespaceRegex = Regex("\\s+")
@@ -2160,6 +2531,23 @@ class IntraRepository(
                 .toSet()
         }
 
+        fun findDocumentRequiredStatusIds(statuses: Iterable<TaskStatusDto>): Set<Int> {
+            return statuses
+                .filter { st -> normalizeStatusKey(st.name).contains("документ") }
+                .map { it.id }
+                .toSet()
+        }
+
+        fun findClosedStatusIds(statuses: Iterable<TaskStatusDto>): Set<Int> {
+            return statuses
+                .filter { st ->
+                    val key = normalizeStatusKey(st.name)
+                    st.isFinal || key.contains("закрыт") || key.contains("отменен") || key.contains("отменён")
+                }
+                .map { it.id }
+                .toSet()
+        }
+
         fun mergeActiveWithAppCompletedRepaired(
             activeItems: List<TicketItem>,
             appCompletedItems: Collection<TicketItem>
@@ -2207,12 +2595,17 @@ class IntraRepository(
             photos: List<PendingPhoto> = emptyList(),
             geoSnapshot: GeoAddressSnapshot? = null,
             equipmentScan: EquipmentScanResult? = null,
+            noAccess: Boolean = false,
             deferredRecordedAtText: String? = null
         ): String {
             val sections = mutableListOf<String>()
             val cleanUser = userComment.trim()
             if (cleanUser.isNotEmpty()) {
                 sections += cleanUser
+            }
+
+            if (noAccess && !cleanUser.contains("нет доступа", ignoreCase = true)) {
+                sections += "Примечание: Нет доступа к оборудованию (тест-лист и счётчик не приложены)"
             }
 
             val cleanCounter = counterValue.trim()

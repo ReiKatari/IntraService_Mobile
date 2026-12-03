@@ -1,10 +1,10 @@
-const CACHE_NAME = 'intra-pwa-2.4.1';
+const CACHE_NAME = 'intra-pwa-2.5.0';
 
 const PRECACHE_URLS = [
   './',
   './index.html',
-  './manifest.webmanifest?v=2.4.1',
-  './css/app.css?v=2.4.1',
+  './manifest.webmanifest?v=2.5.0',
+  './css/app.css?v=2.5.0',
   './js/constants.js',
   './js/icons.js',
   './js/formatters.js',
@@ -13,7 +13,7 @@ const PRECACHE_URLS = [
   './js/geo.js',
   './js/api.js',
   './js/cameraAndScan.js',
-  './js/app.js?v=2.4.1',
+  './js/app.js?v=2.5.0',
   './icons/apple-touch-icon-180.png',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -111,6 +111,30 @@ self.addEventListener('fetch', (event) => {
         return cached;
       }
       return networkPromise.then((resp) => resp || caches.match('./index.html', { ignoreSearch: true }));
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification?.close();
+  const taskId = Number(event.notification?.data?.taskId || 0);
+  const targetUrl = taskId > 0 ? `./?openTask=${encodeURIComponent(String(taskId))}` : './';
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      for (const client of clientList) {
+        if ('focus' in client) {
+          client.focus();
+          if (taskId > 0) {
+            client.postMessage({ type: 'OPEN_TASK', taskId });
+          }
+          return;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
     })
   );
 });

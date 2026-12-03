@@ -8,6 +8,7 @@ enum TicketTab: String {
 struct TaskListView: View {
     @ObservedObject var repository: IntraRepository
     @ObservedObject var locationService: LocationService
+    @ObservedObject private var notificationManager = NotificationManager.shared
 
     @State private var selectedTab: TicketTab = .withoutRepaired
     @State private var searchQuery: String = ""
@@ -21,6 +22,22 @@ struct TaskListView: View {
 
     private var filteredTickets: (totalOpen: Int, totalDone: Int, visible: [TicketItem]) {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        func matches(_ t: TicketItem) -> Bool {
+            q.isEmpty ||
+                String(t.id).contains(q) ||
+                t.name.lowercased().contains(q) ||
+                t.serviceName.lowercased().contains(q) ||
+                t.categories.lowercased().contains(q) ||
+                t.creatorName.lowercased().contains(q) ||
+                t.statusName.lowercased().contains(q) ||
+                t.descriptionPreview.lowercased().contains(q)
+        }
+
+        if repository.selectedFilter != .all {
+            let list = repository.filteredListTickets.filter(matches)
+            return (list.count, 0, list)
+        }
+
         var openCount = 0
         var doneCount = 0
         var openList: [TicketItem] = []
@@ -28,14 +45,7 @@ struct TaskListView: View {
 
         for t in repository.tickets {
             if t.hasHadRepairedStatus { doneCount += 1 } else { openCount += 1 }
-            let matches = q.isEmpty ||
-                String(t.id).contains(q) ||
-                t.name.lowercased().contains(q) ||
-                t.serviceName.lowercased().contains(q) ||
-                t.creatorName.lowercased().contains(q) ||
-                t.statusName.lowercased().contains(q) ||
-                t.descriptionPreview.lowercased().contains(q)
-            if matches {
+            if matches(t) {
                 if t.hasHadRepairedStatus { doneList.append(t) } else { openList.append(t) }
             }
         }
@@ -73,8 +83,18 @@ struct TaskListView: View {
                 Button("Отмена", role: .cancel) {}
             }
             .task {
+                if let deepLinkId = notificationManager.pendingOpenTaskId {
+                    selectedTaskId = deepLinkId
+                    notificationManager.pendingOpenTaskId = nil
+                }
                 if repository.tickets.isEmpty || repository.lastUpdatedTime.isEmpty {
                     await reloadAsync()
+                }
+            }
+            .onChange(of: notificationManager.pendingOpenTaskId) { newId in
+                if let newId {
+                    selectedTaskId = newId
+                    notificationManager.pendingOpenTaskId = nil
                 }
             }
             .onReceive(autoRefreshTimer) { _ in
@@ -162,13 +182,23 @@ struct TaskListView: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
 
-            HStack(spacing: 8) {
-                tabButton(title: "В работе", count: stats.totalOpen, tab: .withoutRepaired, activeColor: IntraColors.brandPrimary)
-                tabButton(title: "Выполнено", count: stats.totalDone, tab: .hadRepaired, activeColor: IntraColors.emeraldSuccess)
+            if repository.selectedFilter == .all {
+                HStack(spacing: 8) {
+                    tabButton(title: "В работе", count: stats.totalOpen, tab: .withoutRepaired, activeColor: IntraColors.brandPrimary)
+                    tabButton(title: "Выполнено", count: stats.totalDone, tab: .hadRepaired, activeColor: IntraColors.emeraldSuccess)
+                }
+                .padding(4)
+                .background(IntraColors.backgroundIce)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
             }
-            .padding(4)
-            .background(IntraColors.backgroundIce)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(TicketFilter.allCases) { f in
+                        filterChipButton(f)
+                    }
+                }
+            }
 
             HStack {
                 Text("Автообновление: 1 мин")
@@ -181,6 +211,32 @@ struct TaskListView: View {
         .padding(12)
         .background(IntraColors.surfaceWhite)
         .overlay(Divider(), alignment: .bottom)
+    }
+
+    private func filterChipButton(_ filter: TicketFilter) -> some View {
+        let active = repository.selectedFilter == filter
+        return Button {
+            guard repository.selectedFilter != filter || !isLoading else { return }
+            repository.selectFilter(filter)
+            refresh()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: filter.iconName)
+                    .font(.caption2.weight(.semibold))
+                Text(filter.label)
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundColor(active ? .white : IntraColors.textSecondary)
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background(active ? IntraColors.brandPrimary : IntraColors.surfaceMuted)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .stroke(active ? IntraColors.brandPrimary : IntraColors.subtleBorder, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func tabButton(title: String, count: Int, tab: TicketTab, activeColor: Color) -> some View {
@@ -211,6 +267,32 @@ struct TaskListView: View {
 
         return ScrollView {
             LazyVStack(spacing: 10) {
+                if !notificationManager.isAuthorized {
+                    HStack(spacing: 8) {
+                        Image(systemName: "bell.slash.fill")
+                            .font(.subheadline)
+                            .foregroundColor(IntraColors.warningAmber)
+                        Text("Уведомления о заявках и сроках отключены")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(IntraColors.textPrimary)
+                        Spacer()
+                        Button("Включить") {
+                            Task {
+                                await notificationManager.requestOrOpenSettings()
+                                if let uid = repository.currentSession?.userId, notificationManager.isAuthorized {
+                                    await notificationManager.processTicketsAndSchedule(userId: uid, tickets: repository.tickets)
+                                }
+                            }
+                        }
+                        .font(.caption.bold())
+                        .buttonStyle(.borderedProminent)
+                        .tint(IntraColors.warningAmber)
+                    }
+                    .padding(10)
+                    .background(IntraColors.warningTint)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+
                 if !repository.outboxEntries.isEmpty {
                     HStack {
                         Text("Ожидают отправки в Интру: \(repository.outboxEntries.count)")
@@ -350,7 +432,7 @@ struct TaskListView: View {
             await repository.syncPendingOutboxNow()
         }
         do {
-            try await repository.loadOpenTickets()
+            try await repository.loadFilteredTickets(repository.selectedFilter)
         } catch {
             errorMessage = error.localizedDescription
             showVpnHint = (error as? IntraApiError)?.isVpnBlocked == true

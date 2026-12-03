@@ -38,7 +38,9 @@ interface IntraApiService {
     @GET("api/task")
     suspend fun getTasks(
         @Query("ExecutorIds") executorIds: String? = null,
+        @Query("ObserverIds") observerIds: String? = null,
         @Query("StatusIds") statusIds: String? = null,
+        @Query("archive") archive: Boolean? = null,
         @Query("include") include: String = "status,priority,service",
         @Query("sort") sort: String = "Changed desc",
         @Query("pagesize") pageSize: Int = 200,

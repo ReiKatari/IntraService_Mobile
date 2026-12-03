@@ -11,7 +11,9 @@ const LS_KEYS = {
   REPAIRED_HISTORY_PREFIX: 'intra_pwa_repaired_history_user_',
   AVR_CROP_ROI_TEMPLATE: 'intra_pwa_avr_crop_roi_template',
   STATUS_CATALOG: 'intra_pwa_status_catalog',
-  REPAIRED_STATUS_HINT: 'intra_pwa_repaired_status_hint'
+  REPAIRED_STATUS_HINT: 'intra_pwa_repaired_status_hint',
+  NOTIF_SEEN_PREFIX: 'intra_pwa_notif_seen_user_',
+  NOTIF_DEADLINE_PREFIX: 'intra_pwa_notif_deadline_user_'
 };
 
 const DB_NAME = 'intra_pwa_db';
@@ -158,6 +160,38 @@ export const StorageService = {
 
   saveLastGoodGeo(snapshot) {
     if (snapshot) writeJson(LS_KEYS.LAST_GEO, snapshot);
+  },
+
+  loadNotifSeenIds(userId) {
+    if (!userId) return { seeded: false, ids: [] };
+    const data = readJson(`${LS_KEYS.NOTIF_SEEN_PREFIX}${userId}`, null);
+    if (!data || typeof data !== 'object') return { seeded: false, ids: [] };
+    return {
+      seeded: Boolean(data.seeded),
+      ids: Array.isArray(data.ids) ? data.ids.map(Number).filter(Number.isFinite) : []
+    };
+  },
+
+  saveNotifSeenIds(userId, ids, seeded = true) {
+    if (!userId) return;
+    writeJson(`${LS_KEYS.NOTIF_SEEN_PREFIX}${userId}`, {
+      seeded: Boolean(seeded),
+      ids: Array.from(new Set((ids || []).map(Number).filter(Number.isFinite))).slice(-500)
+    });
+  },
+
+  loadAlertedDeadlines(userId) {
+    if (!userId) return [];
+    const arr = readJson(`${LS_KEYS.NOTIF_DEADLINE_PREFIX}${userId}`, []);
+    return Array.isArray(arr) ? arr.map(String) : [];
+  },
+
+  saveAlertedDeadlines(userId, keys) {
+    if (!userId) return;
+    writeJson(
+      `${LS_KEYS.NOTIF_DEADLINE_PREFIX}${userId}`,
+      Array.from(new Set((keys || []).map(String))).slice(-300)
+    );
   },
 
   loadGeoCache() {

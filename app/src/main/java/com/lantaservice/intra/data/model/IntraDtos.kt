@@ -136,6 +136,9 @@ data class TaskSummaryDto(
     @SerialName("CreatorMobilePhone") val creatorMobilePhone: String? = null,
     @SerialName("ExecutorIds") val executorIds: String? = null,
     @SerialName("Executors") val executors: String? = null,
+    @SerialName("ObserverIds") val observerIds: String? = null,
+    @SerialName("Observers") val observers: String? = null,
+    @SerialName("TypeName") val typeName: String? = null,
     @SerialName("FileIds") val fileIds: String? = null,
     @SerialName("FileNames") val fileNames: String? = null,
     @SerialName("Files") val files: String? = null,
@@ -240,6 +243,14 @@ data class TaskAttachment(
 )
 
 @Immutable
+enum class TicketFilter(val label: String) {
+    ALL("Все"),
+    REQUIRES_DOCUMENT("Требуется документ"),
+    OBSERVER("В наблюдателях"),
+    CLOSED("Закрытые")
+}
+
+@Immutable
 @Serializable
 data class TicketItem(
     val id: Int,
@@ -260,7 +271,13 @@ data class TicketItem(
     val hasHadRepairedStatus: Boolean,
     val isLifetimeChecked: Boolean,
     val executors: String = "",
-    val creatorPhone: String? = null
+    val creatorPhone: String? = null,
+    val deadlineRaw: String? = null,
+    val categories: String = "",
+    val typeName: String = "",
+    val isClosed: Boolean = false,
+    val hasAvrAttached: Boolean = false,
+    val isObserverTicket: Boolean = false
 )
 
 @Immutable
@@ -304,7 +321,10 @@ data class TicketDetail(
     val attachments: List<TaskAttachment>,
     val history: List<TicketLifetimeEvent>,
     val addressText: String = "",
-    val availableTransitions: List<TaskStatusSimpleViewDto> = emptyList()
+    val availableTransitions: List<TaskStatusSimpleViewDto> = emptyList(),
+    val categories: String = "",
+    val typeName: String = "",
+    val isCartridgeCategory: Boolean = false
 )
 
 @Immutable

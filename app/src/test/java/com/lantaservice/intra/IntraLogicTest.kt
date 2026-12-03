@@ -2323,4 +2323,126 @@ class IntraLogicTest {
         val genericErr = javax.net.ssl.SSLException("unexpected failure")
         assertEquals("Ошибка защищенного соединения (TLS/SSL) с сервером", IntraRepository.formatSslExceptionMessage(genericErr))
     }
+
+    @Test
+    fun cartridgeCategoryAndNoAccessAllowSavingWithAvrOnly() {
+        assertTrue(TaskSaveValidator.isCartridgeCategory("Картриджи"))
+        assertTrue(TaskSaveValidator.isCartridgeCategory("Замена картриджей"))
+        assertTrue(TaskSaveValidator.isCartridgeCategory(null, serviceName = "Доставка картриджа", typeName = null))
+        assertFalse(TaskSaveValidator.isCartridgeCategory("Ремонт МФУ", serviceName = "Аутсорсинг печати", typeName = "Инцидент"))
+
+        val avrPhoto = PendingPhoto(
+            id = "p1",
+            file = File("dummy_avr.jpg"),
+            nameWithoutExt = "AVR_1",
+            sizeBytes = 1024L,
+            documentType = PhotoDocumentType.AVR
+        )
+
+        // Normal ticket without Test-List and Counter is NOT ready
+        val normalBlocked = TaskSaveValidator.evaluate(
+            pendingPhotos = listOf(avrPhoto),
+            existingAttachments = emptyList(),
+            counterValue = "",
+            hasChanges = true,
+            skipTestListAndCounter = false
+        )
+        assertFalse(normalBlocked.isReadyToSave)
+        assertEquals(listOf("Тест-лист", "Счётчик копий"), normalBlocked.missingItems())
+
+        // Cartridge or "Нет доступа" ticket IS ready with AVR only
+        val skippedReady = TaskSaveValidator.evaluate(
+            pendingPhotos = listOf(avrPhoto),
+            existingAttachments = emptyList(),
+            counterValue = "",
+            hasChanges = true,
+            skipTestListAndCounter = true
+        )
+        assertTrue(skippedReady.isReadyToSave)
+        assertTrue(skippedReady.missingItems().isEmpty())
+
+        // AVR itself MUST still remain mandatory even when skipTestListAndCounter = true
+        val skippedWithoutAvr = TaskSaveValidator.evaluate(
+            pendingPhotos = emptyList(),
+            existingAttachments = emptyList(),
+            counterValue = "",
+            hasChanges = true,
+            skipTestListAndCounter = true
+        )
+        assertFalse(skippedWithoutAvr.isReadyToSave)
+        assertEquals(listOf("АВР"), skippedWithoutAvr.missingItems())
+    }
+
+    @Test
+    fun submissionCommentIncludesNoAccessNoteWhenEnabled() {
+        val comment = IntraRepository.buildSubmissionComment(
+            userComment = "Забрал акт у секретаря",
+            counterValue = "",
+            photos = emptyList(),
+            noAccess = true
+        )
+        assertTrue(comment.contains("Забрал акт у секретаря"))
+        assertTrue(comment.contains("Примечание: Нет доступа к оборудованию (тест-лист и счётчик не приложены)"))
+    }
+
+    @Test
+    fun deadlineDetectorSupportsIsoDeadlineRawAndSkipsClosedOrObserver() {
+        val now = LocalDateTime.of(2026, 12, 3, 15, 0)
+        fun mk(id: Int, raw: String?, text: String = "", closed: Boolean = false, observer: Boolean = false) = TicketItem(
+            id = id,
+            name = "Заявка $id",
+            descriptionPreview = "",
+            statusId = 12,
+            statusName = "Направлен СИ",
+            priorityId = 2,
+            priorityName = "Высокий",
+            serviceName = "Сервис",
+            creatorName = "Заявитель",
+            createdText = "",
+            changedText = "",
+            changedRaw = "",
+            deadlineText = text,
+            isOverdue = false,
+            attachmentCount = 0,
+            hasHadRepairedStatus = false,
+            isLifetimeChecked = true,
+            deadlineRaw = raw,
+            isClosed = closed,
+            isObserverTicket = observer
+        )
+        val urgentIso = mk(201, raw = "2026-12-03T15:45:00", text = "03.12.2026 15:45")
+        val urgentZeroMin = mk(202, raw = "2026-12-03T15:00:30", text = "03.12.2026 15:00")
+        val tooFar = mk(203, raw = "2026-12-03T16:30:00", text = "03.12.2026 16:30")
+        val closed = mk(204, raw = "2026-12-03T15:20:00", text = "03.12.2026 15:20", closed = true)
+        val observer = mk(205, raw = "2026-12-03T15:20:00", text = "03.12.2026 15:20", observer = true)
+
+        val urgent = DeadlineUrgencyDetector.findUrgentDeadlines(
+            tickets = listOf(urgentIso, urgentZeroMin, tooFar, closed, observer),
+            now = now,
+            alreadyAlertedKeys = emptySet(),
+            thresholdMinutes = 60L
+        )
+        assertEquals(listOf(201, 202), urgent.map { it.first.id })
+
+        val newOnly = DeadlineUrgencyDetector.findNewTickets(
+            previousSeenIds = setOf(201),
+            currentTickets = listOf(urgentIso, tooFar, closed, observer)
+        )
+        assertEquals(listOf(203), newOnly.map { it.id })
+    }
+
+    @Test
+    fun filterStatusHelpersIdentifyDocumentAndClosedStatuses() {
+        val statuses = listOf(
+            TaskStatusDto(id = 11, name = "Доведена до СП"),
+            TaskStatusDto(id = 12, name = "Направлен СИ"),
+            TaskStatusDto(id = 18, name = "Требуется документ"),
+            TaskStatusDto(id = 25, name = "Починил", isFixed = true),
+            TaskStatusDto(id = 40, name = "Закрыта", isFinal = true),
+            TaskStatusDto(id = 41, name = "Отменена", isFinal = false)
+        )
+        assertEquals(setOf(18), IntraRepository.findDocumentRequiredStatusIds(statuses))
+        assertEquals(setOf(40, 41), IntraRepository.findClosedStatusIds(statuses))
+        assertTrue(IntraRepository.isDirectRepairedEligibleStatus("Требуется документ"))
+    }
 }

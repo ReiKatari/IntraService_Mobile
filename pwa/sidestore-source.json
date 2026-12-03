@@ -21,6 +21,15 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "2.5.0",
+          "buildVersion": "30",
+          "date": "2026-12-03",
+          "localizedDescription": "IntraService Mobile 2.5.0: уведомления о новых заявках и за 1 час до просрока с запросом при первом запуске, компактные фильтры («Все», «Требуется документ», «В наблюдателях», «Закрытые»), исправление закрытия заявок по картриджам без тест-листа и счётчика и чекбокс «Нет доступа».",
+          "downloadURL": "https://github.com/ReiKatari/IntraService_Mobile/releases/download/v2.5.0/IntraService-Mobile-iOS-2.5.0.ipa",
+          "size": 2709122,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "2.4.1",
           "buildVersion": "28",
           "date": "2026-12-02",

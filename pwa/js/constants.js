@@ -1,7 +1,7 @@
 export const FIXED_BASE_URL = 'https://intra.lantaservice.com';
 export const SERVER_HOST_DISPLAY = 'intra.lantaservice.com';
-export const APP_VERSION = '2.4.1';
-export const APP_BUILD = 28;
+export const APP_VERSION = '2.5.0';
+export const APP_BUILD = 30;
 
 export const ALLOWED_LIST_STATUS_NAMES = [
   'доведена до сп',
@@ -14,7 +14,9 @@ export const DIRECT_REPAIRED_ELIGIBLE_STATUS_NAMES = [
   'доведена до сп',
   'направлен си',
   'в работе',
-  'эскалация исполнителю'
+  'эскалация исполнителю',
+  'требуется документ',
+  'требуются документы'
 ];
 
 export const REPAIRED_STATUS_NAME = 'Починил';

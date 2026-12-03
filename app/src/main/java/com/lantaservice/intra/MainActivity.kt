@@ -11,8 +11,10 @@ import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
@@ -81,11 +83,71 @@ class MainActivity : ComponentActivity() {
                 var pendingManualRetry by remember { mutableStateOf(false) }
                 var shouldShowBeforeRetry by remember { mutableStateOf(false) }
                 var notificationPermissionRequested by rememberSaveable { mutableStateOf(false) }
+                var notificationsEnabled by remember {
+                    mutableStateOf(TicketNotificationHelper.canPostNotifications(this))
+                }
                 val authState by repository.authState.collectAsStateWithLifecycle()
 
                 val notificationLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
-                ) { }
+                ) { granted ->
+                    val enabledNow = TicketNotificationHelper.canPostNotifications(this)
+                    notificationsEnabled = enabledNow || granted
+                    if (enabledNow) {
+                        TicketNotificationHelper.ensureChannel(this)
+                        repository.notifyForCurrentUserTicketsAsync()
+                    }
+                }
+
+                val openAppNotificationSettings: () -> Unit = {
+                    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        }
+                    } else {
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", packageName, null)
+                        )
+                    }
+                    runCatching { startActivity(intent) }.onFailure {
+                        runCatching {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", packageName, null)
+                                )
+                            )
+                        }
+                    }
+                }
+
+                val requestOrOpenNotificationSettings: () -> Unit = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            val canRationale = shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+                            if (!notificationPermissionRequested || canRationale) {
+                                notificationPermissionRequested = true
+                                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                Toast.makeText(
+                                    this,
+                                    "Включите уведомления для IntraService Mobile в настройках",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                openAppNotificationSettings()
+                            }
+                        } else {
+                            openAppNotificationSettings()
+                        }
+                    } else {
+                        openAppNotificationSettings()
+                    }
+                }
 
                 val locationLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -94,6 +156,12 @@ class MainActivity : ComponentActivity() {
                     val serviceNow = LocationPermissionHelper.isLocationServiceEnabled(this)
                     locationPermissionGranted = grantedNow
                     locationServiceEnabled = serviceNow
+                    val notifNow = TicketNotificationHelper.canPostNotifications(this)
+                    notificationsEnabled = notifNow
+                    if (notifNow) {
+                        TicketNotificationHelper.ensureChannel(this)
+                        repository.notifyForCurrentUserTicketsAsync()
+                    }
                     if (grantedNow && serviceNow) {
                         app.geoLocationEngine.warmBreadcrumbAsync()
                     }
@@ -111,28 +179,36 @@ class MainActivity : ComponentActivity() {
                     pendingManualRetry = false
                 }
 
-                // Request location permission and check GitHub releases silently at startup
+                // Request location AND notification permissions right at first launch
                 LaunchedEffect(Unit) {
-                    if (!LocationPermissionHelper.hasLocationPermission(this@MainActivity)) {
-                        locationLauncher.launch(LocationPermissionHelper.LOCATION_PERMISSIONS)
-                    } else if (LocationPermissionHelper.isLocationServiceEnabled(this@MainActivity)) {
-                        app.geoLocationEngine.warmBreadcrumbAsync()
-                    }
-                }
-
-                LaunchedEffect(authState) {
-                    if (authState is AuthState.Authenticated) {
-                        TicketSyncWorker.schedulePeriodic(this@MainActivity)
-                        if (!notificationPermissionRequested &&
-                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    TicketNotificationHelper.ensureChannel(this@MainActivity)
+                    val startupPerms = buildList {
+                        if (!LocationPermissionHelper.hasLocationPermission(this@MainActivity)) {
+                            addAll(LocationPermissionHelper.LOCATION_PERMISSIONS)
+                        } else if (LocationPermissionHelper.isLocationServiceEnabled(this@MainActivity)) {
+                            app.geoLocationEngine.warmBreadcrumbAsync()
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !notificationPermissionRequested &&
                             ContextCompat.checkSelfPermission(
                                 this@MainActivity,
                                 Manifest.permission.POST_NOTIFICATIONS
                             ) != PackageManager.PERMISSION_GRANTED
                         ) {
                             notificationPermissionRequested = true
-                            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            add(Manifest.permission.POST_NOTIFICATIONS)
                         }
+                    }
+                    if (startupPerms.isNotEmpty()) {
+                        locationLauncher.launch(startupPerms.toTypedArray())
+                    }
+                }
+
+                LaunchedEffect(authState) {
+                    if (authState is AuthState.Authenticated) {
+                        TicketNotificationHelper.ensureChannel(this@MainActivity)
+                        TicketSyncWorker.schedulePeriodic(this@MainActivity)
+                        notificationsEnabled = TicketNotificationHelper.canPostNotifications(this@MainActivity)
                     }
                 }
 
@@ -155,6 +231,13 @@ class MainActivity : ComponentActivity() {
                             locationServiceEnabled = svcEnabled
                             if (hasLoc && svcEnabled) {
                                 app.geoLocationEngine.warmBreadcrumbAsync()
+                            }
+                            val notifNow = TicketNotificationHelper.canPostNotifications(this@MainActivity)
+                            val wasDisabled = !notificationsEnabled
+                            notificationsEnabled = notifNow
+                            if (notifNow && wasDisabled) {
+                                TicketNotificationHelper.ensureChannel(this@MainActivity)
+                                repository.notifyForCurrentUserTicketsAsync()
                             }
                             appUpdateManager.resumePendingInstallIfPermitted()
                             appUpdateManager.triggerCheckForUpdateAsync(force = false)
@@ -230,8 +313,10 @@ class MainActivity : ComponentActivity() {
                     appUpdateManager = appUpdateManager,
                     locationPermissionGranted = locationPermissionGranted,
                     locationServiceEnabled = locationServiceEnabled,
+                    notificationsEnabled = notificationsEnabled,
                     pendingOpenTaskId = pendingOpenTaskIdState.value,
                     onConsumePendingOpenTaskId = { pendingOpenTaskIdState.value = null },
+                    onEnableNotifications = requestOrOpenNotificationSettings,
                     onRequestLocationAgain = {
                         shouldShowBeforeRetry = LocationPermissionHelper.shouldShowRationale(this)
                         pendingManualRetry = true

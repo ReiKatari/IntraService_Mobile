@@ -71,8 +71,10 @@ fun IntraAppRoot(
     appUpdateManager: AppUpdateManager,
     locationPermissionGranted: Boolean,
     locationServiceEnabled: Boolean,
+    notificationsEnabled: Boolean = true,
     pendingOpenTaskId: Int? = null,
     onConsumePendingOpenTaskId: () -> Unit = {},
+    onEnableNotifications: () -> Unit = {},
     onRequestLocationAgain: () -> Unit,
     onOpenLocationSettings: () -> Unit,
     onExitApp: () -> Unit
@@ -251,6 +253,8 @@ fun IntraAppRoot(
                                 viewModel = taskListViewModel,
                                 hasAvailableUpdate = updateState !is UpdateUiState.Idle,
                                 updateState = updateState,
+                                notificationsEnabled = notificationsEnabled,
+                                onEnableNotifications = onEnableNotifications,
                                 onOpenUpdateDialog = appUpdateManager::reopenDialog,
                                 onCheckUpdate = {
                                     appUpdateManager.triggerCheckForUpdateAsync(

@@ -1,5 +1,7 @@
 import { APP_VERSION, FIXED_BASE_URL, REPAIRED_STATUS_KEYWORD, REPAIRED_STATUS_NAME } from './constants.js';
 import {
+  PhotoDocumentTypeLock,
+  TaskSaveValidator,
   buildDeferredPhotoName,
   buildOnlinePhotoName,
   buildSubmissionComment,
@@ -9,6 +11,8 @@ import {
   extractRawTaskAddress,
   extractTicketAddress,
   findBestRepairedTarget,
+  findClosedStatusIds,
+  findDocumentRequiredStatusIds,
   formatApiDateTime,
   formatLocalDateTime,
   isAllowedListStatusName,
@@ -17,6 +21,7 @@ import {
   isVpnBlockedHttpStatus,
   mergeActiveWithAppCompletedRepaired,
   mergeStatusMaps,
+  normalizeStatusName,
   parseAttachments,
   parseLifetimeEvent,
   parsePaginator,
@@ -293,21 +298,26 @@ export class IntraRepository {
     return StorageService.loadRepairedStatusHint();
   }
 
-  async loadOpenTickets() {
-    if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
-    const statuses = await this._ensureStatuses();
-    const targetIds = statuses
-      .filter((s) => isAllowedListStatusName(s.Name))
-      .map((s) => s.Id);
+  async _fetchTasksPaged({ executorId = null, observerId = null, statusIds = [], archive = null, maxPages = 8 }) {
+    const params = [];
+    if (executorId != null) params.push(`ExecutorIds=${encodeURIComponent(String(executorId))}`);
+    if (observerId != null) params.push(`ObserverIds=${encodeURIComponent(String(observerId))}`);
+    if (Array.isArray(statusIds) && statusIds.length > 0) {
+      params.push(`StatusIds=${encodeURIComponent(statusIds.join(','))}`);
+    }
+    if (archive === true || archive === false) {
+      params.push(`archive=${archive ? 'true' : 'false'}`);
+    }
+    params.push('include=status,priority,service');
+    params.push(`sort=${encodeURIComponent('Changed desc')}`);
+    params.push('pagesize=200');
+    const baseQuery = params.join('&');
 
-    const statusParam = targetIds.length > 0 ? `&StatusIds=${encodeURIComponent(targetIds.join(','))}` : '';
     const allTasks = [];
     let page = 1;
     let totalPages = 1;
-
     do {
-      const path = `api/task?ExecutorIds=${this.session.userId}${statusParam}&include=status,priority,service&sort=${encodeURIComponent('Changed desc')}&pagesize=200&page=${page}`;
-      const resp = await this._request(path);
+      const resp = await this._request(`api/task?${baseQuery}&page=${page}`);
       if (!resp.ok) {
         throw new IntraApiError(`Не удалось загрузить заявки (HTTP ${resp.status})`, { status: resp.status });
       }
@@ -318,13 +328,21 @@ export class IntraRepository {
       const list = Array.isArray(data.Tasks) ? data.Tasks : [];
       allTasks.push(...list);
       const paginator = parsePaginator(data.Paginator);
-      totalPages = Math.min(8, Math.max(1, Number(paginator?.PageCount || 1)));
+      totalPages = Math.min(maxPages, Math.max(1, Number(paginator?.PageCount || 1)));
       page += 1;
     } while (page <= totalPages);
+    return allTasks;
+  }
 
+  _buildItemsFromTasks(allTasks, {
+    applyAllowedStatusFilter = true,
+    includeClosed = false,
+    isClosedFlag = false,
+    isObserverFlag = false
+  } = {}) {
     const statusById = this.statusesById;
     const allStatuses = this._allStatusesList();
-    const activeItems = [];
+    const items = [];
     const seenIds = new Set();
 
     const historyMap = StorageService.loadRepairedHistoryMap(this.session.userId);
@@ -339,17 +357,22 @@ export class IntraRepository {
       seenIds.add(t.Id);
       const stObj = t.StatusId != null ? statusById.get(t.StatusId) : null;
       const stName = String(t.StatusName || stObj?.Name || '').trim();
-      if (!isAllowedListStatusName(stName)) continue;
-      if (t.StatusIsFinal || stObj?.IsFinal || (t.Closed && String(t.Closed).trim())) continue;
+      const isFinal = Boolean(t.StatusIsFinal || stObj?.IsFinal);
+      const hasClosedDate = Boolean(t.Closed && String(t.Closed).trim());
+      if (!includeClosed && (isFinal || hasClosedDate)) continue;
+      if (applyAllowedStatusFilter && !isAllowedListStatusName(stName)) continue;
 
       const attachments = parseAttachments(t);
+      const hasAvrAttached = attachments.some(
+        (a) => PhotoDocumentTypeLock.detectTypeFromFileName(a.name) === 'AVR'
+      );
       const rawDesc = stripHtmlToText(t.Description || '');
       const preview = rawDesc.length > 140 ? `${rawDesc.slice(0, 140)}...` : rawDesc;
       const isCurRep = stName.toLowerCase().includes(REPAIRED_STATUS_KEYWORD) || repairedIds.has(t.StatusId);
       const cacheKey = `${t.Id}|${String(t.Changed || '')}`;
       const cachedHad = historyMap[cacheKey] === true;
 
-      activeItems.push({
+      items.push({
         id: t.Id,
         name: String(t.Name || `Заявка #${t.Id}`).trim(),
         descriptionPreview: preview,
@@ -359,6 +382,8 @@ export class IntraRepository {
         priorityId: t.PriorityId ?? null,
         priorityName: String(t.PriorityName || '').trim(),
         serviceName: String(t.ServiceName || '').trim(),
+        categories: String(t.Categories || '').trim(),
+        typeName: String(t.TypeName || '').trim(),
         creatorName: String(t.Creator || '').trim(),
         creatorPhone: t.CreatorMobilePhone || t.CreatorPhone || null,
         executors: String(t.Executors || '').trim(),
@@ -366,16 +391,106 @@ export class IntraRepository {
         changedText: formatApiDateTime(t.Changed),
         changedRaw: String(t.Changed || ''),
         deadlineText: formatApiDateTime(t.Deadline),
+        deadlineRaw: String(t.Deadline || ''),
         isOverdue: Boolean(t.ResolutionOverdue) || isOverdueDate(t.Deadline),
         attachmentCount: attachments.length,
+        hasAvrAttached,
+        isClosed: Boolean(isClosedFlag || isFinal || hasClosedDate),
+        isObserverTicket: Boolean(isObserverFlag),
         hasHadRepairedStatus: Boolean(isCurRep || cachedHad),
         isLifetimeChecked: Boolean(isCurRep || (cacheKey in historyMap))
       });
     }
+    return items;
+  }
+
+  async loadOpenTickets() {
+    if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
+    const statuses = await this._ensureStatuses();
+    const targetIds = statuses
+      .filter((s) => isAllowedListStatusName(s.Name))
+      .map((s) => s.Id);
+
+    const allTasks = await this._fetchTasksPaged({
+      executorId: this.session.userId,
+      statusIds: targetIds,
+      maxPages: 8
+    });
+
+    const activeItems = this._buildItemsFromTasks(allTasks, {
+      applyAllowedStatusFilter: true,
+      includeClosed: false
+    });
 
     StorageService.saveTicketCache(this.session.userId, activeItems);
     const completed = StorageService.loadAppCompletedRepaired(this.session.userId);
     return mergeActiveWithAppCompletedRepaired(activeItems, completed);
+  }
+
+  async loadFilteredTickets(filter = 'ALL') {
+    if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
+    if (filter === 'ALL') {
+      return this.loadOpenTickets();
+    }
+    const statuses = await this._ensureStatuses();
+
+    if (filter === 'REQUIRES_DOCUMENT') {
+      const docIds = findDocumentRequiredStatusIds(statuses);
+      if (docIds.length > 0) {
+        const tasks = await this._fetchTasksPaged({
+          executorId: this.session.userId,
+          statusIds: docIds,
+          maxPages: 5
+        });
+        return this._buildItemsFromTasks(tasks, {
+          applyAllowedStatusFilter: false,
+          includeClosed: false
+        });
+      }
+      const open = await this.loadOpenTickets();
+      return open.filter((it) => !it.hasAvrAttached && !it.hasHadRepairedStatus && !it.isClosed);
+    }
+
+    if (filter === 'OBSERVER') {
+      const tasks = await this._fetchTasksPaged({
+        observerId: this.session.userId,
+        maxPages: 5
+      });
+      return this._buildItemsFromTasks(tasks, {
+        applyAllowedStatusFilter: false,
+        includeClosed: false,
+        isObserverFlag: true
+      });
+    }
+
+    if (filter === 'CLOSED') {
+      const closedIds = findClosedStatusIds(statuses);
+      const [archTasks, liveTasks] = await Promise.all([
+        this._fetchTasksPaged({
+          executorId: this.session.userId,
+          statusIds: closedIds,
+          archive: true,
+          maxPages: 3
+        }).catch(() => []),
+        this._fetchTasksPaged({
+          executorId: this.session.userId,
+          statusIds: closedIds,
+          archive: false,
+          maxPages: 3
+        }).catch(() => [])
+      ]);
+      const built = this._buildItemsFromTasks([...archTasks, ...liveTasks], {
+        applyAllowedStatusFilter: false,
+        includeClosed: true,
+        isClosedFlag: true
+      });
+      return built.filter((t) => {
+        const k = normalizeStatusName(t.statusName);
+        return t.isClosed || k.includes('закрыт') || k.includes('отменен') || k.includes('отменён');
+      });
+    }
+
+    return this.loadOpenTickets();
   }
 
   async resolveRepairedHistoryForTickets(items) {
@@ -472,7 +587,14 @@ export class IntraRepository {
       attachments: [],
       history: [],
       addressText: extractTicketAddress('', desc, item.name || ''),
-      availableTransitions: []
+      availableTransitions: [],
+      categories: item.categories || '',
+      typeName: item.typeName || '',
+      isCartridgeCategory: TaskSaveValidator.isCartridgeCategory(
+        item.categories || '',
+        item.serviceName || '',
+        item.typeName || ''
+      )
     };
   }
 
@@ -565,6 +687,10 @@ export class IntraRepository {
       this.session.displayName ||
       '';
 
+    const resolvedCategories = String(taskObj.Categories || '').trim() || cachedTicket?.categories || '';
+    const resolvedTypeName = String(taskObj.TypeName || '').trim() || cachedTicket?.typeName || '';
+    const resolvedServiceName = String(taskObj.ServiceName || '').trim();
+
     const detail = {
       id: taskObj.Id || taskId,
       name: String(taskObj.Name || `Заявка #${taskId}`).trim(),
@@ -572,7 +698,14 @@ export class IntraRepository {
       statusId: taskObj.StatusId ?? null,
       statusName,
       priorityName: String(taskObj.PriorityName || '').trim(),
-      serviceName: String(taskObj.ServiceName || '').trim(),
+      serviceName: resolvedServiceName,
+      categories: resolvedCategories,
+      typeName: resolvedTypeName,
+      isCartridgeCategory: TaskSaveValidator.isCartridgeCategory(
+        resolvedCategories,
+        resolvedServiceName,
+        resolvedTypeName
+      ),
       creatorName: String(taskObj.Creator || '').trim(),
       creatorPhone: taskObj.CreatorMobilePhone || taskObj.CreatorPhone || cachedTicket?.creatorPhone || null,
       executors: resolvedExecutors,
@@ -823,7 +956,8 @@ export class IntraRepository {
     serialNumber,
     serialMatchNote,
     pendingPhotos,
-    geoSnapshot
+    geoSnapshot,
+    noAccess = false
   }) {
     if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
 
@@ -839,7 +973,8 @@ export class IntraRepository {
       serialNumber,
       serialMatchNote,
       photoCounts: counts,
-      geo: geoSnapshot
+      geo: geoSnapshot,
+      noAccess: Boolean(noAccess)
     });
 
     const preparedPhotos = pendingPhotos.map((p, idx) => ({
@@ -884,6 +1019,7 @@ export class IntraRepository {
         counterValue: counterValue || '',
         serialNumber: serialNumber || '',
         serialMatchNote: serialMatchNote || '',
+        noAccess: Boolean(noAccess),
         photoCounts: counts,
         geoSnapshot: geoSnapshot || null,
         recordedAtEpochMs: nowEpoch,
@@ -927,6 +1063,7 @@ export class IntraRepository {
             serialMatchNote: entry.serialMatchNote,
             photoCounts: entry.photoCounts,
             geo,
+            noAccess: Boolean(entry.noAccess),
             deferredRecordedAtText: entry.recordedAtText
           });
           await this._uploadFilesAndPutTask({

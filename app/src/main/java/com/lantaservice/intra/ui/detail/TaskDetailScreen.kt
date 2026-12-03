@@ -625,6 +625,8 @@ fun TaskDetailScreen(
                                 isRecognizingCounter = state.isRecognizingCounter,
                                 equipmentScan = state.equipmentScan,
                                 expectedSerial = expectedEquipment?.serialNumber.orEmpty(),
+                                noAccess = state.noAccess,
+                                onToggleNoAccess = { viewModel.setNoAccess(!state.noAccess) },
                                 isProcessingPhoto = state.isProcessingPhoto,
                                 isSaving = state.isSaving,
                                 onTakePhoto = {
@@ -1523,6 +1525,9 @@ private fun TicketInfoCard(
                     HorizontalDivider(color = IntraColors.SubtleBorder)
 
                     DetailMetaRow(label = "Сервис", value = detail.serviceName.ifBlank { "Не указан" })
+                    if (detail.categories.isNotBlank()) {
+                        DetailMetaRow(label = "Категория", value = detail.categories)
+                    }
                     DetailMetaRow(label = "Заявитель", value = detail.creatorName)
                     if (detail.addressText.isNotBlank()) {
                         Row(
@@ -1896,6 +1901,8 @@ private fun AttachmentsCard(
     isRecognizingCounter: Boolean,
     equipmentScan: EquipmentScanResult? = null,
     expectedSerial: String = "",
+    noAccess: Boolean = false,
+    onToggleNoAccess: () -> Unit = {},
     isProcessingPhoto: Boolean,
     isSaving: Boolean,
     onTakePhoto: () -> Unit,
@@ -1962,6 +1969,72 @@ private fun AttachmentsCard(
                 exit = shrinkVertically() + fadeOut()
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+
+            val skipTestListAndCounter = detail.isCartridgeCategory || noAccess
+            if (detail.isCartridgeCategory) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = IntraColors.EmeraldTint,
+                    border = BorderStroke(1.dp, IntraColors.EmeraldSuccess.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = IntraColors.EmeraldDeep,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Категория «Картриджи» - тест-лист и счётчик не обязательны",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = IntraColors.EmeraldDeep
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(enabled = !isSaving) { onToggleNoAccess() },
+                shape = RoundedCornerShape(12.dp),
+                color = if (noAccess) IntraColors.WarningTint else IntraColors.BackgroundIce,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (noAccess) IntraColors.WarningAmber.copy(alpha = 0.6f) else IntraColors.SubtleBorder
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = noAccess,
+                        onCheckedChange = if (isSaving) null else { _ -> onToggleNoAccess() }
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Нет доступа",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = IntraColors.TextPrimary
+                        )
+                        Text(
+                            text = "Тест-лист и счётчик не обязательны (остаётся только АВР)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = IntraColors.TextSecondary
+                        )
+                    }
+                }
+            }
 
             if (detail.canAttachFiles) {
                 Row(
@@ -2046,6 +2119,7 @@ private fun AttachmentsCard(
                     existingAttachments = catExisting,
                     nowEpochMs = nowEpochMs,
                     canAttachFiles = detail.canAttachFiles,
+                    isRequiredOverride = if (docType == PhotoDocumentType.TEST_LIST && skipTestListAndCounter) false else docType.isRequired,
                     isSaving = isSaving,
                     onQuickCapture = { onAddForCategory(docType) },
                     onChangePhotoType = onChangePhotoType,
@@ -2168,6 +2242,7 @@ private fun PhotoCategoryBlock(
     existingAttachments: List<TaskAttachment>,
     nowEpochMs: Long,
     canAttachFiles: Boolean,
+    isRequiredOverride: Boolean = docType.isRequired,
     isSaving: Boolean,
     onQuickCapture: () -> Unit,
     onChangePhotoType: (PendingPhoto) -> Unit,
@@ -2180,7 +2255,7 @@ private fun PhotoCategoryBlock(
     val hasAny = totalCount > 0
     val borderColor = when {
         hasAny -> IntraColors.EmeraldSuccess.copy(alpha = 0.45f)
-        docType.isRequired -> IntraColors.WarningAmber.copy(alpha = 0.50f)
+        isRequiredOverride -> IntraColors.WarningAmber.copy(alpha = 0.50f)
         else -> IntraColors.SubtleBorder
     }
 
@@ -2214,21 +2289,21 @@ private fun PhotoCategoryBlock(
                             shape = RoundedCornerShape(50),
                             color = when {
                                 hasAny -> IntraColors.EmeraldTint
-                                docType.isRequired -> IntraColors.WarningTint
+                                isRequiredOverride -> IntraColors.WarningTint
                                 else -> IntraColors.SurfaceWhite
                             }
                         ) {
                             Text(
                                 text = when {
                                     hasAny -> "Приложено: $totalCount"
-                                    docType.isRequired -> "Обязательно"
+                                    isRequiredOverride -> "Обязательно"
                                     else -> "Необязательно"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = when {
                                     hasAny -> IntraColors.EmeraldDeep
-                                    docType.isRequired -> IntraColors.WarningAmber
+                                    isRequiredOverride -> IntraColors.WarningAmber
                                     else -> IntraColors.TextSecondary
                                 },
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
@@ -3066,15 +3141,17 @@ private fun SaveStickyBottomBar(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     RequirementCheckPill(label = "АВР", satisfied = readiness.hasAvr)
-                    RequirementCheckPill(label = "Тест-лист", satisfied = readiness.hasTestList)
-                    RequirementCheckPill(
-                        label = if (readiness.hasValidCounter) {
-                            "Счётчик: ${AvrCounterParser.formatCounterDisplay(state.counterValue)}"
-                        } else {
-                            "Счётчик"
-                        },
-                        satisfied = readiness.hasValidCounter
-                    )
+                    if (!readiness.skipTestListAndCounter) {
+                        RequirementCheckPill(label = "Тест-лист", satisfied = readiness.hasTestList)
+                        RequirementCheckPill(
+                            label = if (readiness.hasValidCounter) {
+                                "Счётчик: ${AvrCounterParser.formatCounterDisplay(state.counterValue)}"
+                            } else {
+                                "Счётчик"
+                            },
+                            satisfied = readiness.hasValidCounter
+                        )
+                    }
                 }
             }
 

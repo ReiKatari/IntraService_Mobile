@@ -52,21 +52,44 @@ struct SaveReadiness {
     let hasTestList: Bool
     let hasValidCounter: Bool
     let hasChanges: Bool
+    let skipTestListAndCounter: Bool
+
+    init(
+        hasAvr: Bool,
+        hasTestList: Bool,
+        hasValidCounter: Bool,
+        hasChanges: Bool,
+        skipTestListAndCounter: Bool = false
+    ) {
+        self.hasAvr = hasAvr
+        self.hasTestList = hasTestList
+        self.hasValidCounter = hasValidCounter
+        self.hasChanges = hasChanges
+        self.skipTestListAndCounter = skipTestListAndCounter
+    }
 
     var isReadyToSave: Bool {
-        hasChanges && hasAvr && hasTestList && hasValidCounter
+        hasChanges && hasAvr && (skipTestListAndCounter || (hasTestList && hasValidCounter))
     }
 
     func missingItems() -> [String] {
         var missing: [String] = []
         if !hasAvr { missing.append("АВР") }
-        if !hasTestList { missing.append("Тест-лист") }
-        if !hasValidCounter { missing.append("Счётчик копий") }
+        if !skipTestListAndCounter {
+            if !hasTestList { missing.append("Тест-лист") }
+            if !hasValidCounter { missing.append("Счётчик копий") }
+        }
         return missing
     }
 }
 
 enum TaskSaveValidator {
+    static func isCartridgeCategory(categories: String?, serviceName: String?, typeName: String? = nil) -> Bool {
+        [categories, serviceName, typeName].contains {
+            ($0 ?? "").localizedCaseInsensitiveContains("картридж")
+        }
+    }
+
     static func normalizeCounterDigits(_ raw: String) -> String {
         String(raw.filter { $0.isNumber && $0.isASCII }.prefix(9))
     }
@@ -80,7 +103,8 @@ enum TaskSaveValidator {
         pendingPhotos: [PendingPhoto],
         existingAttachments: [TaskAttachment],
         counterValue: String,
-        hasChanges: Bool
+        hasChanges: Bool,
+        skipTestListAndCounter: Bool = false
     ) -> SaveReadiness {
         let hasPendingAvr = pendingPhotos.contains { $0.documentType == .avr }
         let hasServerAvr = existingAttachments.contains {
@@ -94,7 +118,8 @@ enum TaskSaveValidator {
             hasAvr: hasPendingAvr || hasServerAvr,
             hasTestList: hasPendingTest || hasServerTest,
             hasValidCounter: isValidCounter(counterValue),
-            hasChanges: hasChanges
+            hasChanges: hasChanges,
+            skipTestListAndCounter: skipTestListAndCounter
         )
     }
 }
@@ -263,20 +288,48 @@ enum IntraDomainLogic {
         return fmt.string(from: date)
     }
 
-    static func isOverdueDate(_ raw: String?, now: Date = Date()) -> Bool {
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
+    static func parseApiDate(_ raw: String?) -> Date? {
+        guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
+            return nil
+        }
         let iso1 = ISO8601DateFormatter()
         iso1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = iso1.date(from: raw) { return d < now }
+        if let d = iso1.date(from: clean) { return d }
         let iso2 = ISO8601DateFormatter()
-        if let d = iso2.date(from: raw) { return d < now }
+        iso2.formatOptions = [.withInternetDateTime]
+        if let d = iso2.date(from: clean) { return d }
+
         let fmt = DateFormatter()
         fmt.locale = Locale(identifier: "en_US_POSIX")
-        for pattern in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"] {
+        for pattern in ["yyyy-MM-dd'T'HH:mm:ss.SSS", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm", "dd.MM.yyyy HH:mm"] {
             fmt.dateFormat = pattern
-            if let d = fmt.date(from: raw) { return d < now }
+            if let d = fmt.date(from: clean) { return d }
         }
-        return false
+        for dateOnly in ["yyyy-MM-dd", "dd.MM.yyyy"] {
+            fmt.dateFormat = dateOnly
+            if let d = fmt.date(from: clean) {
+                return Calendar.current.date(bySettingHour: 23, minute: 59, second: 0, of: d) ?? d
+            }
+        }
+        return nil
+    }
+
+    static func isOverdueDate(_ raw: String?, now: Date = Date()) -> Bool {
+        guard let d = parseApiDate(raw) else { return false }
+        return d < now
+    }
+
+    static func findDocumentRequiredStatusIds(_ statuses: [TaskStatusDto]) -> [Int] {
+        statuses.filter {
+            normalizeStatusName($0.Name).contains("документ")
+        }.map(\.Id)
+    }
+
+    static func findClosedStatusIds(_ statuses: [TaskStatusDto]) -> [Int] {
+        statuses.filter {
+            let norm = normalizeStatusName($0.Name)
+            return $0.IsFinal == true || norm.contains("закрыт") || norm.contains("отмен")
+        }.map(\.Id)
     }
 
     static func extractFileTokensFromRaw(_ rawBody: String) -> String {
@@ -382,12 +435,16 @@ enum IntraDomainLogic {
         serialNumber: String,
         photoCounts: [PhotoDocumentType: Int],
         geo: GeoAddressSnapshot?,
-        deferredRecordedAtText: String? = nil
+        deferredRecordedAtText: String? = nil,
+        noAccess: Bool = false
     ) -> String? {
         var sections: [String] = []
         let trimmed = userComment.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             sections.append(trimmed)
+        }
+        if noAccess && !trimmed.contains("Нет доступа") {
+            sections.append("Примечание: Нет доступа к оборудованию (тест-лист и счётчик не приложены)")
         }
         let cleanCounter = TaskSaveValidator.normalizeCounterDigits(counterValue)
         if !cleanCounter.isEmpty && !trimmed.contains("Счётчик копий (АВР):") {
@@ -439,8 +496,12 @@ enum IntraDomainLogic {
                     statusId: t.statusId, statusName: t.statusName, priorityId: t.priorityId,
                     priorityName: t.priorityName, serviceName: t.serviceName, creatorName: t.creatorName,
                     createdText: t.createdText, changedText: t.changedText, changedRaw: t.changedRaw,
-                    deadlineText: t.deadlineText, isOverdue: t.isOverdue, attachmentCount: t.attachmentCount,
-                    hasHadRepairedStatus: true, isLifetimeChecked: true
+                    deadlineText: t.deadlineText, deadlineRaw: t.deadlineRaw,
+                    isOverdue: t.isOverdue, attachmentCount: t.attachmentCount,
+                    hasHadRepairedStatus: true, isLifetimeChecked: true,
+                    executors: t.executors, descriptionFull: t.descriptionFull, creatorPhone: t.creatorPhone,
+                    categories: t.categories, typeName: t.typeName,
+                    isClosed: t.isClosed, hasAvrAttached: t.hasAvrAttached, isObserverTicket: t.isObserverTicket
                 ))
             } else {
                 merged.append(t)
@@ -452,10 +513,55 @@ enum IntraDomainLogic {
                 statusId: t.statusId, statusName: t.statusName, priorityId: t.priorityId,
                 priorityName: t.priorityName, serviceName: t.serviceName, creatorName: t.creatorName,
                 createdText: t.createdText, changedText: t.changedText, changedRaw: t.changedRaw,
-                deadlineText: t.deadlineText, isOverdue: t.isOverdue, attachmentCount: t.attachmentCount,
-                hasHadRepairedStatus: true, isLifetimeChecked: true
+                deadlineText: t.deadlineText, deadlineRaw: t.deadlineRaw,
+                isOverdue: t.isOverdue, attachmentCount: t.attachmentCount,
+                hasHadRepairedStatus: true, isLifetimeChecked: true,
+                executors: t.executors, descriptionFull: t.descriptionFull, creatorPhone: t.creatorPhone,
+                categories: t.categories, typeName: t.typeName,
+                isClosed: t.isClosed, hasAvrAttached: t.hasAvrAttached, isObserverTicket: t.isObserverTicket
             ))
         }
         return merged
+    }
+}
+
+enum DeadlineUrgencyDetector {
+    static func parseDeadlineDate(ticket: TicketItem) -> Date? {
+        if let d = IntraDomainLogic.parseApiDate(ticket.deadlineRaw) {
+            return d
+        }
+        return IntraDomainLogic.parseApiDate(ticket.deadlineText)
+    }
+
+    static func deadlineAlertKey(_ ticket: TicketItem) -> String {
+        let dl = ticket.deadlineRaw.isEmpty ? ticket.deadlineText : ticket.deadlineRaw
+        return "\(ticket.id)|\(dl)"
+    }
+
+    static func findNewTickets(previousSeenIds: Set<Int>, currentTickets: [TicketItem]) -> [TicketItem] {
+        currentTickets.filter { t in
+            !t.hasHadRepairedStatus && !t.isClosed && !t.isObserverTicket && !previousSeenIds.contains(t.id)
+        }
+    }
+
+    static func findUrgentDeadlines(
+        tickets: [TicketItem],
+        now: Date = Date(),
+        alreadyAlertedKeys: Set<String>,
+        thresholdMinutes: Int = 60
+    ) -> [(ticket: TicketItem, minutesLeft: Int)] {
+        var result: [(ticket: TicketItem, minutesLeft: Int)] = []
+        for t in tickets {
+            if t.hasHadRepairedStatus || t.isClosed || t.isObserverTicket { continue }
+            let key = deadlineAlertKey(t)
+            if alreadyAlertedKeys.contains(key) { continue }
+            guard let dl = parseDeadlineDate(ticket: t) else { continue }
+            let diffSeconds = dl.timeIntervalSince(now)
+            let mins = Int(ceil(diffSeconds / 60.0))
+            if mins >= 0 && mins <= thresholdMinutes {
+                result.append((ticket: t, minutesLeft: mins))
+            }
+        }
+        return result.sorted { $0.minutesLeft < $1.minutesLeft }
     }
 }

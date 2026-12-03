@@ -3,8 +3,12 @@ import Network
 
 @MainActor
 final class IntraRepository: ObservableObject {
+    static weak var activeShared: IntraRepository?
+
     @Published var currentSession: UserSession?
     @Published var tickets: [TicketItem] = []
+    @Published var filteredListTickets: [TicketItem] = []
+    @Published var selectedFilter: TicketFilter = .all
     @Published var outboxEntries: [PendingOutboxEntry] = []
     @Published var isSyncingOutbox: Bool = false
     @Published var lastUpdatedTime: String = ""
@@ -14,10 +18,12 @@ final class IntraRepository: ObservableObject {
     private var statusesById: [Int: TaskStatusDto] = [:]
     private var hasFullStatusCatalog = false
     private var detailCache: [Int: TicketDetail] = [:]
+    private var filterCache: [TicketFilter: [TicketItem]] = [:]
     private let pathMonitor = NWPathMonitor()
     private var isNetworkAvailable = true
 
     init() {
+        Self.activeShared = self
         let savedSession = KeychainStorage.loadSession()
         self.currentSession = savedSession
         self.api.currentCredentials = savedSession
@@ -26,7 +32,10 @@ final class IntraRepository: ObservableObject {
             mergeStatuses([hint], persist: false)
         }
         if let uid = savedSession?.userId {
-            self.tickets = mergedCachedTickets(userId: uid)
+            let merged = mergedCachedTickets(userId: uid)
+            self.tickets = merged
+            self.filteredListTickets = merged
+            self.filterCache[.all] = merged
             self.outboxEntries = OfflineStore.shared.loadOutbox(userId: uid)
         }
         self.api.onUnauthorized = { [weak self] in
@@ -64,7 +73,11 @@ final class IntraRepository: ObservableObject {
         } else {
             KeychainStorage.saveRememberedCreds(.init(login: "", password: "", rememberMe: false))
         }
-        tickets = mergedCachedTickets(userId: session.userId)
+        let merged = mergedCachedTickets(userId: session.userId)
+        tickets = merged
+        filteredListTickets = merged
+        filterCache = [.all: merged]
+        selectedFilter = .all
         outboxEntries = OfflineStore.shared.loadOutbox(userId: session.userId)
         return session
     }
@@ -74,6 +87,9 @@ final class IntraRepository: ObservableObject {
         api.currentCredentials = nil
         KeychainStorage.clearSession()
         tickets = []
+        filteredListTickets = []
+        filterCache = [:]
+        selectedFilter = .all
         outboxEntries = []
     }
 
@@ -155,32 +171,100 @@ final class IntraRepository: ObservableObject {
         return OfflineStore.shared.loadRepairedStatusHint()
     }
 
-    func loadOpenTickets() async throws {
-        guard let session = currentSession else {
-            throw IntraApiError.unauthorized("Требуется авторизация")
-        }
+    private func ensureFullStatusCatalog() async {
         if !hasFullStatusCatalog || statusesById.isEmpty {
             if let fetched = try? await api.fetchStatuses(isFixed: nil), !fetched.isEmpty {
                 hasFullStatusCatalog = true
                 mergeStatuses(fetched, persist: true)
             }
         }
-        let targetIds = allStatusesList()
-            .filter { IntraDomainLogic.isAllowedListStatusName($0.Name) }
-            .map(\.Id)
+    }
 
+    private func fetchPagedTasks(
+        executorId: Int? = nil,
+        observerId: Int? = nil,
+        statusIds: [Int] = [],
+        archive: Bool? = nil,
+        maxPages: Int = 8
+    ) async throws -> [TaskSummaryDto] {
         var allTasks: [TaskSummaryDto] = []
         var page = 1
         var totalPages = 1
         repeat {
-            let resp = try await api.fetchTasksPage(executorId: session.userId, statusIds: targetIds, page: page)
+            let resp = try await api.fetchTasksPage(
+                executorId: executorId,
+                observerId: observerId,
+                statusIds: statusIds,
+                archive: archive,
+                pageSize: 200,
+                page: page
+            )
             if let st = resp.Statuses, !st.isEmpty {
                 mergeStatuses(st, persist: false)
             }
             if let list = resp.Tasks { allTasks.append(contentsOf: list) }
-            totalPages = min(8, max(1, resp.Paginator?.value?.PageCount ?? 1))
+            totalPages = min(maxPages, max(1, resp.Paginator?.value?.PageCount ?? 1))
             page += 1
         } while page <= totalPages
+        return allTasks
+    }
+
+    private func buildTicketItem(from t: TaskSummaryDto, isObserver: Bool = false) -> TicketItem {
+        let stObj = t.StatusId.flatMap { statusesById[$0] }
+        let stName = (t.StatusName ?? stObj?.Name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normStatus = IntraDomainLogic.normalizeStatusName(stName)
+        let isClosed = (t.StatusIsFinal == true) ||
+            (stObj?.IsFinal == true) ||
+            !(t.Closed?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) ||
+            normStatus.contains("закрыт") ||
+            normStatus.contains("отмен")
+        let isRepaired = stName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword)
+        let atts = IntraDomainLogic.parseAttachments(fileIdsRaw: t.FileIds, fileNamesRaw: t.FileNames, filesRaw: t.Files)
+        let hasAvr = atts.contains { PhotoDocumentTypeLock.detectTypeFromFileName($0.name) == .avr }
+        let plainDesc = IntraDomainLogic.stripHtmlToText(t.Description ?? "")
+        let preview = plainDesc.count > 140 ? String(plainDesc.prefix(140)) + "..." : plainDesc
+        let execText = (t.Executors ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let phoneText = t.CreatorMobilePhone ?? t.CreatorPhone
+        return TicketItem(
+            id: t.Id,
+            name: (t.Name ?? "Заявка #\(t.Id)").trimmingCharacters(in: .whitespacesAndNewlines),
+            descriptionPreview: preview,
+            statusId: t.StatusId,
+            statusName: stName,
+            priorityId: t.PriorityId,
+            priorityName: (t.PriorityName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            serviceName: (t.ServiceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            creatorName: (t.Creator ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            createdText: IntraDomainLogic.formatApiDateTime(t.Created),
+            changedText: IntraDomainLogic.formatApiDateTime(t.Changed),
+            changedRaw: t.Changed ?? "",
+            deadlineText: IntraDomainLogic.formatApiDateTime(t.Deadline),
+            deadlineRaw: t.Deadline ?? "",
+            isOverdue: (t.ResolutionOverdue == true) || IntraDomainLogic.isOverdueDate(t.Deadline),
+            attachmentCount: atts.count,
+            hasHadRepairedStatus: isRepaired,
+            isLifetimeChecked: true,
+            executors: execText,
+            descriptionFull: plainDesc,
+            creatorPhone: phoneText,
+            categories: (t.Categories ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            typeName: (t.TypeName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            isClosed: isClosed,
+            hasAvrAttached: hasAvr,
+            isObserverTicket: isObserver
+        )
+    }
+
+    func loadOpenTickets() async throws {
+        guard let session = currentSession else {
+            throw IntraApiError.unauthorized("Требуется авторизация")
+        }
+        await ensureFullStatusCatalog()
+        let targetIds = allStatusesList()
+            .filter { IntraDomainLogic.isAllowedListStatusName($0.Name) }
+            .map(\.Id)
+
+        let allTasks = try await fetchPagedTasks(executorId: session.userId, statusIds: targetIds)
 
         var seen = Set<Int>()
         var active: [TicketItem] = []
@@ -194,44 +278,116 @@ final class IntraRepository: ObservableObject {
             if t.StatusIsFinal == true || stObj?.IsFinal == true || !(t.Closed?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
                 continue
             }
-            let atts = IntraDomainLogic.parseAttachments(fileIdsRaw: t.FileIds, fileNamesRaw: t.FileNames, filesRaw: t.Files)
-            let plainDesc = IntraDomainLogic.stripHtmlToText(t.Description ?? "")
-            let preview = plainDesc.count > 140 ? String(plainDesc.prefix(140)) + "..." : plainDesc
-            let execText = (t.Executors ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let phoneText = t.CreatorMobilePhone ?? t.CreatorPhone
-            active.append(TicketItem(
-                id: t.Id,
-                name: (t.Name ?? "Заявка #\(t.Id)").trimmingCharacters(in: .whitespacesAndNewlines),
-                descriptionPreview: preview,
-                statusId: t.StatusId,
-                statusName: stName,
-                priorityId: t.PriorityId,
-                priorityName: (t.PriorityName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                serviceName: (t.ServiceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                creatorName: (t.Creator ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                createdText: IntraDomainLogic.formatApiDateTime(t.Created),
-                changedText: IntraDomainLogic.formatApiDateTime(t.Changed),
-                changedRaw: t.Changed ?? "",
-                deadlineText: IntraDomainLogic.formatApiDateTime(t.Deadline),
-                isOverdue: (t.ResolutionOverdue == true) || IntraDomainLogic.isOverdueDate(t.Deadline),
-                attachmentCount: atts.count,
-                hasHadRepairedStatus: false,
-                isLifetimeChecked: true,
-                executors: execText,
-                descriptionFull: plainDesc,
-                creatorPhone: phoneText
-            ))
+            active.append(buildTicketItem(from: t, isObserver: false))
         }
 
         OfflineStore.shared.saveTicketCache(userId: session.userId, tickets: active)
-        tickets = mergedCachedTickets(userId: session.userId)
+        let merged = mergedCachedTickets(userId: session.userId)
+        tickets = merged
+        filterCache[.all] = merged
+        if selectedFilter == .all {
+            filteredListTickets = merged
+        }
+        lastUpdatedTime = IntraDomainLogic.formatLocalDateTime()
+        refreshOutboxState()
+        await NotificationManager.shared.processTicketsAndSchedule(userId: session.userId, tickets: active)
+    }
+
+    func selectFilter(_ filter: TicketFilter) {
+        selectedFilter = filter
+        if filter == .all {
+            filteredListTickets = tickets
+        } else if let cached = filterCache[filter] {
+            filteredListTickets = cached
+        }
+    }
+
+    func loadFilteredTickets(_ filter: TicketFilter) async throws {
+        guard let session = currentSession else {
+            throw IntraApiError.unauthorized("Требуется авторизация")
+        }
+        selectedFilter = filter
+        if filter == .all {
+            try await loadOpenTickets()
+            filteredListTickets = tickets
+            filterCache[.all] = tickets
+            return
+        }
+
+        await ensureFullStatusCatalog()
+        let result: [TicketItem]
+
+        switch filter {
+        case .all:
+            result = tickets
+
+        case .requiresDocument:
+            let docIds = IntraDomainLogic.findDocumentRequiredStatusIds(allStatusesList())
+            if !docIds.isEmpty {
+                let tasks = try await fetchPagedTasks(executorId: session.userId, statusIds: docIds, maxPages: 6)
+                var seen = Set<Int>()
+                var items: [TicketItem] = []
+                for t in tasks where !seen.contains(t.Id) {
+                    seen.insert(t.Id)
+                    let item = buildTicketItem(from: t, isObserver: false)
+                    if !item.isClosed {
+                        items.append(item)
+                    }
+                }
+                result = items
+            } else {
+                try await loadOpenTickets()
+                result = tickets.filter { !$0.hasAvrAttached && !$0.hasHadRepairedStatus && !$0.isClosed }
+            }
+
+        case .observer:
+            let tasks = try await fetchPagedTasks(observerId: session.userId, statusIds: [], maxPages: 6)
+            var seen = Set<Int>()
+            var items: [TicketItem] = []
+            for t in tasks where !seen.contains(t.Id) {
+                seen.insert(t.Id)
+                items.append(buildTicketItem(from: t, isObserver: true))
+            }
+            result = items
+
+        case .closed:
+            let closedIds = IntraDomainLogic.findClosedStatusIds(allStatusesList())
+            let archTasks = (try? await fetchPagedTasks(executorId: session.userId, statusIds: closedIds, archive: true, maxPages: 4)) ?? []
+            let nonArchTasks = try await fetchPagedTasks(executorId: session.userId, statusIds: closedIds, archive: false, maxPages: 4)
+            var seen = Set<Int>()
+            var items: [TicketItem] = []
+            for t in (nonArchTasks + archTasks) where !seen.contains(t.Id) {
+                seen.insert(t.Id)
+                let item = buildTicketItem(from: t, isObserver: false)
+                if item.isClosed {
+                    items.append(item)
+                }
+            }
+            result = items
+        }
+
+        filterCache[filter] = result
+        if selectedFilter == filter {
+            filteredListTickets = result
+        }
         lastUpdatedTime = IntraDomainLogic.formatLocalDateTime()
         refreshOutboxState()
     }
 
+    func refreshForBackgroundAppRefresh() async -> Bool {
+        guard currentSession != nil else { return false }
+        do {
+            try await loadOpenTickets()
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func getCachedDetailPreview(taskId: Int) -> TicketDetail? {
         if let cached = detailCache[taskId] { return cached }
-        guard let item = tickets.first(where: { $0.id == taskId }) else { return nil }
+        guard let item = filteredListTickets.first(where: { $0.id == taskId })
+            ?? tickets.first(where: { $0.id == taskId }) else { return nil }
         let rep = findCatalogRepairedStatus(allStatusesList()) ?? OfflineStore.shared.loadRepairedStatusHint()
         let isCurrRep = item.statusName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword) ||
             (rep != nil && item.statusId == rep?.Id)
@@ -246,6 +402,13 @@ final class IntraRepository: ObservableObject {
             statusName: item.statusName,
             priorityName: item.priorityName,
             serviceName: item.serviceName,
+            categories: item.categories,
+            typeName: item.typeName,
+            isCartridgeCategory: TaskSaveValidator.isCartridgeCategory(
+                categories: item.categories,
+                serviceName: item.serviceName,
+                typeName: item.typeName
+            ),
             creatorName: item.creatorName,
             creatorPhone: item.creatorPhone,
             executors: exec,
@@ -277,8 +440,9 @@ final class IntraRepository: ObservableObject {
         let t = form.Task ?? TaskSummaryDto(
             Id: taskId, Name: "Заявка #\(taskId)", Description: nil, StatusId: nil, StatusName: nil,
             StatusIsFinal: nil, PriorityId: nil, PriorityName: nil, ServiceId: nil, ServiceName: nil,
-            Created: nil, Changed: nil, Deadline: nil, Closed: nil, Creator: nil, CreatorPhone: nil,
-            CreatorMobilePhone: nil, Executors: nil, FileIds: nil, FileNames: nil, Files: nil, ResolutionOverdue: nil
+            Categories: nil, TypeName: nil, Created: nil, Changed: nil, Deadline: nil, Closed: nil,
+            Creator: nil, CreatorPhone: nil, CreatorMobilePhone: nil, Executors: nil,
+            ObserverIds: nil, Observers: nil, FileIds: nil, FileNames: nil, Files: nil, ResolutionOverdue: nil
         )
         if let st = form.Statuses, !st.isEmpty {
             mergeStatuses(st, persist: false)
@@ -345,11 +509,14 @@ final class IntraRepository: ObservableObject {
         let hasLocalRep = OfflineStore.shared.loadAppCompletedRepaired(userId: session.userId).contains { $0.id == taskId }
         let hasHistRep = prevHist.contains { $0.statusName.localizedCaseInsensitiveContains(IntraConfig.repairedStatusKeyword) }
 
-        let cachedItem = tickets.first { $0.id == taskId }
+        let cachedItem = filteredListTickets.first { $0.id == taskId } ?? tickets.first { $0.id == taskId }
         let trimmedExec = (t.Executors ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedExecutors = trimmedExec.isEmpty
             ? (cachedItem?.executors.isEmpty == false ? cachedItem!.executors : session.displayName)
             : trimmedExec
+        let categoriesVal = (t.Categories ?? cachedItem?.categories ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let typeNameVal = (t.TypeName ?? cachedItem?.typeName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let svcVal = (t.ServiceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         let detail = TicketDetail(
             id: t.Id,
@@ -358,7 +525,14 @@ final class IntraRepository: ObservableObject {
             statusId: t.StatusId,
             statusName: statusName,
             priorityName: (t.PriorityName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-            serviceName: (t.ServiceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            serviceName: svcVal,
+            categories: categoriesVal,
+            typeName: typeNameVal,
+            isCartridgeCategory: TaskSaveValidator.isCartridgeCategory(
+                categories: categoriesVal,
+                serviceName: svcVal,
+                typeName: typeNameVal
+            ),
             creatorName: (t.Creator ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
             creatorPhone: t.CreatorMobilePhone ?? t.CreatorPhone ?? cachedItem?.creatorPhone,
             executors: resolvedExecutors,
@@ -431,6 +605,7 @@ final class IntraRepository: ObservableObject {
             id: detail.id, name: detail.name, description: detail.description,
             statusId: detail.statusId, statusName: detail.statusName,
             priorityName: detail.priorityName, serviceName: detail.serviceName,
+            categories: detail.categories, typeName: detail.typeName, isCartridgeCategory: detail.isCartridgeCategory,
             creatorName: detail.creatorName, creatorPhone: detail.creatorPhone, executors: detail.executors,
             createdText: detail.createdText, changedText: detail.changedText, deadlineText: detail.deadlineText,
             isOverdue: detail.isOverdue, isCurrentlyRepaired: detail.isCurrentlyRepaired,
@@ -484,7 +659,8 @@ final class IntraRepository: ObservableObject {
         counterValue: String,
         serialNumber: String,
         pendingPhotos: [PendingPhoto],
-        geoSnapshot: GeoAddressSnapshot?
+        geoSnapshot: GeoAddressSnapshot?,
+        noAccess: Bool = false
     ) async throws -> TicketSaveResult {
         guard let session = currentSession else {
             throw IntraApiError.unauthorized("Требуется авторизация")
@@ -501,7 +677,8 @@ final class IntraRepository: ObservableObject {
             counterValue: counterValue,
             serialNumber: serialNumber,
             photoCounts: counts,
-            geo: geoSnapshot
+            geo: geoSnapshot,
+            noAccess: noAccess
         )
 
         var uploadPayloads: [(data: Data, nameWithoutExt: String)] = []
@@ -593,7 +770,8 @@ final class IntraRepository: ObservableObject {
                 recordedAtText: nowText,
                 attemptCount: 1,
                 lastError: err.localizedDescription,
-                photos: refs
+                photos: refs,
+                noAccess: noAccess
             )
             _ = OfflineStore.shared.stageAndSaveOutboxEntry(entry, sourcePhotoURLs: pendingPhotos.map(\.fileURL))
             let moved = recordCompletedLocallyIfRepaired(detail: detail, newStatusId: newStatusId, userId: session.userId)
@@ -647,7 +825,8 @@ final class IntraRepository: ObservableObject {
                 serialNumber: entry.serialNumber,
                 photoCounts: counts,
                 geo: entry.geoSnapshot,
-                deferredRecordedAtText: entry.recordedAtText
+                deferredRecordedAtText: entry.recordedAtText,
+                noAccess: entry.noAccess
             )
             do {
                 let tokens = try await api.uploadTaskFiles(photos: photos)

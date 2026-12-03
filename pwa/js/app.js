@@ -6,6 +6,7 @@ import {
   SERVER_HOST_DISPLAY
 } from './constants.js';
 import {
+  DeadlineUrgencyDetector,
   PhotoDocumentTypeLock,
   TaskSaveValidator,
   compareSerialWithTicket,
@@ -64,12 +65,26 @@ function initialsOf(name) {
   return (parts[0]?.[0] || 'И').toUpperCase();
 }
 
+const TICKET_FILTERS = [
+  { key: 'ALL', label: 'Все', icon: 'taskAlt' },
+  { key: 'REQUIRES_DOCUMENT', label: 'Требуется документ', icon: 'description' },
+  { key: 'OBSERVER', label: 'В наблюдателях', icon: 'visibility' },
+  { key: 'CLOSED', label: 'Закрытые', icon: 'archive' }
+];
+
+function getNotifPermState() {
+  if (typeof Notification === 'undefined') return 'unsupported';
+  return Notification.permission || 'default';
+}
+
 const repo = new IntraRepository();
+const filterCache = new Map();
 
 const state = {
   screen: repo.session ? 'LIST' : 'LOGIN',
   locationStatus: 'PROMPT',
   forcedLogoutMessage: null,
+  notificationPermission: getNotifPermState(),
 
   // Login
   loginInput: StorageService.loadRememberedCredentials().login || '',
@@ -81,6 +96,7 @@ const state = {
   loginVpnHint: false,
 
   // List
+  selectedFilter: 'ALL',
   tickets: repo.getCachedTickets(),
   listLoading: false,
   listRefreshing: false,
@@ -108,6 +124,7 @@ const state = {
   serialSourceLabel: '',
   serialMatchesTicket: null,
   serialMatchNote: '',
+  noAccess: false,
   geoSnapshot: StorageService.loadLastGoodGeo(),
   geoLoading: false,
   geoError: null,
@@ -130,6 +147,115 @@ const toastRoot = document.getElementById('toast-root');
 
 let autoRefreshTimer = null;
 let countdownTimer = null;
+let deadlineWatchTimer = null;
+
+async function deliverBrowserNotification(title, body, tag, taskId) {
+  showToast(`${title}: ${body}`, 'info');
+  if (getNotifPermState() !== 'granted') return false;
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg && typeof reg.showNotification === 'function') {
+        await reg.showNotification(title, {
+          body,
+          tag,
+          icon: './icons/icon-192.png',
+          badge: './icons/logo-mark.png',
+          data: { taskId }
+        });
+        return true;
+      }
+    }
+    const n = new Notification(title, {
+      body,
+      tag,
+      icon: './icons/icon-192.png'
+    });
+    n.onclick = () => {
+      try { window.focus(); } catch {}
+      if (taskId > 0 && repo.session) openTicketDetail(taskId);
+    };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function processWebNotificationsForTickets(userId, activeTickets) {
+  if (!userId || !Array.isArray(activeTickets)) return;
+  if (getNotifPermState() !== 'granted') return;
+
+  const cleanActive = activeTickets.filter((t) => t && !t.isClosed && !t.isObserverTicket);
+  const currentIds = cleanActive.map((t) => Number(t.id)).filter(Number.isFinite);
+  const { seeded, ids: prevSeenArr } = StorageService.loadNotifSeenIds(userId);
+  const prevSeenSet = new Set(prevSeenArr);
+  const alertedArr = StorageService.loadAlertedDeadlines(userId);
+  const alertedSet = new Set(alertedArr);
+  const nowMs = Date.now();
+
+  if (!seeded) {
+    StorageService.saveNotifSeenIds(userId, currentIds, true);
+    const urgentInit = DeadlineUrgencyDetector.findUrgentDeadlines(cleanActive, nowMs, alertedSet, 60);
+    for (const { ticket, minutesLeft, alertKey } of urgentInit) {
+      const minsText = minutesLeft <= 0 ? 'менее минуты' : `${minutesLeft} мин`;
+      await deliverBrowserNotification(
+        `Истекает срок по заявке #${ticket.id}`,
+        `До просрочки осталось ${minsText} (срок ${ticket.deadlineText}): ${ticket.name}`,
+        `intra_dl_${ticket.id}`,
+        ticket.id
+      );
+      alertedSet.add(alertKey);
+    }
+    StorageService.saveAlertedDeadlines(userId, Array.from(alertedSet));
+    return;
+  }
+
+  const newTickets = DeadlineUrgencyDetector.findNewTickets(prevSeenSet, cleanActive);
+  for (const t of newTickets) {
+    const body = t.deadlineText && t.deadlineText !== 'Без срока' ? `${t.name} - Срок: ${t.deadlineText}` : t.name;
+    await deliverBrowserNotification(`Новая заявка #${t.id}`, body, `intra_new_${t.id}`, t.id);
+  }
+
+  const urgentDeadlines = DeadlineUrgencyDetector.findUrgentDeadlines(cleanActive, nowMs, alertedSet, 60);
+  for (const { ticket, minutesLeft, alertKey } of urgentDeadlines) {
+    const minsText = minutesLeft <= 0 ? 'менее минуты' : `${minutesLeft} мин`;
+    await deliverBrowserNotification(
+      `Истекает срок по заявке #${ticket.id}`,
+      `До просрочки осталось ${minsText} (срок ${ticket.deadlineText}): ${ticket.name}`,
+      `intra_dl_${ticket.id}`,
+      ticket.id
+    );
+    alertedSet.add(alertKey);
+  }
+
+  const mergedSeen = Array.from(new Set([...prevSeenArr, ...currentIds]));
+  StorageService.saveNotifSeenIds(userId, mergedSeen, true);
+  StorageService.saveAlertedDeadlines(userId, Array.from(alertedSet));
+}
+
+async function requestNotificationPermission(interactive = false) {
+  if (typeof Notification === 'undefined') {
+    state.notificationPermission = 'unsupported';
+    return 'unsupported';
+  }
+  try {
+    const result = await Notification.requestPermission();
+    state.notificationPermission = result || getNotifPermState();
+    if (state.notificationPermission === 'granted') {
+      if (interactive) showToast('Уведомления о заявках и сроках включены', 'success');
+      if (repo.session) {
+        const baseline = filterCache.get('ALL') || repo.getCachedTickets();
+        await processWebNotificationsForTickets(repo.session.userId, baseline);
+      }
+    } else if (interactive && state.notificationPermission === 'denied') {
+      showToast('Разрешите уведомления в настройках браузера / iPhone Safari', 'error');
+    }
+  } catch {
+    state.notificationPermission = getNotifPermState();
+  }
+  if (interactive) render();
+  return state.notificationPermission;
+}
 
 function showToast(text, kind = 'info') {
   const el = document.createElement('div');
@@ -231,6 +357,9 @@ async function requestGeoOnLogin() {
 async function handleLoginSubmit(ev) {
   ev?.preventDefault();
   if (state.loginLoading) return;
+  if (getNotifPermState() === 'default') {
+    requestNotificationPermission(false).catch(() => {});
+  }
   if (state.locationStatus !== 'READY') {
     await requestGeoOnLogin();
     if (state.locationStatus !== 'READY') return;
@@ -258,6 +387,7 @@ async function handleLoginSubmit(ev) {
 
 async function loadTickets(isRefresh = false) {
   if (!repo.session) return;
+  const activeFilter = state.selectedFilter || 'ALL';
   if (isRefresh) {
     state.listRefreshing = true;
   } else if (state.tickets.length === 0) {
@@ -272,26 +402,50 @@ async function loadTickets(isRefresh = false) {
   }
 
   try {
-    const items = await repo.loadOpenTickets();
+    const items = activeFilter === 'ALL'
+      ? await repo.loadOpenTickets()
+      : await repo.loadFilteredTickets(activeFilter);
+    filterCache.set(activeFilter, items);
+    if (state.selectedFilter !== activeFilter) return;
     state.tickets = items;
     state.lastUpdatedTime = formatLocalDateTime();
     state.listError = null;
     state.listVpnHint = false;
-    repo.resolveRepairedHistoryForTickets(items).then((enriched) => {
-      if (enriched && state.screen === 'LIST') {
-        state.tickets = repo.getCachedTickets();
-        render();
-      }
-    }).catch(() => {});
+    if (activeFilter === 'ALL') {
+      processWebNotificationsForTickets(repo.session.userId, items).catch(() => {});
+      repo.resolveRepairedHistoryForTickets(items).then((enriched) => {
+        if (enriched && state.screen === 'LIST' && state.selectedFilter === 'ALL') {
+          state.tickets = repo.getCachedTickets();
+          filterCache.set('ALL', state.tickets);
+          processWebNotificationsForTickets(repo.session.userId, state.tickets).catch(() => {});
+          render();
+        }
+      }).catch(() => {});
+    }
   } catch (err) {
+    if (state.selectedFilter !== activeFilter) return;
     state.listError = err.message || 'Не удалось загрузить заявки';
     state.listVpnHint = Boolean(err.isVpnSuspected);
   } finally {
-    state.listLoading = false;
-    state.listRefreshing = false;
-    await refreshOutboxState();
-    render();
+    if (state.selectedFilter === activeFilter) {
+      state.listLoading = false;
+      state.listRefreshing = false;
+      await refreshOutboxState();
+      render();
+    }
   }
+}
+
+function selectFilter(filterKey) {
+  if (state.selectedFilter === filterKey) return;
+  state.selectedFilter = filterKey;
+  const cached = filterCache.get(filterKey);
+  state.tickets = cached || (filterKey === 'ALL' ? repo.getCachedTickets() : []);
+  state.listError = null;
+  state.listVpnHint = false;
+  state.listLoading = state.tickets.length === 0;
+  render();
+  loadTickets(false);
 }
 
 async function syncOutboxWithUi() {
@@ -327,6 +481,7 @@ async function openTicketDetail(taskId) {
   state.serialSourceLabel = '';
   state.serialMatchesTicket = null;
   state.serialMatchNote = '';
+  state.noAccess = false;
   state.isInfoExpanded = true;
   state.isStatusExpanded = true;
   state.isDocsExpanded = true;
@@ -343,6 +498,7 @@ async function openTicketDetail(taskId) {
     state.counterSourceLabel = queued.counterValue ? 'MANUAL' : '';
     updateSerialWithTicketCheck(queued.serialNumber || '', queued.serialNumber ? 'MANUAL' : '');
     state.markAsRepaired = Boolean(queued.newStatusId);
+    state.noAccess = Boolean(queued.noAccess);
     state.pendingPhotos = (queued.photos || []).map((p) => {
       const blob = p.blob instanceof Blob ? p.blob : new Blob([p.blob], { type: 'image/jpeg' });
       return {
@@ -610,10 +766,12 @@ async function runOcrForAvrPhoto(photoId) {
   }
   render();
 
-  if (!state.counterValue && !res.offline) {
-    openManualCounterModal('Автоматически не найден счётчик. Введите вручную или выделите область.');
-  } else if (res.offline && !state.counterValue) {
-    openManualCounterModal('Офлайн-режим: введите счётчик копий вручную.');
+  if (!state.counterValue && !isSkipTestAndCounter()) {
+    if (!res.offline) {
+      openManualCounterModal('Автоматически не найден счётчик. Введите вручную или выделите область.');
+    } else {
+      openManualCounterModal('Офлайн-режим: введите счётчик копий вручную.');
+    }
   }
 }
 
@@ -765,6 +923,10 @@ async function openAttachmentPreview(att) {
   }
 }
 
+function isSkipTestAndCounter() {
+  return Boolean(state.detail?.isCartridgeCategory || state.noAccess);
+}
+
 async function handleSaveTicket() {
   if (state.isSaving || !state.detail) return;
   const detail = state.detail;
@@ -773,7 +935,8 @@ async function handleSaveTicket() {
     pendingPhotos: state.pendingPhotos,
     existingAttachments: detail.attachments,
     counterValue: state.counterValue,
-    hasChanges: computeHasChanges()
+    hasChanges: computeHasChanges(),
+    skipTestListAndCounter: isSkipTestAndCounter()
   });
 
   if (!readiness.isReadyToSave) {
@@ -808,7 +971,8 @@ async function handleSaveTicket() {
       serialNumber: state.serialNumber,
       serialMatchNote: state.serialMatchNote,
       pendingPhotos: state.pendingPhotos,
-      geoSnapshot: state.geoSnapshot
+      geoSnapshot: state.geoSnapshot,
+      noAccess: state.noAccess
     });
 
     await refreshOutboxState();
@@ -820,12 +984,14 @@ async function handleSaveTicket() {
 
     revokePendingUrls();
     state.screen = 'LIST';
-    state.tickets = repo.getCachedTickets();
+    state.tickets = state.selectedFilter === 'ALL' ? repo.getCachedTickets() : state.tickets;
     if (result.movedToRepairedTab) {
+      state.selectedFilter = 'ALL';
       state.selectedTab = 'HAD_REPAIRED';
     }
     state.isSaving = false;
     state.savingStage = '';
+    filterCache.clear();
     render();
     loadTickets(false);
   } catch (err) {
@@ -843,7 +1009,8 @@ function computeHasChanges() {
     state.commentText.trim() ||
     state.markAsRepaired ||
     TaskSaveValidator.isValidCounter(state.counterValue) ||
-    state.serialNumber.trim()
+    state.serialNumber.trim() ||
+    state.noAccess
   );
 }
 
@@ -976,6 +1143,7 @@ function getFilteredTickets() {
       String(t.id).includes(q) ||
       t.name.toLowerCase().includes(q) ||
       t.serviceName.toLowerCase().includes(q) ||
+      (t.categories || '').toLowerCase().includes(q) ||
       t.creatorName.toLowerCase().includes(q) ||
       t.statusName.toLowerCase().includes(q) ||
       t.descriptionPreview.toLowerCase().includes(q)
@@ -985,10 +1153,21 @@ function getFilteredTickets() {
       else withoutRep.push(t);
     }
   }
+  const matchingAll = base.filter((t) => !q || (
+    String(t.id).includes(q) ||
+    t.name.toLowerCase().includes(q) ||
+    t.serviceName.toLowerCase().includes(q) ||
+    (t.categories || '').toLowerCase().includes(q) ||
+    t.creatorName.toLowerCase().includes(q) ||
+    t.statusName.toLowerCase().includes(q) ||
+    t.descriptionPreview.toLowerCase().includes(q)
+  ));
   return {
     totalWithout,
     totalHad,
-    visible: state.selectedTab === 'HAD_REPAIRED' ? hadRep : withoutRep
+    visible: state.selectedFilter !== 'ALL'
+      ? matchingAll
+      : (state.selectedTab === 'HAD_REPAIRED' ? hadRep : withoutRep)
   };
 }
 
@@ -1039,13 +1218,28 @@ function renderList() {
           ` : ''}
         </div>
 
-        <div class="tabs-grid">
-          <button type="button" class="tab-btn ${state.selectedTab === 'WITHOUT_REPAIRED' ? 'active-blue' : ''}" data-tab="WITHOUT_REPAIRED">
-            В работе <span class="tab-count">${totalWithout}</span>
-          </button>
-          <button type="button" class="tab-btn ${state.selectedTab === 'HAD_REPAIRED' ? 'active-emerald' : ''}" data-tab="HAD_REPAIRED">
-            Выполнено <span class="tab-count">${totalHad}</span>
-          </button>
+        ${state.selectedFilter === 'ALL' ? `
+          <div class="tabs-grid">
+            <button type="button" class="tab-btn ${state.selectedTab === 'WITHOUT_REPAIRED' ? 'active-blue' : ''}" data-tab="WITHOUT_REPAIRED">
+              В работе <span class="tab-count">${totalWithout}</span>
+            </button>
+            <button type="button" class="tab-btn ${state.selectedTab === 'HAD_REPAIRED' ? 'active-emerald' : ''}" data-tab="HAD_REPAIRED">
+              Выполнено <span class="tab-count">${totalHad}</span>
+            </button>
+          </div>
+        ` : ''}
+
+        <div class="filter-chips-row" role="tablist" aria-label="Фильтры заявок">
+          ${TICKET_FILTERS.map((f) => {
+            const active = state.selectedFilter === f.key;
+            return `
+              <button type="button" class="filter-chip ${active ? 'active' : ''}" data-filter-key="${f.key}">
+                ${svgIcon(f.icon, 14)}
+                <span>${esc(f.label)}</span>
+                ${active && f.key !== 'ALL' ? `<span class="filter-chip-count">${visible.length}</span>` : ''}
+              </button>
+            `;
+          }).join('')}
         </div>
 
         <div class="refresh-meta">
@@ -1058,6 +1252,15 @@ function renderList() {
     ${activeBusy ? '<div class="progress-line"><div class="progress-line-bar"></div></div>' : ''}
 
     <main class="page-list">
+      ${state.notificationPermission !== 'granted' && state.notificationPermission !== 'unsupported' ? `
+        <div class="notif-perm-bar">
+          <span style="display:inline-flex;align-items:center;gap:7px;">
+            <span style="color:var(--amber);display:inline-flex;">${svgIcon('notificationsOff', 18)}</span>
+            <span>Уведомления о заявках и сроках отключены</span>
+          </span>
+          <button type="button" class="notif-perm-btn" id="enable-notif-btn">Включить</button>
+        </div>
+      ` : ''}
       ${state.outboxCount > 0 ? `
         <div class="banner banner-warn">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -1157,10 +1360,11 @@ function renderList() {
 
 function renderPhotoCategoryBlock(docKey, d) {
   const meta = PHOTO_DOC_TYPES[docKey];
+  const isReqEffective = docKey === 'TEST_LIST' && isSkipTestAndCounter() ? false : meta.isRequired;
   const pendingOfType = state.pendingPhotos.filter((p) => p.documentType === docKey);
   const serverOfType = d.attachments.filter((a) => PhotoDocumentTypeLock.detectTypeFromFileName(a.name) === docKey);
   const hasAny = pendingOfType.length > 0 || serverOfType.length > 0;
-  const boxClass = hasAny ? 'has-files' : (meta.isRequired ? 'missing-required' : '');
+  const boxClass = hasAny ? 'has-files' : (isReqEffective ? 'missing-required' : '');
   const captureBtnClass = docKey === 'TEST_LIST' ? 'btn-emerald' : 'btn-primary';
 
   let extrasHtml = '';
@@ -1226,7 +1430,7 @@ function renderPhotoCategoryBlock(docKey, d) {
             <strong style="font-size:15px;">${esc(meta.shortTitle)}</strong>
             ${hasAny
               ? `<span class="pill pill-emerald" style="border-radius:8px;padding:2px 8px;font-size:11px;">Приложено: ${pendingOfType.length + serverOfType.length}</span>`
-              : (meta.isRequired
+              : (isReqEffective
                 ? '<span class="pill pill-amber" style="border-radius:8px;padding:2px 8px;font-size:11px;">Обязательно</span>'
                 : '<span class="pill pill-neutral" style="border-radius:8px;padding:2px 8px;font-size:11px;">Необязательно</span>')}
           </div>
@@ -1261,7 +1465,7 @@ function renderPhotoCategoryBlock(docKey, d) {
         </div>
       ` : (serverOfType.length === 0 ? `
         <div style="font-size:12px;color:var(--text-tertiary);">
-          ${meta.isRequired
+          ${isReqEffective
             ? 'Пока нет фото. Необходимо приложить для сохранения заявки.'
             : 'Пока нет фото (прикладывается при необходимости).'}
         </div>
@@ -1330,11 +1534,13 @@ function renderDetail() {
 }
 
 function renderDetailBody(d, queued) {
+  const skipTestAndCounter = Boolean(d.isCartridgeCategory || state.noAccess);
   const readiness = TaskSaveValidator.evaluate({
     pendingPhotos: state.pendingPhotos,
     existingAttachments: d.attachments,
     counterValue: state.counterValue,
-    hasChanges: computeHasChanges()
+    hasChanges: computeHasChanges(),
+    skipTestListAndCounter: skipTestAndCounter
   });
   const otherAtts = d.attachments.filter((a) => !PhotoDocumentTypeLock.detectTypeFromFileName(a.name));
   const geo = state.geoSnapshot;
@@ -1375,6 +1581,7 @@ function renderDetailBody(d, queued) {
 
             <div class="kv-table">
               <div class="kv-row"><span class="kv-key">Сервис</span><span class="kv-val">${esc(d.serviceName || 'Не указан')}</span></div>
+              ${d.categories ? `<div class="kv-row"><span class="kv-key">Категория</span><span class="kv-val">${esc(d.categories)}</span></div>` : ''}
               <div class="kv-row"><span class="kv-key">Заявитель</span><span class="kv-val">${esc(d.creatorName)}</span></div>
               ${d.addressText ? `
                 <div class="kv-row">
@@ -1488,6 +1695,21 @@ function renderDetailBody(d, queued) {
 
         ${state.isDocsExpanded ? `
           <div class="card-collapse-body">
+            ${d.isCartridgeCategory ? `
+              <div class="banner banner-emerald" style="flex-direction:row;align-items:center;padding:8px 12px;font-size:12.5px;">
+                ${svgIcon('checkCircle', 18)}
+                <strong>Категория «Картриджи» - тест-лист и счётчик не обязательны</strong>
+              </div>
+            ` : ''}
+
+            <label class="no-access-row ${state.noAccess ? 'checked' : ''}" for="no-access-checkbox">
+              <input type="checkbox" id="no-access-checkbox" ${state.noAccess ? 'checked' : ''} ${state.isSaving ? 'disabled' : ''}>
+              <div style="flex:1;min-width:0;">
+                <div style="font-size:13.5px;font-weight:700;color:var(--text-primary);">Нет доступа</div>
+                <div style="font-size:11.5px;color:var(--text-secondary);">Тест-лист и счётчик не обязательны (остаётся только АВР)</div>
+              </div>
+            </label>
+
             ${d.canAttachFiles ? `
               <div class="doc-buttons-grid">
                 <button type="button" class="btn btn-primary" id="take-photo-btn">${svgIcon('camera', 18)} Сделать фото</button>
@@ -1624,10 +1846,12 @@ function renderDetailBody(d, queued) {
         ${!state.isSaving ? `
           <div class="readiness-row">
             <span class="req-pill ${readiness.hasAvr ? 'ok' : 'miss'}">${svgIcon(readiness.hasAvr ? 'checkCircle' : 'warning', 14)} АВР</span>
-            <span class="req-pill ${readiness.hasTestList ? 'ok' : 'miss'}">${svgIcon(readiness.hasTestList ? 'checkCircle' : 'warning', 14)} Тест-лист</span>
-            <span class="req-pill ${readiness.hasValidCounter ? 'ok' : 'miss'}">
-              ${svgIcon(readiness.hasValidCounter ? 'checkCircle' : 'warning', 14)} ${readiness.hasValidCounter ? `Счётчик: ${esc(groupThousands(state.counterValue))}` : 'Счётчик'}
-            </span>
+            ${!readiness.skipTestListAndCounter ? `
+              <span class="req-pill ${readiness.hasTestList ? 'ok' : 'miss'}">${svgIcon(readiness.hasTestList ? 'checkCircle' : 'warning', 14)} Тест-лист</span>
+              <span class="req-pill ${readiness.hasValidCounter ? 'ok' : 'miss'}">
+                ${svgIcon(readiness.hasValidCounter ? 'checkCircle' : 'warning', 14)} ${readiness.hasValidCounter ? `Счётчик: ${esc(groupThousands(state.counterValue))}` : 'Счётчик'}
+              </span>
+            ` : ''}
           </div>
         ` : ''}
         <button type="button" id="save-ticket-btn" class="btn btn-lg btn-full ${state.markAsRepaired ? 'btn-emerald' : 'btn-primary'}"
@@ -2065,6 +2289,16 @@ function bindEvents() {
       });
     });
 
+    document.querySelectorAll('[data-filter-key]').forEach((b) => {
+      b.addEventListener('click', () => {
+        selectFilter(b.dataset.filterKey);
+      });
+    });
+
+    document.getElementById('enable-notif-btn')?.addEventListener('click', () => {
+      requestNotificationPermission(true);
+    });
+
     document.getElementById('list-refresh-btn')?.addEventListener('click', () => loadTickets(true));
     document.getElementById('empty-refresh-btn')?.addEventListener('click', () => loadTickets(true));
     document.getElementById('retry-list-btn')?.addEventListener('click', () => loadTickets(true));
@@ -2122,6 +2356,12 @@ function bindEvents() {
       });
     });
 
+    document.getElementById('no-access-checkbox')?.addEventListener('change', (e) => {
+      state.noAccess = Boolean(e.target.checked);
+      state.saveActionMessage = null;
+      render();
+    });
+
     document.getElementById('comment-textarea')?.addEventListener('input', (e) => {
       state.commentText = e.target.value;
       const saveBtn = document.getElementById('save-ticket-btn');
@@ -2130,7 +2370,8 @@ function bindEvents() {
           pendingPhotos: state.pendingPhotos,
           existingAttachments: state.detail.attachments,
           counterValue: state.counterValue,
-          hasChanges: computeHasChanges()
+          hasChanges: computeHasChanges(),
+          skipTestListAndCounter: isSkipTestAndCounter()
         }).isReadyToSave;
         saveBtn.disabled = !ready || state.isSaving;
       }
@@ -2277,10 +2518,36 @@ async function bootstrap() {
   await verifyLocationGate();
   await refreshOutboxState();
 
+  if (getNotifPermState() === 'default') {
+    requestNotificationPermission(false).catch(() => {});
+  }
+
+  const openTaskParam = Number(new URLSearchParams(window.location.search).get('openTask') || 0);
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (ev) => {
+      if (ev.data?.type === 'OPEN_TASK' && Number(ev.data?.taskId) > 0 && repo.session) {
+        openTicketDetail(Number(ev.data.taskId));
+      }
+    });
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      state.notificationPermission = getNotifPermState();
+      if (repo.session && state.screen === 'LIST' && !state.listLoading && !state.listRefreshing) {
+        loadTickets(false);
+      }
+    }
+  });
+
   if (repo.session && state.locationStatus === 'READY') {
-    state.screen = 'LIST';
-    render();
-    loadTickets(false);
+    if (openTaskParam > 0) {
+      openTicketDetail(openTaskParam);
+    } else {
+      state.screen = 'LIST';
+      render();
+      loadTickets(false);
+    }
   } else {
     if (repo.session && state.locationStatus !== 'READY') {
       state.screen = 'LOGIN';
@@ -2293,6 +2560,15 @@ async function bootstrap() {
       loadTickets(false);
     }
   }, AUTO_REFRESH_INTERVAL_MS);
+
+  deadlineWatchTimer = setInterval(() => {
+    if (repo.session && state.selectedFilter === 'ALL') {
+      const activeList = filterCache.get('ALL') || state.tickets;
+      if (Array.isArray(activeList) && activeList.length > 0) {
+        processWebNotificationsForTickets(repo.session.userId, activeList).catch(() => {});
+      }
+    }
+  }, 30 * 1000);
 
   countdownTimer = setInterval(() => {
     if (state.screen === 'DETAIL' && state.pendingPhotos.some((p) => PhotoDocumentTypeLock.canChangeType(p.createdAtEpochMs))) {

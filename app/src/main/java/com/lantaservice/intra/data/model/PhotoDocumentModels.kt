@@ -96,23 +96,37 @@ data class SaveReadiness(
     val hasAvr: Boolean,
     val hasTestList: Boolean,
     val hasValidCounter: Boolean,
-    val hasChanges: Boolean
+    val hasChanges: Boolean,
+    val skipTestListAndCounter: Boolean = false
 ) {
     val isReadyToSave: Boolean
-        get() = hasChanges && hasAvr && hasTestList && hasValidCounter
+        get() = hasChanges && hasAvr && (skipTestListAndCounter || (hasTestList && hasValidCounter))
 
     fun missingItems(): List<String> = buildList {
         if (!hasAvr) add("АВР")
-        if (!hasTestList) add("Тест-лист")
-        if (!hasValidCounter) add("Счётчик копий")
+        if (!skipTestListAndCounter) {
+            if (!hasTestList) add("Тест-лист")
+            if (!hasValidCounter) add("Счётчик копий")
+        }
     }
 }
 
 /**
- * Pure JVM validator enforcing mandatory AVR + Test-List photos and valid print counter
- * before the Save action becomes active.
+ * Pure JVM validator enforcing mandatory AVR + (unless cartridge/no-access) Test-List photos
+ * and valid print counter before the Save action becomes active.
  */
 object TaskSaveValidator {
+
+    fun isCartridgeCategory(
+        categories: String?,
+        serviceName: String? = null,
+        typeName: String? = null
+    ): Boolean {
+        val combined = listOfNotNull(categories, serviceName, typeName)
+            .joinToString(" ")
+            .lowercase(Locale.ROOT)
+        return combined.contains("картридж")
+    }
 
     fun normalizeCounterDigits(raw: String): String {
         return raw.filter { it.isDigit() }.take(9)
@@ -127,7 +141,8 @@ object TaskSaveValidator {
         pendingPhotos: List<PendingPhoto>,
         existingAttachments: List<TaskAttachment>,
         counterValue: String,
-        hasChanges: Boolean
+        hasChanges: Boolean,
+        skipTestListAndCounter: Boolean = false
     ): SaveReadiness {
         val hasPendingAvr = pendingPhotos.any { it.documentType == PhotoDocumentType.AVR }
         val hasServerAvr = existingAttachments.any {
@@ -142,7 +157,8 @@ object TaskSaveValidator {
             hasAvr = hasPendingAvr || hasServerAvr,
             hasTestList = hasPendingTest || hasServerTest,
             hasValidCounter = isValidCounter(counterValue),
-            hasChanges = hasChanges
+            hasChanges = hasChanges,
+            skipTestListAndCounter = skipTestListAndCounter
         )
     }
 }

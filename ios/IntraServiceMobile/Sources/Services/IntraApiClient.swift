@@ -372,7 +372,14 @@ final class IntraApiClient {
         return IntraDomainLogic.decodeStatusesFlexible(data: data, decoder: decoder)
     }
 
-    func fetchTasksPage(executorId: Int?, statusIds: [Int], pageSize: Int = 200, page: Int = 1) async throws -> TaskListResponseDto {
+    func fetchTasksPage(
+        executorId: Int? = nil,
+        observerId: Int? = nil,
+        statusIds: [Int] = [],
+        archive: Bool? = nil,
+        pageSize: Int = 200,
+        page: Int = 1
+    ) async throws -> TaskListResponseDto {
         var comps = URLComponents(string: "\(IntraConfig.fixedBaseURL)/api/task")!
         var items = [
             URLQueryItem(name: "include", value: "status,priority,service"),
@@ -380,11 +387,17 @@ final class IntraApiClient {
             URLQueryItem(name: "pagesize", value: String(pageSize)),
             URLQueryItem(name: "page", value: String(page))
         ]
+        if let observerId {
+            items.insert(URLQueryItem(name: "ObserverIds", value: String(observerId)), at: 0)
+        }
         if let executorId {
             items.insert(URLQueryItem(name: "ExecutorIds", value: String(executorId)), at: 0)
         }
         if !statusIds.isEmpty {
             items.append(URLQueryItem(name: "StatusIds", value: statusIds.map(String.init).joined(separator: ",")))
+        }
+        if let archive {
+            items.append(URLQueryItem(name: "archive", value: archive ? "true" : "false"))
         }
         comps.queryItems = items
         var req = try buildRequest(path: "api/task")

@@ -117,6 +117,11 @@ class IntraApplication : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        // Ensure notification channel exists on first start for MIUI/Android notification settings
+        com.lantaservice.intra.data.worker.TicketNotificationHelper.ensureChannel(this)
+        if (sessionStorage.load()?.rememberMe == true) {
+            com.lantaservice.intra.data.worker.TicketSyncWorker.schedulePeriodic(this)
+        }
         // Eagerly register non-VPN Wi-Fi/Cellular interface callbacks at process start
         connectionManager
         // Pre-warm printer catalog, disk ticket caches, DNS, and keep-alive TLS socket in background

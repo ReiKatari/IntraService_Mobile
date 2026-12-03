@@ -22,6 +22,7 @@ struct TaskDetailView: View {
     @State private var counterSourceLabel = ""
     @State private var detectedCounterRoi: NormalizedCounterRect?
     @State private var serialNumber = ""
+    @State private var noAccess = false
     @State private var geoSnapshot: GeoAddressSnapshot?
 
     @State private var isInfoExpanded = true
@@ -59,8 +60,13 @@ struct TaskDetailView: View {
         !pendingPhotos.isEmpty ||
         !commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
         markAsRepaired ||
+        noAccess ||
         TaskSaveValidator.isValidCounter(counterValue) ||
         !serialNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func isSkipTestListAndCounter(_ d: TicketDetail?) -> Bool {
+        (d?.isCartridgeCategory == true) || noAccess
     }
 
     var body: some View {
@@ -273,6 +279,7 @@ struct TaskDetailView: View {
                                     OfflineStore.shared.removeOutboxEntry(userId: uid, taskId: taskId)
                                     repository.refreshOutboxState()
                                     markAsRepaired = false
+                                    noAccess = false
                                 }
                             }
                             .buttonStyle(.bordered)
@@ -344,6 +351,7 @@ struct TaskDetailView: View {
                         .buttonStyle(.bordered)
                     }
                 }
+                kvRow("Категория", d.categories)
                 kvRow("Сервис", d.serviceName)
                 kvRow("Заявитель", d.creatorName)
                 if let phone = d.creatorPhone, !phone.isEmpty {
@@ -483,6 +491,49 @@ struct TaskDetailView: View {
             .buttonStyle(.plain)
 
             if isDocsExpanded {
+                let skipTestListAndCounter = isSkipTestListAndCounter(d)
+
+                if d.isCartridgeCategory {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundColor(IntraColors.emeraldDeep)
+                        Text("Заявка по картриджам - тест-лист и счётчик не требуются, обязателен только АВР.")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(IntraColors.emeraldDeep)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(IntraColors.emeraldTint)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+
+                Button {
+                    noAccess.toggle()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: noAccess ? "checkmark.square.fill" : "square")
+                            .font(.title3)
+                            .foregroundColor(noAccess ? IntraColors.brandPrimary : IntraColors.textSecondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Нет доступа")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(IntraColors.textPrimary)
+                            Text("Тест-лист и счётчик не обязательны (АВР остаётся)")
+                                .font(.caption2)
+                                .foregroundColor(IntraColors.textSecondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(noAccess ? IntraColors.skyTint : IntraColors.surfaceMuted)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(noAccess ? IntraColors.brandPrimary.opacity(0.45) : IntraColors.subtleBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+
                 if d.canAttachFiles {
                     HStack(spacing: 8) {
                         Button {
@@ -504,7 +555,7 @@ struct TaskDetailView: View {
                 }
 
                 ForEach(PhotoDocumentType.allCases) { dt in
-                    photoCategoryBox(dt, detail: d)
+                    photoCategoryBox(dt, detail: d, skipTestListAndCounter: skipTestListAndCounter)
                 }
 
                 if !otherAtts.isEmpty {
@@ -524,10 +575,11 @@ struct TaskDetailView: View {
         .intraCard()
     }
 
-    private func photoCategoryBox(_ dt: PhotoDocumentType, detail: TicketDetail) -> some View {
+    private func photoCategoryBox(_ dt: PhotoDocumentType, detail: TicketDetail, skipTestListAndCounter: Bool) -> some View {
         let ofType = pendingPhotos.filter { $0.documentType == dt }
         let serverOfType = detail.attachments.filter { PhotoDocumentTypeLock.detectTypeFromFileName($0.name) == dt }
         let hasAny = !ofType.isEmpty || !serverOfType.isEmpty
+        let dtRequired = dt.isRequired && !(dt == .testList && skipTestListAndCounter)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top) {
@@ -536,13 +588,15 @@ struct TaskDetailView: View {
                         Text(dt.shortTitle).font(.subheadline.bold())
                         if hasAny {
                             IntraPill(text: "Приложено: \(ofType.count + serverOfType.count)", fg: IntraColors.emeraldDeep, bg: IntraColors.emeraldTint)
-                        } else if dt.isRequired {
+                        } else if dtRequired {
                             IntraPill(text: "Обязательно", fg: IntraColors.warningAmber, bg: IntraColors.warningTint)
                         } else {
                             IntraPill(text: "Необязательно", fg: IntraColors.textSecondary, bg: IntraColors.backgroundIce)
                         }
                     }
-                    Text(dt.descriptionText).font(.caption).foregroundColor(IntraColors.textSecondary)
+                    Text(dt == .testList && skipTestListAndCounter ? "Необязательно для этой заявки" : dt.descriptionText)
+                        .font(.caption)
+                        .foregroundColor(IntraColors.textSecondary)
                 }
                 Spacer()
                 if detail.canAttachFiles {
@@ -552,7 +606,7 @@ struct TaskDetailView: View {
                         Text(dt.captureButtonLabel).font(.caption.bold())
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(dt.isRequired ? IntraColors.emeraldSuccess : IntraColors.brandPrimary)
+                    .tint(dtRequired ? IntraColors.emeraldSuccess : IntraColors.brandPrimary)
                 }
             }
 
@@ -612,7 +666,7 @@ struct TaskDetailView: View {
             }
 
             if dt == .avr {
-                avrCounterBanner(hasAvrPhoto: !ofType.isEmpty)
+                avrCounterBanner(hasAvrPhoto: !ofType.isEmpty, isOptional: skipTestListAndCounter)
                 avrSerialBanner()
             }
         }
@@ -622,8 +676,12 @@ struct TaskDetailView: View {
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(IntraColors.subtleBorder))
     }
 
-    private func avrCounterBanner(hasAvrPhoto: Bool) -> some View {
+    private func avrCounterBanner(hasAvrPhoto: Bool, isOptional: Bool) -> some View {
         let valid = TaskSaveValidator.isValidCounter(counterValue)
+        let neutralBg = valid ? IntraColors.emeraldTint : (isOptional ? Color.white : IntraColors.warningTint)
+        let subtitle = valid
+            ? (counterSourceLabel == "AUTO" ? "Автоматически распознан на фото АВР" : "Указано инженером")
+            : (isOptional ? "Необязательно (нет доступа / картриджи)" : "Обязательно перед сохранением")
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Счётчик копий").font(.caption.bold()).foregroundColor(IntraColors.textSecondary)
@@ -638,16 +696,16 @@ struct TaskDetailView: View {
                 .font(.caption.bold())
                 .buttonStyle(.bordered)
             }
-            Text(valid ? IntraDomainLogic.groupThousands(counterValue) : "Не распознан")
+            Text(valid ? IntraDomainLogic.groupThousands(counterValue) : (isOptional ? "Не требуется" : "Не распознан"))
                 .font(.title3.bold())
                 .lineLimit(1)
                 .foregroundColor(IntraColors.textPrimary)
-            Text(valid ? (counterSourceLabel == "AUTO" ? "Автоматически распознан на фото АВР" : "Указано инженером") : "Обязательно перед сохранением")
+            Text(subtitle)
                 .font(.caption)
                 .foregroundColor(IntraColors.textSecondary)
         }
         .padding(10)
-        .background(valid ? IntraColors.emeraldTint : IntraColors.warningTint)
+        .background(neutralBg)
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
@@ -786,11 +844,13 @@ struct TaskDetailView: View {
     }
 
     private func bottomStickyBar(_ d: TicketDetail) -> some View {
+        let skipTestListAndCounter = isSkipTestListAndCounter(d)
         let readiness = TaskSaveValidator.evaluate(
             pendingPhotos: pendingPhotos,
             existingAttachments: d.attachments,
             counterValue: counterValue,
-            hasChanges: hasChanges
+            hasChanges: hasChanges,
+            skipTestListAndCounter: skipTestListAndCounter
         )
         return VStack(spacing: 8) {
             if let actionError {
@@ -798,12 +858,14 @@ struct TaskDetailView: View {
             }
             HStack(spacing: 8) {
                 IntraPill(text: (readiness.hasAvr ? "✓ " : "! ") + "АВР", fg: readiness.hasAvr ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasAvr ? IntraColors.emeraldTint : IntraColors.warningTint)
-                IntraPill(text: (readiness.hasTestList ? "✓ " : "! ") + "Тест-лист", fg: readiness.hasTestList ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasTestList ? IntraColors.emeraldTint : IntraColors.warningTint)
-                IntraPill(
-                    text: readiness.hasValidCounter ? "✓ Счётчик: \(IntraDomainLogic.groupThousands(counterValue))" : "! Счётчик",
-                    fg: readiness.hasValidCounter ? IntraColors.emeraldDeep : IntraColors.warningAmber,
-                    bg: readiness.hasValidCounter ? IntraColors.emeraldTint : IntraColors.warningTint
-                )
+                if !readiness.skipTestListAndCounter {
+                    IntraPill(text: (readiness.hasTestList ? "✓ " : "! ") + "Тест-лист", fg: readiness.hasTestList ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasTestList ? IntraColors.emeraldTint : IntraColors.warningTint)
+                    IntraPill(
+                        text: readiness.hasValidCounter ? "✓ Счётчик: \(IntraDomainLogic.groupThousands(counterValue))" : "! Счётчик",
+                        fg: readiness.hasValidCounter ? IntraColors.emeraldDeep : IntraColors.warningAmber,
+                        bg: readiness.hasValidCounter ? IntraColors.emeraldTint : IntraColors.warningTint
+                    )
+                }
             }
             .frame(maxWidth: .infinity, alignment: .center)
             Button {
@@ -847,6 +909,7 @@ struct TaskDetailView: View {
                 counterSourceLabel = queued.counterValue.isEmpty ? "" : "MANUAL"
                 serialNumber = queued.serialNumber
                 markAsRepaired = queued.newStatusId != nil
+                noAccess = queued.noAccess
                 pendingPhotos = queued.photos.map { ref in
                     let url = OfflineStore.shared.outboxPhotoURL(taskId: taskId, fileName: ref.fileName)
                     let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
@@ -909,7 +972,7 @@ struct TaskDetailView: View {
                 if let sn = res.serial?.serialNumber, serialNumber.isEmpty {
                     serialNumber = sn
                 }
-                if counterValue.isEmpty {
+                if counterValue.isEmpty && !isSkipTestListAndCounter(detail) {
                     manualCounterDraft = ""
                     showManualCounterAlert = true
                 }
@@ -969,7 +1032,8 @@ struct TaskDetailView: View {
                     counterValue: counterValue,
                     serialNumber: serialNumber,
                     pendingPhotos: pendingPhotos,
-                    geoSnapshot: geoSnapshot
+                    geoSnapshot: geoSnapshot,
+                    noAccess: noAccess
                 )
                 await MainActor.run {
                     isSaving = false

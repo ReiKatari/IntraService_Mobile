@@ -54,6 +54,7 @@ data class TaskDetailUiState(
     val showManualCounterPrompt: Boolean = false,
     val counterPromptReason: String? = null,
     val equipmentScan: EquipmentScanResult? = null,
+    val noAccess: Boolean = false,
     val isProcessingPhoto: Boolean = false,
     val isTransitioningStatus: Boolean = false,
     val isSaving: Boolean = false,
@@ -66,19 +67,27 @@ data class TaskDetailUiState(
     val isGeoExpanded: Boolean = false,
     val viewerPhoto: ViewerPhoto? = null
 ) {
+    val isCartridgeCategory: Boolean
+        get() = detail?.isCartridgeCategory == true
+
+    val skipTestListAndCounter: Boolean
+        get() = isCartridgeCategory || noAccess
+
     val hasChangesToSave: Boolean
         get() = markAsRepaired ||
             pendingPhotos.isNotEmpty() ||
             commentText.isNotBlank() ||
             counterValue.isNotBlank() ||
-            equipmentScan != null
+            equipmentScan != null ||
+            noAccess
 
     val saveReadiness: SaveReadiness
         get() = TaskSaveValidator.evaluate(
             pendingPhotos = pendingPhotos,
             existingAttachments = detail?.attachments.orEmpty(),
             counterValue = counterValue,
-            hasChanges = hasChangesToSave
+            hasChanges = hasChangesToSave,
+            skipTestListAndCounter = skipTestListAndCounter
         )
 
     val canSave: Boolean
@@ -110,7 +119,8 @@ class TaskDetailViewModel(
             geoSnapshot = initialOutbox?.geoSnapshot ?: repository.getCachedGeoSnapshot(),
             counterValue = initialOutbox?.counterValue.orEmpty(),
             counterAutoDetected = false,
-            equipmentScan = initialOutbox?.equipmentScan
+            equipmentScan = initialOutbox?.equipmentScan,
+            noAccess = initialOutbox?.noAccess ?: false
         )
     )
     val uiState: StateFlow<TaskDetailUiState> = _uiState.asStateFlow()
@@ -269,6 +279,10 @@ class TaskDetailViewModel(
 
     fun onCommentChange(value: String) {
         _uiState.update { it.copy(commentText = value, actionMessage = null) }
+    }
+
+    fun setNoAccess(enabled: Boolean) {
+        _uiState.update { it.copy(noAccess = enabled, actionMessage = null) }
     }
 
     fun toggleInfoExpanded() {
@@ -630,7 +644,9 @@ class TaskDetailViewModel(
                         actionMessage = null
                     )
                 } else {
-                    val shouldPrompt = promptManualCounterIfMissing && state.counterValue.isBlank()
+                    val shouldPrompt = promptManualCounterIfMissing &&
+                        state.counterValue.isBlank() &&
+                        !state.skipTestListAndCounter
                     state.copy(
                         isRecognizingCounter = false,
                         equipmentScan = updatedSerialScan,
@@ -763,6 +779,7 @@ class TaskDetailViewModel(
                 counterValue = state.counterValue,
                 geoSnapshot = state.geoSnapshot,
                 equipmentScan = state.equipmentScan,
+                noAccess = state.noAccess,
                 allowOfflineQueue = true,
                 forcedRecordedAtText = forcedRecordedAtText,
                 onStageChange = { stage ->
@@ -796,7 +813,8 @@ class TaskDetailViewModel(
                             counterValue = "",
                             counterAutoDetected = false,
                             detectedCounterRoi = null,
-                            equipmentScan = null
+                            equipmentScan = null,
+                            noAccess = false
                         )
                     }
                 }

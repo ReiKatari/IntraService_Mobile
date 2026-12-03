@@ -41,7 +41,8 @@ data class PendingOutboxEntry(
     val recordedAtEpochMs: Long,
     val recordedAtText: String,
     val lastError: String? = null,
-    val attemptCount: Int = 1
+    val attemptCount: Int = 1,
+    val noAccess: Boolean = false
 )
 
 @Immutable

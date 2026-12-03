@@ -31,6 +31,27 @@ export function formatLocalDateTime(date = new Date()) {
   return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${d.getFullYear()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
+export function parseApiDate(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  if (!clean) return null;
+  const aspMatch = clean.match(/^\/Date\((-?\d+)([+-]\d{4})?\)\/$/);
+  if (aspMatch) {
+    const ms = Number(aspMatch[1]);
+    return Number.isFinite(ms) ? new Date(ms) : null;
+  }
+  const isoLocalMatch = clean.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (isoLocalMatch) {
+    const [, y, mo, da, hh, mm, ss] = isoLocalMatch;
+    if (hh !== undefined && mm !== undefined) {
+      return new Date(Number(y), Number(mo) - 1, Number(da), Number(hh), Number(mm), Number(ss || 0), 0);
+    }
+    return new Date(Number(y), Number(mo) - 1, Number(da), 0, 0, 0, 0);
+  }
+  const d = new Date(clean);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 export function formatApiDateTime(raw) {
   if (!raw || typeof raw !== 'string') return '';
   const clean = raw.trim();
@@ -269,6 +290,10 @@ export const PhotoDocumentTypeLock = {
 };
 
 export const TaskSaveValidator = {
+  isCartridgeCategory(categories = '', serviceName = '', typeName = '') {
+    const combined = `${categories || ''} ${serviceName || ''} ${typeName || ''}`.toLowerCase();
+    return combined.includes('картридж');
+  },
   normalizeCounterDigits(raw) {
     return String(raw || '').replace(/\D+/g, '').slice(0, 9);
   },
@@ -276,7 +301,7 @@ export const TaskSaveValidator = {
     const clean = String(raw || '').trim();
     return clean.length >= 1 && clean.length <= 9 && /^\d+$/.test(clean);
   },
-  evaluate({ pendingPhotos = [], existingAttachments = [], counterValue = '', hasChanges = false }) {
+  evaluate({ pendingPhotos = [], existingAttachments = [], counterValue = '', hasChanges = false, skipTestListAndCounter = false }) {
     const hasPendingAvr = pendingPhotos.some((p) => p.documentType === 'AVR');
     const hasServerAvr = existingAttachments.some((a) => PhotoDocumentTypeLock.detectTypeFromFileName(a.name) === 'AVR');
     const hasPendingTest = pendingPhotos.some((p) => p.documentType === 'TEST_LIST');
@@ -284,17 +309,21 @@ export const TaskSaveValidator = {
     const hasAvr = hasPendingAvr || hasServerAvr;
     const hasTestList = hasPendingTest || hasServerTest;
     const hasValidCounter = this.isValidCounter(counterValue);
+    const skip = Boolean(skipTestListAndCounter);
     return {
       hasAvr,
       hasTestList,
       hasValidCounter,
       hasChanges,
-      isReadyToSave: Boolean(hasChanges && hasAvr && hasTestList && hasValidCounter),
+      skipTestListAndCounter: skip,
+      isReadyToSave: Boolean(hasChanges && hasAvr && (skip || (hasTestList && hasValidCounter))),
       missingItems() {
         const miss = [];
         if (!hasAvr) miss.push('АВР');
-        if (!hasTestList) miss.push('Тест-лист');
-        if (!hasValidCounter) miss.push('Счётчик копий');
+        if (!skip) {
+          if (!hasTestList) miss.push('Тест-лист');
+          if (!hasValidCounter) miss.push('Счётчик копий');
+        }
         return miss;
       }
     };
@@ -509,12 +538,17 @@ export function buildSubmissionComment({
   serialMatchNote = '',
   photoCounts = { AVR: 0, TEST_LIST: 0, CONFIG_LIST: 0 },
   geo = null,
+  noAccess = false,
   deferredRecordedAtText = null
 }) {
   const sections = [];
   const trimmedComment = String(userComment || '').trim();
   if (trimmedComment) {
     sections.push(trimmedComment);
+  }
+
+  if (noAccess && !trimmedComment.toLowerCase().includes('нет доступа')) {
+    sections.push('Примечание: Нет доступа к оборудованию (тест-лист и счётчик не приложены)');
   }
 
   const cleanCounter = TaskSaveValidator.normalizeCounterDigits(counterValue);
@@ -582,3 +616,72 @@ export function mergeActiveWithAppCompletedRepaired(activeTickets = [], appCompl
   }
   return result;
 }
+
+export function findDocumentRequiredStatusIds(statuses = []) {
+  return statuses
+    .filter((s) => normalizeStatusName(s?.Name).includes('документ'))
+    .map((s) => s.Id);
+}
+
+export function findClosedStatusIds(statuses = []) {
+  return statuses
+    .filter((s) => {
+      const k = normalizeStatusName(s?.Name);
+      return Boolean(s?.IsFinal) || k.includes('закрыт') || k.includes('отменен') || k.includes('отменён');
+    })
+    .map((s) => s.Id);
+}
+
+export const DeadlineUrgencyDetector = {
+  parseDeadlineMs(ticket) {
+    const raw = String(ticket?.deadlineRaw || '').trim();
+    if (raw) {
+      const d = parseApiDate(raw);
+      if (d) {
+        if (!raw.includes(':') && !raw.includes('T') && !raw.startsWith('/Date(')) {
+          d.setHours(23, 59, 0, 0);
+        }
+        return d.getTime();
+      }
+    }
+    const text = String(ticket?.deadlineText || '').trim();
+    if (!text || text.toLowerCase() === 'без срока') return null;
+    const m = /^(\d{2})\.(\d{2})\.(\d{4})(?:\s+(\d{2}):(\d{2}))?$/.exec(text);
+    if (m) {
+      const hh = m[4] ? Number(m[4]) : 23;
+      const mm = m[5] ? Number(m[5]) : 59;
+      return new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]), hh, mm, 0, 0).getTime();
+    }
+    const d2 = parseApiDate(text);
+    return d2 ? d2.getTime() : null;
+  },
+
+  deadlineAlertKey(ticket) {
+    const stamp = String(ticket?.deadlineRaw || '').trim() || String(ticket?.deadlineText || '').trim();
+    return `${ticket?.id}|${stamp}`;
+  },
+
+  findNewTickets(previousSeenIds = new Set(), currentTickets = []) {
+    if (!previousSeenIds || previousSeenIds.size === 0) return [];
+    return currentTickets.filter(
+      (t) => t && !previousSeenIds.has(t.id) && !t.hasHadRepairedStatus && !t.isClosed && !t.isObserverTicket
+    );
+  },
+
+  findUrgentDeadlines(tickets = [], nowMs = Date.now(), alreadyAlertedKeys = new Set(), thresholdMinutes = 60) {
+    const urgent = [];
+    for (const ticket of tickets) {
+      if (!ticket || ticket.hasHadRepairedStatus || ticket.isClosed || ticket.isObserverTicket) continue;
+      const dlMs = this.parseDeadlineMs(ticket);
+      if (dlMs == null) continue;
+      const minutesLeft = Math.floor((dlMs - nowMs) / 60000);
+      if (minutesLeft >= 0 && minutesLeft <= thresholdMinutes) {
+        const alertKey = this.deadlineAlertKey(ticket);
+        if (!alreadyAlertedKeys.has(alertKey)) {
+          urgent.push({ ticket, minutesLeft, alertKey });
+        }
+      }
+    }
+    return urgent;
+  }
+};

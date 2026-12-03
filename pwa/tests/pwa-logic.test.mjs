@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DeadlineUrgencyDetector,
   PhotoDocumentTypeLock,
   TaskSaveValidator,
   buildSubmissionComment,
@@ -13,6 +14,8 @@ import {
   extractFileTokensFromRaw,
   extractTicketAddress,
   findBestRepairedTarget,
+  findClosedStatusIds,
+  findDocumentRequiredStatusIds,
   isAllowedListStatusName,
   isDirectRepairedEligibleStatus,
   isVpnBlockedHttpStatus,
@@ -219,7 +222,73 @@ test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW 
   const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
-  assert.ok(indexHtml.includes('?v=2.4.1'));
-  assert.ok(swJs.includes("'intra-pwa-2.4.1'"));
+  assert.ok(indexHtml.includes('?v=2.5.0'));
+  assert.ok(swJs.includes("'intra-pwa-2.5.0'"));
   assert.ok(swJs.includes("cache: 'no-cache'"));
+  assert.ok(swJs.includes('notificationclick'));
+});
+
+test('2.5.0 cartridge/noAccess validator, comment, deadline alerts, and filters', () => {
+  assert.equal(TaskSaveValidator.isCartridgeCategory('Картриджи'), true);
+  assert.equal(TaskSaveValidator.isCartridgeCategory('Замена картриджей', 'ТО', ''), true);
+  assert.equal(TaskSaveValidator.isCartridgeCategory('Ремонт МФУ', 'Печать', 'Инцидент'), false);
+
+  const avrOnly = [{ documentType: 'AVR' }];
+  const blocked = TaskSaveValidator.evaluate({
+    pendingPhotos: avrOnly,
+    existingAttachments: [],
+    counterValue: '',
+    hasChanges: true,
+    skipTestListAndCounter: false
+  });
+  assert.equal(blocked.isReadyToSave, false);
+  assert.deepEqual(blocked.missingItems(), ['Тест-лист', 'Счётчик копий']);
+
+  const skippedOk = TaskSaveValidator.evaluate({
+    pendingPhotos: avrOnly,
+    existingAttachments: [],
+    counterValue: '',
+    hasChanges: true,
+    skipTestListAndCounter: true
+  });
+  assert.equal(skippedOk.isReadyToSave, true);
+  assert.deepEqual(skippedOk.missingItems(), []);
+
+  const skippedMissingAvr = TaskSaveValidator.evaluate({
+    pendingPhotos: [],
+    existingAttachments: [],
+    counterValue: '',
+    hasChanges: true,
+    skipTestListAndCounter: true
+  });
+  assert.equal(skippedMissingAvr.isReadyToSave, false);
+  assert.deepEqual(skippedMissingAvr.missingItems(), ['АВР']);
+
+  const noAccessComment = buildSubmissionComment({
+    userComment: 'Нет ключей у охраны',
+    noAccess: true
+  });
+  assert.ok(noAccessComment.includes('Примечание: Нет доступа к оборудованию (тест-лист и счётчик не приложены)'));
+
+  const nowMs = new Date(2026, 11, 3, 15, 0, 0).getTime();
+  const tickets = [
+    { id: 10, name: 'T10', deadlineRaw: '2026-12-03T15:40:00', deadlineText: '03.12.2026 15:40' },
+    { id: 11, name: 'T11', deadlineRaw: '2026-12-03T15:00:30', deadlineText: '03.12.2026 15:00' },
+    { id: 12, name: 'T12', deadlineRaw: '2026-12-03T16:45:00', deadlineText: '03.12.2026 16:45' },
+    { id: 13, name: 'T13', deadlineRaw: '2026-12-03T15:25:00', deadlineText: '03.12.2026 15:25', isClosed: true },
+    { id: 14, name: 'T14', deadlineRaw: '2026-12-03T15:25:00', deadlineText: '03.12.2026 15:25', isObserverTicket: true }
+  ];
+  const urgent = DeadlineUrgencyDetector.findUrgentDeadlines(tickets, nowMs, new Set(), 60);
+  assert.deepEqual(urgent.map((u) => u.ticket.id), [10, 11]);
+  const added = DeadlineUrgencyDetector.findNewTickets(new Set([10, 11]), tickets);
+  assert.deepEqual(added.map((t) => t.id), [12]);
+
+  const statuses = [
+    { Id: 11, Name: 'Доведена до СП' },
+    { Id: 18, Name: 'Требуется документ' },
+    { Id: 40, Name: 'Закрыта', IsFinal: true }
+  ];
+  assert.deepEqual(findDocumentRequiredStatusIds(statuses), [18]);
+  assert.deepEqual(findClosedStatusIds(statuses), [40]);
+  assert.equal(isDirectRepairedEligibleStatus('Требуется документ'), true);
 });
