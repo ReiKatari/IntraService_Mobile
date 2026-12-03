@@ -26,7 +26,7 @@
           "date": "2026-12-03",
           "localizedDescription": "IntraService Mobile 2.7.0: 6 единых крупных переключателей со счётчиками сразу (В работе, Выполнено, Требуется документ, В наблюдателях, Закрытые, Отклонена), отдельный раздел Отклонена без смешивания с наблюдателями/закрытыми, сквозной поиск по всем переключателям и улучшенный запрос системных уведомлений.",
           "downloadURL": "https://github.com/ReiKatari/IntraService_Mobile/releases/download/v2.7.0/IntraService-Mobile-iOS-2.7.0.ipa",
-          "size": 2979241,
+          "size": 2990375,
           "minOSVersion": "16.0"
         },
         {
