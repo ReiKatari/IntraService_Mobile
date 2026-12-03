@@ -320,7 +320,7 @@ enum IntraDomainLogic {
     }
 
     static func isRejectedStatusName(_ statusName: String?) -> Bool {
-        let norm = normalizeStatusName(statusName)
+        let norm = normalizeStatusName(statusName ?? "")
         return norm.contains("отклон") || norm.contains("отмен")
     }
 

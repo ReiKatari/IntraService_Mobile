@@ -322,10 +322,10 @@ final class IntraRepository: ObservableObject {
             : ((try? await fetchPagedTasks(executorId: session.userId, statusIds: rejectedIds, archive: true, changedMoreThan: sinceDate, maxPages: 3)) ?? [])
 
         let openTasks = try await openReq
-        let doneTasks = await doneLiveReq + doneArchReq
+        let doneTasks = (await doneLiveReq) + (await doneArchReq)
         let docTasks = await docReq
-        let obsTasks = await obsLiveReq + obsArchReq
-        let rejTasks = await rejLiveReq + rejArchReq
+        let obsTasks = (await obsLiveReq) + (await obsArchReq)
+        let rejTasks = (await rejLiveReq) + (await rejArchReq)
 
         var seenOpen = Set<Int>()
         var rawActive: [TicketItem] = []
