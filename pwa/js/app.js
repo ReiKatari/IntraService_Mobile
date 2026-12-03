@@ -8,17 +8,18 @@ import {
 import {
   DeadlineUrgencyDetector,
   PhotoDocumentTypeLock,
+  TICKET_TABS,
   TaskSaveValidator,
   WarehouseSelectorLogic,
   buildCustomFieldsUpdatePayload,
   compareSerialWithTicket,
+  computeUnifiedTicketBucketsAndSearch,
   extractExpectedSerialFromTicket,
   formatLocalDateTime,
   groupThousands,
   isDirectRepairedEligibleStatus,
   parsePartRowsFromFields,
   priorityDotClass,
-  resolveTabForFilter,
   statusPillVariant
 } from './formatters.js';
 import { extractSerialFromLines, normalizePrinterSerial } from './ocrParsers.js';
@@ -69,26 +70,31 @@ function initialsOf(name) {
   return (parts[0]?.[0] || 'И').toUpperCase();
 }
 
-const TICKET_FILTERS = [
-  { key: 'ALL', label: 'Все', icon: 'taskAlt' },
-  { key: 'REQUIRES_DOCUMENT', label: 'Требуется документ', icon: 'description' },
-  { key: 'OBSERVER', label: 'В наблюдателях', icon: 'visibility' },
-  { key: 'CLOSED', label: 'Закрытые', icon: 'archive' }
-];
-
 function getNotifPermState() {
   if (typeof Notification === 'undefined') return 'unsupported';
   return Notification.permission || 'default';
 }
 
+function emptyBucketsFromCache() {
+  const cached = repo.getCachedTickets();
+  return {
+    IN_WORK: cached.filter((t) => !t.hasHadRepairedStatus && !t.isClosed && !t.isRejected),
+    COMPLETED: cached.filter((t) => (t.hasHadRepairedStatus || t.isClosed) && !t.isRejected),
+    REQUIRES_DOCUMENT: [],
+    OBSERVER: [],
+    CLOSED: [],
+    REJECTED: []
+  };
+}
+
 const repo = new IntraRepository();
-const filterCache = new Map();
 
 const state = {
   screen: repo.session ? 'LIST' : 'LOGIN',
   locationStatus: 'PROMPT',
   forcedLogoutMessage: null,
   notificationPermission: getNotifPermState(),
+  inAppAlertsEnabled: localStorage.getItem('intra_pwa_inapp_alerts') === '1',
 
   // Login
   loginInput: StorageService.loadRememberedCredentials().login || '',
@@ -100,12 +106,13 @@ const state = {
   loginVpnHint: false,
 
   // List
-  selectedFilter: 'ALL',
+  buckets: emptyBucketsFromCache(),
   tickets: repo.getCachedTickets(),
   listLoading: false,
   listRefreshing: false,
-  selectedTab: 'WITHOUT_REPAIRED',
+  selectedTab: 'IN_WORK',
   searchQuery: '',
+  searchScopedToTab: false,
   lastUpdatedTime: '',
   listError: null,
   listVpnHint: false,
@@ -162,9 +169,30 @@ let autoRefreshTimer = null;
 let countdownTimer = null;
 let deadlineWatchTimer = null;
 
+function playAlertTone() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.24);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.25);
+  } catch {}
+}
+
 async function deliverBrowserNotification(title, body, tag, taskId) {
   showToast(`${title}: ${body}`, 'info');
-  if (getNotifPermState() !== 'granted') return false;
+  if (state.inAppAlertsEnabled) {
+    playAlertTone();
+  }
+  if (getNotifPermState() !== 'granted') return state.inAppAlertsEnabled;
   try {
     if ('serviceWorker' in navigator) {
       const reg = await navigator.serviceWorker.getRegistration();
@@ -196,9 +224,9 @@ async function deliverBrowserNotification(title, body, tag, taskId) {
 
 async function processWebNotificationsForTickets(userId, activeTickets) {
   if (!userId || !Array.isArray(activeTickets)) return;
-  if (getNotifPermState() !== 'granted') return;
+  if (getNotifPermState() !== 'granted' && !state.inAppAlertsEnabled) return;
 
-  const cleanActive = activeTickets.filter((t) => t && !t.isClosed && !t.isObserverTicket);
+  const cleanActive = activeTickets.filter((t) => t && !t.isClosed && !t.isRejected && !t.isObserverTicket);
   const currentIds = cleanActive.map((t) => Number(t.id)).filter(Number.isFinite);
   const { seeded, ids: prevSeenArr } = StorageService.loadNotifSeenIds(userId);
   const prevSeenSet = new Set(prevSeenArr);
@@ -246,26 +274,61 @@ async function processWebNotificationsForTickets(userId, activeTickets) {
   StorageService.saveAlertedDeadlines(userId, Array.from(alertedSet));
 }
 
-async function requestNotificationPermission(interactive = false) {
+function handleNotifPermResult(result, interactive) {
+  state.notificationPermission = result || getNotifPermState();
+  try {
+    localStorage.setItem('intra_pwa_notif_prompt_seen', '1');
+  } catch {}
+  if (state.notificationPermission === 'granted') {
+    if (state.modal?.kind === 'NOTIF_FIRST_PROMPT' || state.modal?.kind === 'NOTIF_RESET_HELP') {
+      state.modal = null;
+      renderModal();
+    }
+    if (interactive) showToast('Уведомления о заявках и сроках включены', 'success');
+    if (repo.session) {
+      const baseline = state.buckets.IN_WORK?.length ? state.buckets.IN_WORK : repo.getCachedTickets();
+      processWebNotificationsForTickets(repo.session.userId, baseline).catch(() => {});
+    }
+  } else if (interactive && state.notificationPermission === 'denied') {
+    state.modal = { kind: 'NOTIF_RESET_HELP' };
+    renderModal();
+  }
+  render();
+}
+
+function requestNotificationPermissionSync(interactive = true) {
   if (typeof Notification === 'undefined') {
     state.notificationPermission = 'unsupported';
-    return 'unsupported';
+    if (interactive) {
+      state.modal = { kind: 'NOTIF_RESET_HELP' };
+      renderModal();
+    }
+    render();
+    return;
+  }
+  const current = getNotifPermState();
+  if (current === 'denied') {
+    state.notificationPermission = 'denied';
+    if (interactive) {
+      state.modal = { kind: 'NOTIF_RESET_HELP' };
+      renderModal();
+    }
+    render();
+    return;
   }
   try {
-    const result = await Notification.requestPermission();
-    state.notificationPermission = result || getNotifPermState();
-    if (state.notificationPermission === 'granted') {
-      if (interactive) showToast('Уведомления о заявках и сроках включены', 'success');
-      if (repo.session) {
-        const baseline = filterCache.get('ALL') || repo.getCachedTickets();
-        await processWebNotificationsForTickets(repo.session.userId, baseline);
-      }
-    } else if (interactive && state.notificationPermission === 'denied') {
-      showToast('Разрешите уведомления в настройках браузера / iPhone Safari', 'error');
+    const maybePromise = Notification.requestPermission((legacyRes) => {
+      handleNotifPermResult(legacyRes, interactive);
+    });
+    if (maybePromise && typeof maybePromise.then === 'function') {
+      maybePromise
+        .then((res) => handleNotifPermResult(res, interactive))
+        .catch(() => handleNotifPermResult(getNotifPermState(), interactive));
     }
   } catch {
-    state.notificationPermission = getNotifPermState();
+    handleNotifPermResult(getNotifPermState(), interactive);
   }
+}
   if (interactive) render();
   return state.notificationPermission;
 }
@@ -370,9 +433,6 @@ async function requestGeoOnLogin() {
 async function handleLoginSubmit(ev) {
   ev?.preventDefault();
   if (state.loginLoading) return;
-  if (getNotifPermState() === 'default') {
-    requestNotificationPermission(false).catch(() => {});
-  }
   if (state.locationStatus !== 'READY') {
     await requestGeoOnLogin();
     if (state.locationStatus !== 'READY') return;
@@ -386,8 +446,10 @@ async function handleLoginSubmit(ev) {
     await repo.login(state.loginInput, state.passwordInput, state.rememberMe);
     state.screen = 'LIST';
     state.loginLoading = false;
-    state.tickets = repo.getCachedTickets();
+    state.buckets = emptyBucketsFromCache();
+    state.tickets = state.buckets[state.selectedTab] || [];
     await refreshOutboxState();
+    maybeOfferFirstNotifPrompt();
     render();
     loadTickets(false);
   } catch (err) {
@@ -398,12 +460,20 @@ async function handleLoginSubmit(ev) {
   }
 }
 
+function maybeOfferFirstNotifPrompt() {
+  if (getNotifPermState() === 'default' && !localStorage.getItem('intra_pwa_notif_prompt_seen') && !state.modal) {
+    state.modal = { kind: 'NOTIF_FIRST_PROMPT' };
+    renderModal();
+  }
+}
+
 async function loadTickets(isRefresh = false) {
   if (!repo.session) return;
-  const activeFilter = state.selectedFilter || 'ALL';
+  const activeTab = state.selectedTab || 'IN_WORK';
+  const currentList = state.buckets[activeTab] || [];
   if (isRefresh) {
     state.listRefreshing = true;
-  } else if (state.tickets.length === 0) {
+  } else if (currentList.length === 0) {
     state.listLoading = true;
   }
   state.listError = null;
@@ -415,56 +485,31 @@ async function loadTickets(isRefresh = false) {
   }
 
   try {
-    const items = activeFilter === 'ALL'
-      ? await repo.loadOpenTickets()
-      : await repo.loadFilteredTickets(activeFilter);
-    filterCache.set(activeFilter, items);
-    if (state.selectedFilter !== activeFilter) return;
-    state.tickets = items;
+    const buckets = await repo.loadAllTicketBuckets();
+    state.buckets = buckets;
+    state.tickets = buckets[state.selectedTab] || [];
     state.lastUpdatedTime = formatLocalDateTime();
     state.listError = null;
     state.listVpnHint = false;
-    if (activeFilter === 'OBSERVER') {
-      const doneCount = items.filter((t) => Boolean(t.hasHadRepairedStatus || t.isClosed)).length;
-      const openCount = items.length - doneCount;
-      state.selectedTab = resolveTabForFilter('OBSERVER', state.selectedTab, openCount, doneCount);
-    }
-    if (activeFilter === 'ALL') {
-      processWebNotificationsForTickets(repo.session.userId, items).catch(() => {});
-      repo.resolveRepairedHistoryForTickets(items).then((enriched) => {
-        if (enriched && state.screen === 'LIST' && state.selectedFilter === 'ALL') {
-          state.tickets = repo.getCachedTickets();
-          filterCache.set('ALL', state.tickets);
-          processWebNotificationsForTickets(repo.session.userId, state.tickets).catch(() => {});
-          render();
-        }
-      }).catch(() => {});
-    }
+    processWebNotificationsForTickets(repo.session.userId, buckets.IN_WORK).catch(() => {});
+    repo.resolveRepairedHistoryForTickets(buckets.IN_WORK).then((enriched) => {
+      if (enriched && state.screen === 'LIST') {
+        const curOpen = repo.getCachedTickets().filter((t) => !t.hasHadRepairedStatus && !t.isClosed && !t.isRejected);
+        state.buckets = { ...state.buckets, IN_WORK: curOpen };
+        state.tickets = state.buckets[state.selectedTab] || [];
+        processWebNotificationsForTickets(repo.session.userId, curOpen).catch(() => {});
+        render();
+      }
+    }).catch(() => {});
   } catch (err) {
-    if (state.selectedFilter !== activeFilter) return;
     state.listError = err.message || 'Не удалось загрузить заявки';
     state.listVpnHint = Boolean(err.isVpnSuspected);
   } finally {
-    if (state.selectedFilter === activeFilter) {
-      state.listLoading = false;
-      state.listRefreshing = false;
-      await refreshOutboxState();
-      render();
-    }
+    state.listLoading = false;
+    state.listRefreshing = false;
+    await refreshOutboxState();
+    render();
   }
-}
-
-function selectFilter(filterKey) {
-  if (state.selectedFilter === filterKey) return;
-  state.selectedFilter = filterKey;
-  state.selectedTab = resolveTabForFilter(filterKey, state.selectedTab);
-  const cached = filterCache.get(filterKey);
-  state.tickets = cached || (filterKey === 'ALL' ? repo.getCachedTickets() : []);
-  state.listError = null;
-  state.listVpnHint = false;
-  state.listLoading = state.tickets.length === 0;
-  render();
-  loadTickets(false);
 }
 
 async function syncOutboxWithUi() {
@@ -1052,14 +1097,11 @@ async function handleSaveTicket() {
 
     revokePendingUrls();
     state.screen = 'LIST';
-    state.tickets = state.selectedFilter === 'ALL' ? repo.getCachedTickets() : state.tickets;
     if (result.movedToRepairedTab) {
-      state.selectedFilter = 'ALL';
-      state.selectedTab = 'HAD_REPAIRED';
+      state.selectedTab = 'COMPLETED';
     }
     state.isSaving = false;
     state.savingStage = '';
-    filterCache.clear();
     render();
     loadTickets(false);
   } catch (err) {
@@ -1216,48 +1258,20 @@ function renderLogin() {
 }
 
 function getFilteredTickets() {
-  const q = state.searchQuery.trim().toLowerCase();
-  const base = state.tickets;
-  const withoutRep = [];
-  const hadRep = [];
-  let totalWithout = 0;
-  let totalHad = 0;
-
-  for (const t of base) {
-    if (t.hasHadRepairedStatus) totalHad += 1;
-    else totalWithout += 1;
-
-    const matches = !q || (
-      String(t.id).includes(q) ||
-      t.name.toLowerCase().includes(q) ||
-      t.serviceName.toLowerCase().includes(q) ||
-      (t.categories || '').toLowerCase().includes(q) ||
-      t.creatorName.toLowerCase().includes(q) ||
-      t.statusName.toLowerCase().includes(q) ||
-      t.descriptionPreview.toLowerCase().includes(q)
-    );
-    if (matches) {
-      if (t.hasHadRepairedStatus || t.isClosed) hadRep.push(t);
-      else withoutRep.push(t);
-    }
-  }
-  totalWithout = 0;
-  totalHad = 0;
-  for (const t of base) {
-    if (t.hasHadRepairedStatus || t.isClosed) totalHad += 1;
-    else totalWithout += 1;
-  }
-  return {
-    totalWithout,
-    totalHad,
-    visible: state.selectedTab === 'HAD_REPAIRED' ? hadRep : withoutRep
-  };
+  return computeUnifiedTicketBucketsAndSearch({
+    buckets: state.buckets,
+    selectedTab: state.selectedTab,
+    searchQuery: state.searchQuery,
+    searchScopedToTab: state.searchScopedToTab
+  });
 }
 
 function renderList() {
   const user = repo.session;
-  const { totalWithout, totalHad, visible } = getFilteredTickets();
+  const { tabCounts, totalSearchMatches, selectedTabMatchCount, visibleTickets: visible } = getFilteredTickets();
   const activeBusy = state.listLoading || state.listRefreshing || state.isSyncingOutbox;
+  const hasSearch = Boolean(state.searchQuery.trim());
+  const activeTabMeta = TICKET_TABS.find((t) => t.key === state.selectedTab) || TICKET_TABS[0];
 
   return `
     <header class="intra-header">
@@ -1293,7 +1307,7 @@ function renderList() {
       <div class="controls-inner">
         <div class="input-box">
           <span class="input-ico">${svgIcon('search', 18)}</span>
-          <input id="search-input" type="text" placeholder="Поиск по номеру, названию, сервису..." value="${esc(state.searchQuery)}">
+          <input id="search-input" type="text" placeholder="Поиск по всем разделам..." value="${esc(state.searchQuery)}">
           ${state.searchQuery ? `
             <button type="button" id="clear-search-btn" style="color:var(--text-secondary);padding:4px;" title="Очистить">
               ${svgIcon('close', 16)}
@@ -1301,27 +1315,30 @@ function renderList() {
           ` : ''}
         </div>
 
-        <div class="tabs-grid">
-          <button type="button" class="tab-btn ${state.selectedTab === 'WITHOUT_REPAIRED' ? 'active-blue' : ''}" data-tab="WITHOUT_REPAIRED">
-            В работе <span class="tab-count">${totalWithout}</span>
-          </button>
-          <button type="button" class="tab-btn ${state.selectedTab === 'HAD_REPAIRED' ? 'active-emerald' : ''}" data-tab="HAD_REPAIRED">
-            Выполнено <span class="tab-count">${totalHad}</span>
-          </button>
-        </div>
-
-        <div class="filter-chips-row" role="tablist" aria-label="Фильтры заявок">
-          ${TICKET_FILTERS.map((f) => {
-            const active = state.selectedFilter === f.key;
+        <div class="tabs-grid-6" role="tablist" aria-label="Разделы заявок">
+          ${TICKET_TABS.map((t) => {
+            const active = state.selectedTab === t.key;
+            const activeCls = active ? `active-${t.tone}` : '';
+            const countVal = tabCounts[t.key] ?? 0;
             return `
-              <button type="button" class="filter-chip ${active ? 'active' : ''}" data-filter-key="${f.key}">
-                ${svgIcon(f.icon, 14)}
-                <span>${esc(f.label)}</span>
-                ${active && f.key !== 'ALL' ? `<span class="filter-chip-count">${visible.length}</span>` : ''}
+              <button type="button" class="tab-btn ${activeCls}" data-tab="${t.key}">
+                <span class="tab-btn-label">${esc(t.label)}</span>
+                <span class="tab-count">${countVal}</span>
               </button>
             `;
           }).join('')}
         </div>
+
+        ${hasSearch ? `
+          <div class="search-scope-bar">
+            <span>${state.searchScopedToTab
+              ? `Раздел «${esc(activeTabMeta.label)}»: найдено ${selectedTabMatchCount}`
+              : `Поиск по всем разделам: найдено ${totalSearchMatches}`}</span>
+            ${state.searchScopedToTab && totalSearchMatches > selectedTabMatchCount ? `
+              <button type="button" class="search-scope-btn" id="search-show-all-btn">Показать все (${totalSearchMatches})</button>
+            ` : ''}
+          </div>
+        ` : ''}
 
         <div class="refresh-meta">
           <span style="display:inline-flex;align-items:center;"><span class="live-dot"></span>Автообновление: 1 мин</span>
@@ -1333,11 +1350,11 @@ function renderList() {
     ${activeBusy ? '<div class="progress-line"><div class="progress-line-bar"></div></div>' : ''}
 
     <main class="page-list">
-      ${state.notificationPermission !== 'granted' && state.notificationPermission !== 'unsupported' ? `
+      ${state.notificationPermission !== 'granted' && state.notificationPermission !== 'unsupported' && !state.inAppAlertsEnabled ? `
         <div class="notif-perm-bar">
           <span style="display:inline-flex;align-items:center;gap:7px;">
             <span style="color:var(--amber);display:inline-flex;">${svgIcon('notificationsOff', 18)}</span>
-            <span>Уведомления о заявках и сроках отключены</span>
+            <span>${state.notificationPermission === 'denied' ? 'Уведомления заблокированы в браузере' : 'Уведомления о заявках и сроках отключены'}</span>
           </span>
           <button type="button" class="notif-perm-btn" id="enable-notif-btn">Включить</button>
         </div>
@@ -2457,6 +2474,92 @@ function renderModal() {
     return;
   }
 
+  if (m.kind === 'NOTIF_FIRST_PROMPT') {
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <strong style="font-size:18px;">Уведомления о заявках и сроках</strong>
+          <p style="font-size:14px;color:var(--text-secondary);line-height:1.45;">
+            Разрешите системные уведомления, чтобы сразу получать сигнал о новых заявках и предупреждение за 1 час до истечения срока.
+          </p>
+          <div style="display:flex;gap:10px;">
+            <button type="button" class="btn btn-outline" style="flex:1;" id="notif-prompt-later">Позже</button>
+            <button type="button" class="btn btn-primary" style="flex:1.4;" id="notif-prompt-allow">Включить уведомления</button>
+          </div>
+        </div>
+      </div>
+    `;
+    modalRoot.querySelector('#notif-prompt-later').onclick = () => {
+      try { localStorage.setItem('intra_pwa_notif_prompt_seen', '1'); } catch {}
+      state.modal = null;
+      renderModal();
+    };
+    modalRoot.querySelector('#notif-prompt-allow').onclick = () => {
+      requestNotificationPermissionSync(true);
+    };
+    return;
+  }
+
+  if (m.kind === 'NOTIF_RESET_HELP') {
+    const ios = isIosDevice();
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:17px;">Сброс блокировки уведомлений</strong>
+            <button type="button" id="close-notif-help">${svgIcon('close', 20)}</button>
+          </div>
+          <p style="font-size:13px;color:var(--text-secondary);line-height:1.45;">
+            Браузер ранее запретил уведомления для этого сайта - политикой браузеров сайт не может сам сбросить запрет. Сделайте 2 шага:
+          </p>
+          <div style="background:var(--bg-ice);border:1px solid var(--subtle-border);border-radius:12px;padding:10px 12px;font-size:13px;line-height:1.5;color:var(--text-primary);">
+            ${ios ? `
+              1. Откройте на iPhone <strong>Настройки -> Уведомления -> IntraService</strong> и включите <strong>Допуск уведомлений</strong>.<br>
+              2. Если открыто в Safari (не на экране «Домой»), сначала добавьте сайт: <strong>Поделиться -> На экран «Домой»</strong>.
+            ` : `
+              1. Нажмите на иконку настроек сайта/замка слева от адреса <strong>lantaservice.github.io</strong>.<br>
+              2. Переключите пункт <strong>«Уведомления»</strong> в положение <strong>«Разрешить»</strong> (или нажмите «Сбросить разрешения»).
+            `}
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <button type="button" class="btn btn-primary" id="notif-help-recheck">Проверить снова</button>
+            <button type="button" class="btn btn-outline" id="notif-help-inapp">Включить звуковые оповещения в окне</button>
+          </div>
+        </div>
+      </div>
+    `;
+    modalRoot.querySelector('#close-notif-help').onclick = () => { state.modal = null; renderModal(); };
+    modalRoot.querySelector('#notif-help-recheck').onclick = () => {
+      const cur = getNotifPermState();
+      state.notificationPermission = cur;
+      if (cur === 'granted') {
+        state.modal = null;
+        renderModal();
+        showToast('Уведомления разрешены и включены', 'success');
+        if (repo.session) {
+          processWebNotificationsForTickets(repo.session.userId, state.buckets.IN_WORK).catch(() => {});
+        }
+        render();
+      } else if (cur === 'default') {
+        state.modal = null;
+        renderModal();
+        requestNotificationPermissionSync(true);
+      } else {
+        showToast('В настройках браузера всё ещё стоит запрет на уведомления', 'error');
+      }
+    };
+    modalRoot.querySelector('#notif-help-inapp').onclick = () => {
+      state.inAppAlertsEnabled = true;
+      try { localStorage.setItem('intra_pwa_inapp_alerts', '1'); } catch {}
+      playAlertTone();
+      state.modal = null;
+      renderModal();
+      showToast('Звуковые и экранные оповещения о новых заявках и сроках включены', 'success');
+      render();
+    };
+    return;
+  }
+
   if (m.kind === 'IMAGE_PREVIEW') {
     modalRoot.innerHTML = `
       <div class="modal-backdrop" id="preview-backdrop">
@@ -2504,6 +2607,7 @@ function bindEvents() {
     const searchEl = document.getElementById('search-input');
     searchEl?.addEventListener('input', (e) => {
       state.searchQuery = e.target.value;
+      state.searchScopedToTab = false;
       const pos = e.target.selectionStart;
       render();
       const restored = document.getElementById('search-input');
@@ -2515,37 +2619,30 @@ function bindEvents() {
 
     document.getElementById('clear-search-btn')?.addEventListener('click', () => {
       state.searchQuery = '';
+      state.searchScopedToTab = false;
       render();
       document.getElementById('search-input')?.focus();
+    });
+
+    document.getElementById('search-show-all-btn')?.addEventListener('click', () => {
+      state.searchScopedToTab = false;
+      render();
     });
 
     document.querySelectorAll('[data-tab]').forEach((b) => {
       b.addEventListener('click', () => {
         const nextTab = b.dataset.tab;
-        const { totalHad } = getFilteredTickets();
-        const needReset = (nextTab === 'WITHOUT_REPAIRED' && state.selectedFilter === 'CLOSED') ||
-          (nextTab === 'HAD_REPAIRED' && state.selectedFilter === 'REQUIRES_DOCUMENT' && totalHad === 0);
         state.selectedTab = nextTab;
-        if (needReset) {
-          state.selectedFilter = 'ALL';
-          state.tickets = filterCache.get('ALL') || repo.getCachedTickets();
-          state.listLoading = state.tickets.length === 0;
-          render();
-          loadTickets(false);
-        } else {
-          render();
+        if (state.searchQuery.trim()) {
+          state.searchScopedToTab = true;
         }
-      });
-    });
-
-    document.querySelectorAll('[data-filter-key]').forEach((b) => {
-      b.addEventListener('click', () => {
-        selectFilter(b.dataset.filterKey);
+        state.tickets = state.buckets[nextTab] || [];
+        render();
       });
     });
 
     document.getElementById('enable-notif-btn')?.addEventListener('click', () => {
-      requestNotificationPermission(true);
+      requestNotificationPermissionSync(true);
     });
 
     document.getElementById('list-refresh-btn')?.addEventListener('click', () => loadTickets(true));
@@ -2570,7 +2667,7 @@ function bindEvents() {
     document.getElementById('detail-back-btn')?.addEventListener('click', () => {
       revokePendingUrls();
       state.screen = 'LIST';
-      state.tickets = repo.getCachedTickets();
+      state.tickets = state.buckets[state.selectedTab] || repo.getCachedTickets();
       render();
     });
     document.getElementById('detail-refresh-btn')?.addEventListener('click', () => reloadDetailPreservingEdits());
@@ -2830,7 +2927,7 @@ async function bootstrap() {
     render();
   };
   repo.onOutboxSynced = ({ movedToRepairedTab }) => {
-    if (movedToRepairedTab) state.selectedTab = 'HAD_REPAIRED';
+    if (movedToRepairedTab) state.selectedTab = 'COMPLETED';
   };
 
   window.addEventListener('online', () => {
@@ -2842,9 +2939,16 @@ async function bootstrap() {
   await verifyLocationGate();
   await refreshOutboxState();
 
-  if (getNotifPermState() === 'default') {
-    requestNotificationPermission(false).catch(() => {});
-  }
+  try {
+    if (navigator.permissions?.query) {
+      navigator.permissions.query({ name: 'notifications' }).then((status) => {
+        status.onchange = () => {
+          state.notificationPermission = getNotifPermState();
+          render();
+        };
+      }).catch(() => {});
+    }
+  } catch {}
 
   const openTaskParam = Number(new URLSearchParams(window.location.search).get('openTask') || 0);
   if ('serviceWorker' in navigator) {
@@ -2869,7 +2973,10 @@ async function bootstrap() {
       openTicketDetail(openTaskParam);
     } else {
       state.screen = 'LIST';
+      state.buckets = emptyBucketsFromCache();
+      state.tickets = state.buckets[state.selectedTab] || [];
       render();
+      maybeOfferFirstNotifPrompt();
       loadTickets(false);
     }
   } else {
@@ -2886,8 +2993,8 @@ async function bootstrap() {
   }, AUTO_REFRESH_INTERVAL_MS);
 
   deadlineWatchTimer = setInterval(() => {
-    if (repo.session && state.selectedFilter === 'ALL') {
-      const activeList = filterCache.get('ALL') || state.tickets;
+    if (repo.session) {
+      const activeList = state.buckets.IN_WORK?.length ? state.buckets.IN_WORK : repo.getCachedTickets();
       if (Array.isArray(activeList) && activeList.length > 0) {
         processWebNotificationsForTickets(repo.session.userId, activeList).catch(() => {});
       }

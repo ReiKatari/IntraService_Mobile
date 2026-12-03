@@ -627,50 +627,115 @@ button:disabled {
   gap: 10px;
 }
 
-.tabs-grid {
+.tabs-grid,
+.tabs-grid-6 {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
   background: var(--bg-ice);
   border: 1px solid var(--subtle-border);
-  padding: 4px;
+  padding: 6px;
   border-radius: 16px;
+}
+
+@media (min-width: 640px) {
+  .tabs-grid-6 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .tab-btn {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
   gap: 6px;
-  min-height: 40px;
+  min-height: 44px;
+  padding: 7px 11px;
   border-radius: 12px;
   font-weight: 600;
   font-size: 13px;
-  color: var(--text-secondary);
+  line-height: 1.2;
+  text-align: left;
+  background: var(--surface);
+  border: 1px solid rgba(97, 134, 168, 0.22);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.tab-btn-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tab-btn.active-blue {
   background: var(--brand-primary);
+  border-color: var(--brand-primary);
   color: #fff;
 }
 
 .tab-btn.active-emerald {
   background: var(--emerald);
+  border-color: var(--emerald);
+  color: #fff;
+}
+
+.tab-btn.active-amber {
+  background: var(--amber);
+  border-color: var(--amber);
+  color: #fff;
+}
+
+.tab-btn.active-slate {
+  background: #475569;
+  border-color: #475569;
+  color: #fff;
+}
+
+.tab-btn.active-red {
+  background: var(--red);
+  border-color: var(--red);
   color: #fff;
 }
 
 .tab-count {
-  padding: 2px 7px;
+  flex: 0 0 auto;
+  padding: 3px 8px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   background: rgba(255, 255, 255, 0.24);
   color: #fff;
 }
 
-.tab-btn:not(.active-blue):not(.active-emerald) .tab-count {
-  background: var(--subtle-border);
+.tab-btn:not(.active-blue):not(.active-emerald):not(.active-amber):not(.active-slate):not(.active-red) .tab-count {
+  background: var(--bg-ice);
+  border: 1px solid var(--subtle-border);
   color: var(--text-primary);
+}
+
+.search-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: var(--sky-tint);
+  color: var(--sky-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.search-scope-btn {
+  border: 0;
+  background: rgba(30, 126, 200, 0.14);
+  color: var(--brand-primary);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 4px 9px;
+  border-radius: 8px;
+  cursor: pointer;
 }
 
 .refresh-meta {

@@ -21,12 +21,21 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "2.7.0",
+          "buildVersion": "32",
+          "date": "2026-12-03",
+          "localizedDescription": "IntraService Mobile 2.7.0: 6 единых крупных переключателей со счётчиками сразу (В работе, Выполнено, Требуется документ, В наблюдателях, Закрытые, Отклонена), отдельный раздел Отклонена без смешивания с наблюдателями/закрытыми, сквозной поиск по всем переключателям и улучшенный запрос системных уведомлений.",
+          "downloadURL": "https://github.com/ReiKatari/IntraService_Mobile/releases/download/v2.7.0/IntraService-Mobile-iOS-2.7.0.ipa",
+          "size": 2979241,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "2.6.0",
           "buildVersion": "31",
           "date": "2026-12-03",
           "localizedDescription": "IntraService Mobile 2.6.0: постоянные вкладки В работе/Выполнено с автопереключением при фильтрах, отображение выполненных и закрытых заявок за последние 30 дней, блок Товары заявки (Парт-номер, УТ, Количество) со строками и умный выбор склада (Инженер ОТС) с автофильтрацией и флагом Другой склад.",
           "downloadURL": "https://github.com/ReiKatari/IntraService_Mobile/releases/download/v2.6.0/IntraService-Mobile-iOS-2.6.0.ipa",
-          "size": 2815565,
+          "size": 2979241,
           "minOSVersion": "16.0"
         },
         {

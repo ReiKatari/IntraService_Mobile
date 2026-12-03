@@ -319,6 +319,11 @@ enum IntraDomainLogic {
         return d < now
     }
 
+    static func isRejectedStatusName(_ statusName: String?) -> Bool {
+        let norm = normalizeStatusName(statusName)
+        return norm.contains("отклон") || norm.contains("отмен")
+    }
+
     static func findDocumentRequiredStatusIds(_ statuses: [TaskStatusDto]) -> [Int] {
         statuses.filter {
             normalizeStatusName($0.Name).contains("документ")
@@ -328,7 +333,13 @@ enum IntraDomainLogic {
     static func findClosedStatusIds(_ statuses: [TaskStatusDto]) -> [Int] {
         statuses.filter {
             let norm = normalizeStatusName($0.Name)
-            return $0.IsFinal == true || norm.contains("закрыт") || norm.contains("отмен")
+            return ($0.IsFinal == true || norm.contains("закрыт")) && !isRejectedStatusName($0.Name)
+        }.map(\.Id)
+    }
+
+    static func findRejectedStatusIds(_ statuses: [TaskStatusDto]) -> [Int] {
+        statuses.filter {
+            isRejectedStatusName($0.Name)
         }.map(\.Id)
     }
 

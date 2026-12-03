@@ -83,21 +83,11 @@ class MainActivity : ComponentActivity() {
                 var pendingManualRetry by remember { mutableStateOf(false) }
                 var shouldShowBeforeRetry by remember { mutableStateOf(false) }
                 var notificationPermissionRequested by rememberSaveable { mutableStateOf(false) }
+                var pendingManualNotifRequest by remember { mutableStateOf(false) }
                 var notificationsEnabled by remember {
                     mutableStateOf(TicketNotificationHelper.canPostNotifications(this))
                 }
                 val authState by repository.authState.collectAsStateWithLifecycle()
-
-                val notificationLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.RequestPermission()
-                ) { granted ->
-                    val enabledNow = TicketNotificationHelper.canPostNotifications(this)
-                    notificationsEnabled = enabledNow || granted
-                    if (enabledNow) {
-                        TicketNotificationHelper.ensureChannel(this)
-                        repository.notifyForCurrentUserTicketsAsync()
-                    }
-                }
 
                 val openAppNotificationSettings: () -> Unit = {
                     val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -122,6 +112,28 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val notificationLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    val enabledNow = TicketNotificationHelper.canPostNotifications(this)
+                    notificationsEnabled = enabledNow || granted
+                    val wasManual = pendingManualNotifRequest
+                    pendingManualNotifRequest = false
+                    if (enabledNow) {
+                        TicketNotificationHelper.ensureChannel(this)
+                        repository.notifyForCurrentUserTicketsAsync()
+                    } else if (wasManual && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+                    ) {
+                        Toast.makeText(
+                            this,
+                            "Включите уведомления для IntraService Mobile в настройках",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        openAppNotificationSettings()
+                    }
+                }
+
                 val requestOrOpenNotificationSettings: () -> Unit = {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         val granted = ContextCompat.checkSelfPermission(
@@ -129,18 +141,9 @@ class MainActivity : ComponentActivity() {
                             Manifest.permission.POST_NOTIFICATIONS
                         ) == PackageManager.PERMISSION_GRANTED
                         if (!granted) {
-                            val canRationale = shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
-                            if (!notificationPermissionRequested || canRationale) {
-                                notificationPermissionRequested = true
-                                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            } else {
-                                Toast.makeText(
-                                    this,
-                                    "Включите уведомления для IntraService Mobile в настройках",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                                openAppNotificationSettings()
-                            }
+                            notificationPermissionRequested = true
+                            pendingManualNotifRequest = true
+                            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         } else {
                             openAppNotificationSettings()
                         }

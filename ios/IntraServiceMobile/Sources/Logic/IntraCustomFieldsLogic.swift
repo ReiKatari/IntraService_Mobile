@@ -28,6 +28,54 @@ enum IntraCustomFieldsLogic {
             .lowercased()
     }
 
+    static func matchesTicketSearch(_ t: TicketItem, query: String) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return true }
+        return String(t.id).contains(q) ||
+            t.name.lowercased().contains(q) ||
+            t.serviceName.lowercased().contains(q) ||
+            t.categories.lowercased().contains(q) ||
+            t.creatorName.lowercased().contains(q) ||
+            t.statusName.lowercased().contains(q) ||
+            t.descriptionPreview.lowercased().contains(q) ||
+            t.executors.lowercased().contains(q)
+    }
+
+    static func computeUnifiedBucketsAndSearch(
+        buckets: [TicketTab: [TicketItem]],
+        selectedTab: TicketTab,
+        searchQuery: String,
+        searchScopedToTab: Bool
+    ) -> (counts: [TicketTab: Int], selectedTabMatchCount: Int, totalSearchMatches: Int, visible: [TicketItem]) {
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var counts: [TicketTab: Int] = [:]
+        var matchedByTab: [TicketTab: [TicketItem]] = [:]
+
+        for tab in TicketTab.allCases {
+            let list = buckets[tab] ?? []
+            let matched = q.isEmpty ? list : list.filter { matchesTicketSearch($0, query: q) }
+            matchedByTab[tab] = matched
+            counts[tab] = q.isEmpty ? list.count : matched.count
+        }
+
+        let selectedList = matchedByTab[selectedTab] ?? []
+        if q.isEmpty {
+            return (counts, selectedList.count, selectedList.count, selectedList)
+        }
+
+        var seen = Set<Int>()
+        var allMatched: [TicketItem] = []
+        for item in selectedList where seen.insert(item.id).inserted {
+            allMatched.append(item)
+        }
+        for tab in TicketTab.allCases where tab != selectedTab {
+            for item in (matchedByTab[tab] ?? []) where seen.insert(item.id).inserted {
+                allMatched.append(item)
+            }
+        }
+        return (counts, selectedList.count, allMatched.count, searchScopedToTab ? selectedList : allMatched)
+    }
+
     static func resolveTabForFilter(
         filter: TicketFilter,
         currentTabIsDone: Bool,

@@ -3,7 +3,7 @@ import Foundation
 enum IntraConfig {
     static let fixedBaseURL = "https://intra.lantaservice.com"
     static let serverDisplayHost = "intra.lantaservice.com"
-    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.6.0"
+    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.7.0"
     static let allowedListStatusNames: Set<String> = [
         "доведена до сп",
         "направлен си",
@@ -295,6 +295,28 @@ enum PhotoDocumentType: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum TicketTab: String, CaseIterable, Identifiable {
+    case inWork = "IN_WORK"
+    case completed = "COMPLETED"
+    case requiresDocument = "REQUIRES_DOCUMENT"
+    case observer = "OBSERVER"
+    case closed = "CLOSED"
+    case rejected = "REJECTED"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .inWork: return "В работе"
+        case .completed: return "Выполнено"
+        case .requiresDocument: return "Требуется документ"
+        case .observer: return "В наблюдателях"
+        case .closed: return "Закрытые"
+        case .rejected: return "Отклонена"
+        }
+    }
+}
+
 enum TicketFilter: String, CaseIterable, Identifiable {
     case all = "ALL"
     case requiresDocument = "REQUIRES_DOCUMENT"
@@ -354,6 +376,7 @@ struct TicketItem: Identifiable, Codable, Equatable {
     let categories: String
     let typeName: String
     let isClosed: Bool
+    let isRejected: Bool
     let hasAvrAttached: Bool
     let isObserverTicket: Bool
 
@@ -382,6 +405,7 @@ struct TicketItem: Identifiable, Codable, Equatable {
         categories: String = "",
         typeName: String = "",
         isClosed: Bool = false,
+        isRejected: Bool = false,
         hasAvrAttached: Bool = false,
         isObserverTicket: Bool = false
     ) {
@@ -409,6 +433,7 @@ struct TicketItem: Identifiable, Codable, Equatable {
         self.categories = categories
         self.typeName = typeName
         self.isClosed = isClosed
+        self.isRejected = isRejected
         self.hasAvrAttached = hasAvrAttached
         self.isObserverTicket = isObserverTicket
     }
@@ -439,6 +464,7 @@ struct TicketItem: Identifiable, Codable, Equatable {
         categories = try c.decodeIfPresent(String.self, forKey: .categories) ?? ""
         typeName = try c.decodeIfPresent(String.self, forKey: .typeName) ?? ""
         isClosed = try c.decodeIfPresent(Bool.self, forKey: .isClosed) ?? false
+        isRejected = try c.decodeIfPresent(Bool.self, forKey: .isRejected) ?? false
         hasAvrAttached = try c.decodeIfPresent(Bool.self, forKey: .hasAvrAttached) ?? false
         isObserverTicket = try c.decodeIfPresent(Bool.self, forKey: .isObserverTicket) ?? false
     }

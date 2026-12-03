@@ -617,6 +617,11 @@ export function mergeActiveWithAppCompletedRepaired(activeTickets = [], appCompl
   return result;
 }
 
+export function isRejectedStatusName(name = '') {
+  const k = normalizeStatusName(name);
+  return k.includes('отклон') || k.includes('отмен');
+}
+
 export function findDocumentRequiredStatusIds(statuses = []) {
   return statuses
     .filter((s) => normalizeStatusName(s?.Name).includes('документ'))
@@ -627,9 +632,94 @@ export function findClosedStatusIds(statuses = []) {
   return statuses
     .filter((s) => {
       const k = normalizeStatusName(s?.Name);
-      return Boolean(s?.IsFinal) || k.includes('закрыт') || k.includes('отменен') || k.includes('отменён');
+      return (Boolean(s?.IsFinal) || k.includes('закрыт')) && !isRejectedStatusName(s?.Name);
     })
     .map((s) => s.Id);
+}
+
+export function findRejectedStatusIds(statuses = []) {
+  return statuses
+    .filter((s) => isRejectedStatusName(s?.Name))
+    .map((s) => s.Id);
+}
+
+export const TICKET_TABS = [
+  { key: 'IN_WORK', label: 'В работе', tone: 'blue' },
+  { key: 'COMPLETED', label: 'Выполнено', tone: 'emerald' },
+  { key: 'REQUIRES_DOCUMENT', label: 'Требуется документ', tone: 'amber' },
+  { key: 'OBSERVER', label: 'В наблюдателях', tone: 'blue' },
+  { key: 'CLOSED', label: 'Закрытые', tone: 'slate' },
+  { key: 'REJECTED', label: 'Отклонена', tone: 'red' }
+];
+
+export function matchesTicketSearch(ticket, rawQuery) {
+  const q = String(rawQuery || '').trim().toLowerCase();
+  if (!q) return true;
+  if (!ticket) return false;
+  return (
+    String(ticket.id || '').includes(q) ||
+    String(ticket.name || '').toLowerCase().includes(q) ||
+    String(ticket.serviceName || '').toLowerCase().includes(q) ||
+    String(ticket.categories || '').toLowerCase().includes(q) ||
+    String(ticket.creatorName || '').toLowerCase().includes(q) ||
+    String(ticket.statusName || '').toLowerCase().includes(q) ||
+    String(ticket.descriptionPreview || '').toLowerCase().includes(q) ||
+    String(ticket.executors || '').toLowerCase().includes(q)
+  );
+}
+
+export function computeUnifiedTicketBucketsAndSearch({
+  buckets = {},
+  selectedTab = 'IN_WORK',
+  searchQuery = '',
+  searchScopedToTab = false
+} = {}) {
+  const q = String(searchQuery || '').trim().toLowerCase();
+  const tabCounts = {};
+  const matchedByTab = {};
+
+  for (const tab of TICKET_TABS) {
+    const list = Array.isArray(buckets[tab.key]) ? buckets[tab.key] : [];
+    const matched = q ? list.filter((t) => matchesTicketSearch(t, q)) : list;
+    matchedByTab[tab.key] = matched;
+    tabCounts[tab.key] = q ? matched.length : list.length;
+  }
+
+  const activeList = matchedByTab[selectedTab] || [];
+  if (!q) {
+    return {
+      tabCounts,
+      matchedByTab,
+      selectedTabMatchCount: activeList.length,
+      totalSearchMatches: activeList.length,
+      visibleTickets: activeList
+    };
+  }
+
+  const seen = new Set();
+  const allMatched = [];
+  const pushUnique = (list) => {
+    for (const item of list) {
+      if (!item || seen.has(item.id)) continue;
+      seen.add(item.id);
+      allMatched.push(item);
+    }
+  };
+
+  pushUnique(activeList);
+  for (const tab of TICKET_TABS) {
+    if (tab.key !== selectedTab) {
+      pushUnique(matchedByTab[tab.key] || []);
+    }
+  }
+
+  return {
+    tabCounts,
+    matchedByTab,
+    selectedTabMatchCount: activeList.length,
+    totalSearchMatches: allMatched.length,
+    visibleTickets: searchScopedToTab ? activeList : allMatched
+  };
 }
 
 export const DeadlineUrgencyDetector = {

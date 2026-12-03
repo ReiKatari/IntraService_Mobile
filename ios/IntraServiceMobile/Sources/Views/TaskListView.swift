@@ -1,17 +1,13 @@
 import SwiftUI
 
-enum TicketTab: String {
-    case withoutRepaired = "WITHOUT_REPAIRED"
-    case hadRepaired = "HAD_REPAIRED"
-}
-
 struct TaskListView: View {
     @ObservedObject var repository: IntraRepository
     @ObservedObject var locationService: LocationService
     @ObservedObject private var notificationManager = NotificationManager.shared
 
-    @State private var selectedTab: TicketTab = .withoutRepaired
+    @State private var selectedTab: TicketTab = .inWork
     @State private var searchQuery: String = ""
+    @State private var searchScopedToTab: Bool = false
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
     @State private var showVpnHint: Bool = false
@@ -20,34 +16,13 @@ struct TaskListView: View {
 
     private let autoRefreshTimer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
-    private var filteredTickets: (totalOpen: Int, totalDone: Int, visible: [TicketItem]) {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        func matches(_ t: TicketItem) -> Bool {
-            q.isEmpty ||
-                String(t.id).contains(q) ||
-                t.name.lowercased().contains(q) ||
-                t.serviceName.lowercased().contains(q) ||
-                t.categories.lowercased().contains(q) ||
-                t.creatorName.lowercased().contains(q) ||
-                t.statusName.lowercased().contains(q) ||
-                t.descriptionPreview.lowercased().contains(q)
-        }
-
-        let sourceList = repository.selectedFilter == .all ? repository.tickets : repository.filteredListTickets
-
-        var openCount = 0
-        var doneCount = 0
-        var openList: [TicketItem] = []
-        var doneList: [TicketItem] = []
-
-        for t in sourceList {
-            let isDone = t.hasHadRepairedStatus || t.isClosed
-            if isDone { doneCount += 1 } else { openCount += 1 }
-            if matches(t) {
-                if isDone { doneList.append(t) } else { openList.append(t) }
-            }
-        }
-        return (openCount, doneCount, selectedTab == .hadRepaired ? doneList : openList)
+    private var filteredTickets: (counts: [TicketTab: Int], selectedTabMatchCount: Int, totalSearchMatches: Int, visible: [TicketItem]) {
+        IntraCustomFieldsLogic.computeUnifiedBucketsAndSearch(
+            buckets: repository.bucketTickets,
+            selectedTab: selectedTab,
+            searchQuery: searchQuery,
+            searchScopedToTab: searchScopedToTab
+        )
     }
 
     var body: some View {
@@ -69,7 +44,7 @@ struct TaskListView: View {
                         locationService: locationService,
                         onSavedSwitchToCompleted: { movedToRepaired in
                             if movedToRepaired {
-                                selectedTab = .hadRepaired
+                                selectedTab = .completed
                             }
                             refresh()
                         }
@@ -168,32 +143,67 @@ struct TaskListView: View {
 
     private var controlsSection: some View {
         let stats = filteredTickets
+        let hasSearch = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return VStack(spacing: 10) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundColor(IntraColors.textTertiary)
-                TextField("Поиск по номеру, названию, сервису...", text: $searchQuery)
+                TextField("Поиск по всем разделам...", text: $searchQuery)
                     .textInputAutocapitalization(.never)
+                if !searchQuery.isEmpty {
+                    Button {
+                        searchQuery = ""
+                        searchScopedToTab = false
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(IntraColors.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .onChange(of: searchQuery) { _ in
+                searchScopedToTab = false
             }
             .padding(.horizontal, 12)
-            .frame(height: 42)
+            .frame(height: 44)
             .background(IntraColors.surfaceMuted)
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
 
-            HStack(spacing: 8) {
-                tabButton(title: "В работе", count: stats.totalOpen, tab: .withoutRepaired, activeColor: IntraColors.brandPrimary)
-                tabButton(title: "Выполнено", count: stats.totalDone, tab: .hadRepaired, activeColor: IntraColors.emeraldSuccess)
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 6),
+                    GridItem(.flexible(), spacing: 6)
+                ],
+                spacing: 6
+            ) {
+                ForEach(TicketTab.allCases) { tab in
+                    tabButton(tab: tab, count: stats.counts[tab] ?? 0)
+                }
             }
-            .padding(4)
+            .padding(6)
             .background(IntraColors.backgroundIce)
-            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(IntraColors.subtleBorder))
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(TicketFilter.allCases) { f in
-                        filterChipButton(f)
+            if hasSearch {
+                HStack(spacing: 8) {
+                    Text(searchScopedToTab
+                        ? "Раздел «\(selectedTab.label)»: найдено \(stats.selectedTabMatchCount)"
+                        : "Поиск по всем разделам: найдено \(stats.totalSearchMatches)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(IntraColors.brandBlueDeep)
+                    Spacer()
+                    if searchScopedToTab && stats.totalSearchMatches > stats.selectedTabMatchCount {
+                        Button("Показать все (\(stats.totalSearchMatches))") {
+                            searchScopedToTab = false
+                        }
+                        .font(.caption.bold())
                     }
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(IntraColors.skyTint)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
 
             HStack {
@@ -209,64 +219,51 @@ struct TaskListView: View {
         .overlay(Divider(), alignment: .bottom)
     }
 
-    private func filterChipButton(_ filter: TicketFilter) -> some View {
-        let active = repository.selectedFilter == filter
-        return Button {
-            guard repository.selectedFilter != filter || !isLoading else { return }
-            let targetDone = IntraCustomFieldsLogic.resolveTabForFilter(
-                filter: filter,
-                currentTabIsDone: selectedTab == .hadRepaired
-            )
-            selectedTab = targetDone ? .hadRepaired : .withoutRepaired
-            repository.selectFilter(filter)
-            refresh()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: filter.iconName)
-                    .font(.caption2.weight(.semibold))
-                Text(filter.label)
-                    .font(.caption.weight(.semibold))
-            }
-            .foregroundColor(active ? .white : IntraColors.textSecondary)
-            .padding(.horizontal, 11)
-            .frame(height: 30)
-            .background(active ? IntraColors.brandPrimary : IntraColors.surfaceMuted)
-            .clipShape(Capsule())
-            .overlay(
-                Capsule()
-                    .stroke(active ? IntraColors.brandPrimary : IntraColors.subtleBorder, lineWidth: 1)
-            )
+    private func tabAccentColor(_ tab: TicketTab) -> Color {
+        switch tab {
+        case .inWork: return IntraColors.brandPrimary
+        case .completed: return IntraColors.emeraldSuccess
+        case .requiresDocument: return IntraColors.warningAmber
+        case .observer: return IntraColors.brandPrimary
+        case .closed: return Color(red: 0.28, green: 0.33, blue: 0.41)
+        case .rejected: return IntraColors.errorRed
         }
-        .buttonStyle(.plain)
     }
 
-    private func tabButton(title: String, count: Int, tab: TicketTab, activeColor: Color) -> some View {
+    private func tabButton(tab: TicketTab, count: Int) -> some View {
         let active = selectedTab == tab
+        let accent = tabAccentColor(tab)
         return Button {
             selectedTab = tab
-            if tab == .withoutRepaired && repository.selectedFilter == .closed {
-                repository.selectFilter(.all)
-                refresh()
-            } else if tab == .hadRepaired && repository.selectedFilter == .requiresDocument && filteredTickets.totalDone == 0 {
-                repository.selectFilter(.all)
-                refresh()
+            if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                searchScopedToTab = true
             }
         } label: {
             HStack(spacing: 6) {
-                Text(title).font(.subheadline.weight(.semibold))
+                Text(tab.label)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 2)
                 Text("\(count)")
                     .font(.caption2.bold())
                     .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(active ? Color.white.opacity(0.25) : IntraColors.textSecondary.opacity(0.14))
+                    .padding(.vertical, 3)
+                    .background(active ? Color.white.opacity(0.24) : IntraColors.backgroundIce)
                     .clipShape(Capsule())
             }
-            .foregroundColor(active ? .white : IntraColors.textSecondary)
+            .foregroundColor(active ? .white : IntraColors.textPrimary)
+            .padding(.horizontal, 10)
             .frame(maxWidth: .infinity)
-            .frame(height: 36)
-            .background(active ? activeColor : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .frame(height: 44)
+            .background(active ? accent : IntraColors.surfaceWhite)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(active ? accent : IntraColors.subtleBorder, lineWidth: 1)
+            )
         }
+        .buttonStyle(.plain)
     }
 
     private var listBody: some View {
@@ -440,18 +437,7 @@ struct TaskListView: View {
             await repository.syncPendingOutboxNow()
         }
         do {
-            try await repository.loadFilteredTickets(repository.selectedFilter)
-            if repository.selectedFilter == .observer {
-                let openObs = repository.filteredListTickets.filter { !$0.hasHadRepairedStatus && !$0.isClosed }.count
-                let doneObs = repository.filteredListTickets.filter { $0.hasHadRepairedStatus || $0.isClosed }.count
-                let resolvedDone = IntraCustomFieldsLogic.resolveTabForFilter(
-                    filter: .observer,
-                    currentTabIsDone: selectedTab == .hadRepaired,
-                    observerOpenCount: openObs,
-                    observerDoneCount: doneObs
-                )
-                selectedTab = resolvedDone ? .hadRepaired : .withoutRepaired
-            }
+            try await repository.loadAllTicketBuckets()
         } catch {
             errorMessage = error.localizedDescription
             showVpnHint = (error as? IntraApiError)?.isVpnBlocked == true

@@ -223,7 +223,7 @@ final class IntraLogicTests: XCTestCase {
             TaskStatusDto(Id: 10, Name: "Закрыта", IsFinal: false),
             TaskStatusDto(Id: 11, Name: "Отменена", IsFinal: true)
         ])
-        XCTAssertEqual(Set(closedIds), Set([10, 11]))
+        XCTAssertEqual(Set(closedIds), Set([10]))
 
         let now = Date(timeIntervalSince1970: 1_765_000_000)
         let iso = ISO8601DateFormatter()
@@ -417,5 +417,58 @@ final class IntraLogicTests: XCTestCase {
         XCTAssertFalse(IntraCustomFieldsLogic.resolveTabForFilter(filter: .requiresDocument, currentTabIsDone: true))
         XCTAssertTrue(IntraCustomFieldsLogic.resolveTabForFilter(filter: .observer, currentTabIsDone: false, observerOpenCount: 0, observerDoneCount: 3))
         XCTAssertFalse(IntraCustomFieldsLogic.resolveTabForFilter(filter: .observer, currentTabIsDone: true, observerOpenCount: 2, observerDoneCount: 0))
+    }
+
+    func testRejectedStatusSeparationAndGlobalSearchAcrossSixTabs() {
+        XCTAssertTrue(IntraDomainLogic.isRejectedStatusName("Отклонена"))
+        XCTAssertTrue(IntraDomainLogic.isRejectedStatusName("Отменена"))
+        XCTAssertFalse(IntraDomainLogic.isRejectedStatusName("Закрыта"))
+
+        let catalog = [
+            TaskStatusDto(Id: 1, Name: "В работе", IsInitial: nil, IsCommentRequired: nil, IsFinal: false),
+            TaskStatusDto(Id: 2, Name: "Закрыта", IsInitial: nil, IsCommentRequired: nil, IsFinal: true),
+            TaskStatusDto(Id: 3, Name: "Отклонена", IsInitial: nil, IsCommentRequired: nil, IsFinal: true),
+            TaskStatusDto(Id: 4, Name: "Отменена", IsInitial: nil, IsCommentRequired: nil, IsFinal: false)
+        ]
+        XCTAssertEqual(IntraDomainLogic.findClosedStatusIds(catalog), [2])
+        XCTAssertEqual(Set(IntraDomainLogic.findRejectedStatusIds(catalog)), Set([3, 4]))
+
+        func mkItem(_ id: Int, _ name: String, _ st: String, isRejected: Bool = false) -> TicketItem {
+            TicketItem(
+                id: id, name: name, descriptionPreview: "", statusId: 1, statusName: st,
+                priorityId: nil, priorityName: "", serviceName: "МФУ", creatorName: "Клиент",
+                createdText: "", changedText: "", changedRaw: "", deadlineText: "",
+                isOverdue: false, attachmentCount: 0, hasHadRepairedStatus: false, isLifetimeChecked: true,
+                isRejected: isRejected
+            )
+        }
+
+        let buckets: [TicketTab: [TicketItem]] = [
+            .inWork: [mkItem(10, "Термопленка", "В работе")],
+            .completed: [mkItem(20, "Картридж", "Починил")],
+            .requiresDocument: [mkItem(30, "Русклимат АВР", "Требуется документ")],
+            .observer: [mkItem(40, "Контроль МФУ", "Направлен СИ")],
+            .closed: [mkItem(50, "Архивное ТО", "Закрыта")],
+            .rejected: [mkItem(60, "Русклимат отказ", "Отклонена", isRejected: true)]
+        ]
+        let global = IntraCustomFieldsLogic.computeUnifiedBucketsAndSearch(
+            buckets: buckets,
+            selectedTab: .inWork,
+            searchQuery: "русклимат",
+            searchScopedToTab: false
+        )
+        XCTAssertEqual(global.counts[.inWork], 0)
+        XCTAssertEqual(global.counts[.requiresDocument], 1)
+        XCTAssertEqual(global.counts[.rejected], 1)
+        XCTAssertEqual(global.totalSearchMatches, 2)
+        XCTAssertEqual(global.visible.map(\.id), [30, 60])
+
+        let scoped = IntraCustomFieldsLogic.computeUnifiedBucketsAndSearch(
+            buckets: buckets,
+            selectedTab: .rejected,
+            searchQuery: "русклимат",
+            searchScopedToTab: true
+        )
+        XCTAssertEqual(scoped.visible.map(\.id), [60])
     }
 }

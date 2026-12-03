@@ -2082,17 +2082,17 @@ class IntraLogicTest {
         val uiState = com.lantaservice.intra.ui.tasks.TaskListUiState.recompute(
             com.lantaservice.intra.ui.tasks.TaskListUiState(
                 isLoading = false,
-                tickets = merged
+                buckets = com.lantaservice.intra.ui.tasks.TaskListUiState.bucketsFromCachedList(merged)
             )
         )
 
         // Active items: active1 remains in В работе; active2 overlapped so moved to Выполнено without duplication;
         // completedInApp (moved out of server's 3-status whitelist to "Починил") remains visible in Выполнено!
         assertEquals(3, merged.size)
-        assertEquals(listOf(731001), uiState.withoutRepairedTickets.map { it.id })
-        assertEquals(listOf(731002, 731099), uiState.hadRepairedTickets.map { it.id })
-        assertEquals(1, uiState.countWithoutRepaired)
-        assertEquals(2, uiState.countHadRepaired)
+        assertEquals(listOf(731001), uiState.buckets[com.lantaservice.intra.ui.tasks.TicketTab.IN_WORK].orEmpty().map { it.id })
+        assertEquals(listOf(731002, 731099), uiState.buckets[com.lantaservice.intra.ui.tasks.TicketTab.COMPLETED].orEmpty().map { it.id })
+        assertEquals(1, uiState.countOf(com.lantaservice.intra.ui.tasks.TicketTab.IN_WORK))
+        assertEquals(2, uiState.countOf(com.lantaservice.intra.ui.tasks.TicketTab.COMPLETED))
     }
 
     @Test
@@ -2447,7 +2447,8 @@ class IntraLogicTest {
             TaskStatusDto(id = 41, name = "Отменена", isFinal = false)
         )
         assertEquals(setOf(18), IntraRepository.findDocumentRequiredStatusIds(statuses))
-        assertEquals(setOf(40, 41), IntraRepository.findClosedStatusIds(statuses))
+        assertEquals(setOf(40), IntraRepository.findClosedStatusIds(statuses))
+        assertEquals(setOf(41), IntraRepository.findRejectedStatusIds(statuses))
         assertTrue(IntraRepository.isDirectRepairedEligibleStatus("Требуется документ"))
     }
 
@@ -2601,5 +2602,53 @@ class IntraLogicTest {
         assertTrue(IntraCustomFieldsLogic.resolveTabForFilter(TicketFilter.CLOSED, false))
         assertFalse(IntraCustomFieldsLogic.resolveTabForFilter(TicketFilter.REQUIRES_DOCUMENT, true))
         assertTrue(IntraCustomFieldsLogic.resolveTabForFilter(TicketFilter.OBSERVER, false, observerOpenCount = 0, observerDoneCount = 2))
+    }
+
+    @Test
+    fun rejectedStatusSeparationAndGlobalSearchAcrossSixTabs() {
+        assertTrue(IntraRepository.isRejectedStatusName("Отклонена"))
+        assertTrue(IntraRepository.isRejectedStatusName("Отменена"))
+        assertFalse(IntraRepository.isRejectedStatusName("Закрыта"))
+
+        val statuses = listOf(
+            TaskStatusDto(id = 1, name = "В работе", isFinal = false),
+            TaskStatusDto(id = 2, name = "Закрыта", isFinal = true),
+            TaskStatusDto(id = 3, name = "Отклонена", isFinal = true),
+            TaskStatusDto(id = 4, name = "Отменена", isFinal = false)
+        )
+        assertEquals(setOf(2), IntraRepository.findClosedStatusIds(statuses))
+        assertEquals(setOf(3, 4), IntraRepository.findRejectedStatusIds(statuses))
+
+        fun mkItem(id: Int, name: String, stName: String, isRejected: Boolean = false) = TicketItem(
+            id = id, name = name, descriptionPreview = "", statusId = 1, statusName = stName,
+            priorityId = null, priorityName = "", serviceName = "МФУ", creatorName = "Клиент",
+            createdText = "", changedText = "", changedRaw = "", deadlineText = "",
+            isOverdue = false, attachmentCount = 0, hasHadRepairedStatus = false, isLifetimeChecked = true,
+            isRejected = isRejected
+        )
+
+        val state = com.lantaservice.intra.ui.tasks.TaskListUiState(
+            buckets = mapOf(
+                com.lantaservice.intra.ui.tasks.TicketTab.IN_WORK to listOf(mkItem(10, "Термопленка", "В работе")),
+                com.lantaservice.intra.ui.tasks.TicketTab.COMPLETED to listOf(mkItem(20, "Картридж", "Починил")),
+                com.lantaservice.intra.ui.tasks.TicketTab.REQUIRES_DOCUMENT to listOf(mkItem(30, "Русклимат АВР", "Требуется документ")),
+                com.lantaservice.intra.ui.tasks.TicketTab.OBSERVER to listOf(mkItem(40, "Контроль МФУ", "Направлен СИ")),
+                com.lantaservice.intra.ui.tasks.TicketTab.CLOSED to listOf(mkItem(50, "Архивное ТО", "Закрыта")),
+                com.lantaservice.intra.ui.tasks.TicketTab.REJECTED to listOf(mkItem(60, "Русклимат отказ", "Отклонена", isRejected = true))
+            ),
+            selectedTab = com.lantaservice.intra.ui.tasks.TicketTab.IN_WORK,
+            searchQuery = "русклимат",
+            searchScopedToTab = false
+        )
+        val global = com.lantaservice.intra.ui.tasks.TaskListUiState.recompute(state)
+        assertEquals(0, global.countOf(com.lantaservice.intra.ui.tasks.TicketTab.IN_WORK))
+        assertEquals(1, global.countOf(com.lantaservice.intra.ui.tasks.TicketTab.REQUIRES_DOCUMENT))
+        assertEquals(1, global.countOf(com.lantaservice.intra.ui.tasks.TicketTab.REJECTED))
+        assertEquals(listOf(30, 60), global.visibleTickets.map { it.id })
+
+        val scoped = com.lantaservice.intra.ui.tasks.TaskListUiState.recompute(
+            state.copy(selectedTab = com.lantaservice.intra.ui.tasks.TicketTab.REJECTED, searchScopedToTab = true)
+        )
+        assertEquals(listOf(60), scoped.visibleTickets.map { it.id })
     }
 }

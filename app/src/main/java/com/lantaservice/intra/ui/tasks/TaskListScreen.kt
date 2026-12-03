@@ -84,7 +84,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
-import com.lantaservice.intra.data.model.TicketFilter
 import com.lantaservice.intra.data.model.TicketItem
 import com.lantaservice.intra.data.model.UserSession
 import com.lantaservice.intra.data.network.IntraConnectionManager
@@ -366,50 +365,61 @@ fun TaskListScreen(
                 ),
             verticalArrangement = Arrangement.spacedBy(if (isLandscape) 4.dp else 10.dp)
         ) {
-            if (isLandscape) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CompactSearchField(
-                        query = state.searchQuery,
-                        onQueryChange = viewModel::onSearchQueryChange,
-                        compact = true,
-                        modifier = Modifier.weight(1.05f)
-                    )
-                    TicketTabSwitcher(
-                        selectedTab = state.selectedTab,
-                        countWithoutRepaired = state.countWithoutRepaired,
-                        countHadRepaired = state.countHadRepaired,
-                        compact = true,
-                        onSelectTab = viewModel::selectTab,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            } else {
-                CompactSearchField(
-                    query = state.searchQuery,
-                    onQueryChange = viewModel::onSearchQueryChange,
-                    compact = false,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                TicketTabSwitcher(
-                    selectedTab = state.selectedTab,
-                    countWithoutRepaired = state.countWithoutRepaired,
-                    countHadRepaired = state.countHadRepaired,
-                    compact = false,
-                    onSelectTab = viewModel::selectTab,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-
-            CompactFilterChipsRow(
-                selectedFilter = state.selectedFilter,
-                activeResultCount = state.visibleTickets.size,
-                onSelectFilter = viewModel::selectFilter
+            CompactSearchField(
+                query = state.searchQuery,
+                onQueryChange = viewModel::onSearchQueryChange,
+                compact = isLandscape,
+                modifier = Modifier.fillMaxWidth()
             )
+
+            TicketTabSwitcher(
+                selectedTab = state.selectedTab,
+                countOf = state::countOf,
+                columns = if (isLandscape) 3 else 2,
+                compact = isLandscape,
+                onSelectTab = viewModel::selectTab,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            if (state.searchQuery.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = IntraColors.SkyTint,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (state.searchScopedToTab) {
+                                "Раздел «${state.selectedTab.label}»: найдено ${state.selectedTabMatchCount}"
+                            } else {
+                                "Поиск по всем разделам: найдено ${state.totalSearchMatches}"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = IntraColors.BrandBlueDeep,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (state.searchScopedToTab && state.totalSearchMatches > state.selectedTabMatchCount) {
+                            TextButton(
+                                onClick = viewModel::showAllSearchMatches,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "Показать все (${state.totalSearchMatches})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = IntraColors.BrandPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -635,20 +645,16 @@ fun TaskListScreen(
                 }
                 else -> {
                     AnimatedContent(
-                        targetState = state.selectedTab,
+                        targetState = Pair(state.selectedTab, state.searchScopedToTab),
                         transitionSpec = {
                             fadeIn(tweenSpring()) togetherWith fadeOut(tweenSpring())
                         },
                         label = "tab_list_transition"
-                    ) { tab ->
-                        val itemsForTab = if (tab == TicketTab.WITHOUT_REPAIRED) {
-                            state.withoutRepairedTickets
-                        } else {
-                            state.hadRepairedTickets
-                        }
+                    ) { _ ->
+                        val itemsForTab = state.visibleTickets
                         if (itemsForTab.isEmpty()) {
                             EmptyTicketsState(
-                                selectedTab = tab,
+                                selectedTab = state.selectedTab,
                                 hasSearchQuery = state.searchQuery.isNotBlank(),
                                 onRefresh = { viewModel.loadTickets(isPullToRefresh = false) }
                             )
@@ -865,117 +871,53 @@ private fun CompactSearchField(
 }
 
 @Composable
-private fun CompactFilterChipsRow(
-    selectedFilter: TicketFilter,
-    activeResultCount: Int,
-    onSelectFilter: (TicketFilter) -> Unit
-) {
-    LazyRow(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(7.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        items(TicketFilter.entries, key = { it.name }) { filter ->
-            val selected = selectedFilter == filter
-            val bgColor by animateColorAsState(
-                targetValue = if (selected) IntraColors.BrandPrimary else IntraColors.BackgroundIce,
-                animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                label = "filter_chip_bg"
-            )
-            val icon = when (filter) {
-                TicketFilter.ALL -> Icons.Rounded.TaskAlt
-                TicketFilter.REQUIRES_DOCUMENT -> Icons.Rounded.Description
-                TicketFilter.OBSERVER -> Icons.Rounded.Visibility
-                TicketFilter.CLOSED -> Icons.Rounded.Inventory2
-            }
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = bgColor,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (selected) IntraColors.BrandPrimary else IntraColors.SubtleBorder
-                ),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { onSelectFilter(filter) }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = if (selected) Color.White else IntraColors.TextSecondary,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Text(
-                        text = filter.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (selected) Color.White else IntraColors.TextSecondary,
-                        maxLines = 1
-                    )
-                    if (selected && filter != TicketFilter.ALL) {
-                        Surface(
-                            shape = CircleShape,
-                            color = Color.White.copy(alpha = 0.22f)
-                        ) {
-                            Text(
-                                text = activeResultCount.toString(),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun TicketTabSwitcher(
     selectedTab: TicketTab,
-    countWithoutRepaired: Int,
-    countHadRepaired: Int,
+    countOf: (TicketTab) -> Int,
+    columns: Int = 2,
     compact: Boolean = false,
     onSelectTab: (TicketTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val rows = TicketTab.entries.chunked(columns.coerceAtLeast(1))
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(if (compact) 12.dp else 16.dp),
         color = IntraColors.BackgroundIce,
         border = BorderStroke(1.dp, IntraColors.SubtleBorder)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(if (compact) 3.dp else 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                .padding(if (compact) 4.dp else 6.dp),
+            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)
         ) {
-            TabSegmentItem(
-                title = "В работе",
-                count = countWithoutRepaired,
-                selected = selectedTab == TicketTab.WITHOUT_REPAIRED,
-                activeColor = IntraColors.BrandPrimary,
-                compact = compact,
-                onClick = { onSelectTab(TicketTab.WITHOUT_REPAIRED) },
-                modifier = Modifier.weight(1f)
-            )
-            TabSegmentItem(
-                title = "Выполнено",
-                count = countHadRepaired,
-                selected = selectedTab == TicketTab.HAD_REPAIRED,
-                activeColor = IntraColors.EmeraldSuccess,
-                compact = compact,
-                onClick = { onSelectTab(TicketTab.HAD_REPAIRED) },
-                modifier = Modifier.weight(1f)
-            )
+            rows.forEach { rowTabs ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp)
+                ) {
+                    rowTabs.forEach { tab ->
+                        val activeColor = when (tab) {
+                            TicketTab.IN_WORK -> IntraColors.BrandPrimary
+                            TicketTab.COMPLETED -> IntraColors.EmeraldSuccess
+                            TicketTab.REQUIRES_DOCUMENT -> IntraColors.WarningAmber
+                            TicketTab.OBSERVER -> IntraColors.BrandPrimary
+                            TicketTab.CLOSED -> Color(0xFF475569)
+                            TicketTab.REJECTED -> IntraColors.ErrorRed
+                        }
+                        TabSegmentItem(
+                            title = tab.label,
+                            count = countOf(tab),
+                            selected = selectedTab == tab,
+                            activeColor = activeColor,
+                            compact = compact,
+                            onClick = { onSelectTab(tab) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -991,45 +933,52 @@ private fun TabSegmentItem(
     modifier: Modifier = Modifier
 ) {
     val bgColor by animateColorAsState(
-        targetValue = if (selected) activeColor else Color.Transparent,
+        targetValue = if (selected) activeColor else IntraColors.SurfaceWhite,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "tab_bg"
     )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) activeColor else IntraColors.SubtleBorder,
+        animationSpec = spring(stiffness = Spring.StiffnessMedium),
+        label = "tab_border"
+    )
     val textColor by animateColorAsState(
-        targetValue = if (selected) Color.White else IntraColors.TextSecondary,
+        targetValue = if (selected) Color.White else IntraColors.TextPrimary,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "tab_fg"
     )
     val badgeBg by animateColorAsState(
-        targetValue = if (selected) Color.White.copy(alpha = 0.24f) else IntraColors.SubtleBorder,
+        targetValue = if (selected) Color.White.copy(alpha = 0.24f) else IntraColors.BackgroundIce,
         animationSpec = spring(stiffness = Spring.StiffnessMedium),
         label = "badge_bg"
     )
 
     Surface(
         modifier = modifier
-            .clip(RoundedCornerShape(if (compact) 9.dp else 12.dp))
+            .height(if (compact) 40.dp else 44.dp)
+            .clip(RoundedCornerShape(if (compact) 10.dp else 12.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(if (compact) 9.dp else 12.dp),
-        color = bgColor
+        shape = RoundedCornerShape(if (compact) 10.dp else 12.dp),
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor)
     ) {
         Row(
-            modifier = Modifier.padding(
-                horizontal = 8.dp,
-                vertical = if (compact) 6.dp else 10.dp
-            ),
-            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = if (compact) 8.dp else 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = title,
                 color = textColor,
                 style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false)
+                modifier = Modifier.weight(1f)
             )
-            Spacer(modifier = Modifier.width(5.dp))
+            Spacer(modifier = Modifier.width(6.dp))
             Surface(
                 shape = RoundedCornerShape(50),
                 color = badgeBg
@@ -1037,7 +986,8 @@ private fun TabSegmentItem(
                 Text(
                     text = count.toString(),
                     color = if (selected) Color.White else IntraColors.TextPrimary,
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                 )
             }
@@ -1290,8 +1240,13 @@ private fun EmptyTicketsState(
             Text(
                 text = when {
                     hasSearchQuery -> "Ничего не найдено"
-                    selectedTab == TicketTab.WITHOUT_REPAIRED -> "Нет заявок в работе"
-                    else -> "Нет выполненных открытых заявок"
+                    selectedTab == TicketTab.IN_WORK -> "Нет заявок в работе"
+                    selectedTab == TicketTab.COMPLETED -> "Нет выполненных заявок за последний месяц"
+                    selectedTab == TicketTab.REQUIRES_DOCUMENT -> "Нет заявок, требующих документ"
+                    selectedTab == TicketTab.OBSERVER -> "Нет заявок в наблюдателях"
+                    selectedTab == TicketTab.CLOSED -> "Нет закрытых заявок за последний месяц"
+                    selectedTab == TicketTab.REJECTED -> "Нет отклонённых заявок"
+                    else -> "Заявок не найдено"
                 },
                 style = MaterialTheme.typography.titleMedium,
                 color = IntraColors.TextPrimary

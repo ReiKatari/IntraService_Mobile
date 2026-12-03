@@ -19,10 +19,13 @@ import {
   findBestRepairedTarget,
   findClosedStatusIds,
   findDocumentRequiredStatusIds,
+  findRejectedStatusIds,
   isAllowedListStatusName,
   isDirectRepairedEligibleStatus,
+  isRejectedStatusName,
   isVpnBlockedHttpStatus,
   isWithinLast30Days,
+  computeUnifiedTicketBucketsAndSearch,
   mergeActiveWithAppCompletedRepaired,
   mergeStatusMaps,
   parsePaginator,
@@ -231,8 +234,8 @@ test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW 
   const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
-  assert.ok(indexHtml.includes('?v=2.6.0'));
-  assert.ok(swJs.includes("'intra-pwa-2.6.0'"));
+  assert.ok(indexHtml.includes('?v=2.7.0'));
+  assert.ok(swJs.includes("'intra-pwa-2.7.0'"));
   assert.ok(swJs.includes("cache: 'no-cache'"));
   assert.ok(swJs.includes('notificationclick'));
 });
@@ -419,4 +422,54 @@ test('2.6.0 warehouse auto-filtering, parts rows, 30-day retention, and smart fi
   assert.equal(resolveTabForFilter('CLOSED', 'WITHOUT_REPAIRED'), 'HAD_REPAIRED');
   assert.equal(resolveTabForFilter('REQUIRES_DOCUMENT', 'HAD_REPAIRED'), 'WITHOUT_REPAIRED');
   assert.equal(resolveTabForFilter('OBSERVER', 'WITHOUT_REPAIRED', 0, 3), 'HAD_REPAIRED');
+});
+
+test('2.7.0 rejected status separation, 6 switcher counts, and global search across all tabs', () => {
+  assert.equal(isRejectedStatusName('Отклонена'), true);
+  assert.equal(isRejectedStatusName('Отменена'), true);
+  assert.equal(isRejectedStatusName('Закрыта'), false);
+
+  const catalog = [
+    { Id: 1, Name: 'В работе', IsFinal: false },
+    { Id: 2, Name: 'Закрыта', IsFinal: true },
+    { Id: 3, Name: 'Отклонена', IsFinal: true },
+    { Id: 4, Name: 'Отменена', IsFinal: false }
+  ];
+  assert.deepEqual(findClosedStatusIds(catalog), [2]);
+  assert.deepEqual(findRejectedStatusIds(catalog), [3, 4]);
+
+  const buckets = {
+    IN_WORK: [{ id: 10, name: 'Замена термопленки', statusName: 'В работе', serviceName: 'Ремонт', categories: '', creatorName: 'Иванов', descriptionPreview: '' }],
+    COMPLETED: [{ id: 20, name: 'Принтер HP', statusName: 'Починил', serviceName: 'ТО', categories: '', creatorName: 'Петров', descriptionPreview: '' }],
+    REQUIRES_DOCUMENT: [{ id: 30, name: 'Заявка Русклимат #511', statusName: 'Требуется документ', serviceName: 'МФУ', categories: '', creatorName: 'Сидоров', descriptionPreview: '' }],
+    OBSERVER: [{ id: 40, name: 'Наблюдение МФУ', statusName: 'Доведена до СП', serviceName: 'МФУ', categories: '', creatorName: 'Козлов', descriptionPreview: '' }],
+    CLOSED: [{ id: 50, name: 'Закрытый инцидент', statusName: 'Закрыта', serviceName: 'ТО', categories: '', creatorName: 'Орлов', descriptionPreview: '' }],
+    REJECTED: [{ id: 60, name: 'Отклонённая заявка Русклимат', statusName: 'Отклонена', serviceName: 'МФУ', categories: '', creatorName: 'Никитин', descriptionPreview: '' }]
+  };
+
+  const idleRes = computeUnifiedTicketBucketsAndSearch({ buckets, selectedTab: 'IN_WORK', searchQuery: '' });
+  assert.equal(idleRes.tabCounts.IN_WORK, 1);
+  assert.equal(idleRes.tabCounts.REQUIRES_DOCUMENT, 1);
+  assert.equal(idleRes.tabCounts.REJECTED, 1);
+  assert.deepEqual(idleRes.visibleTickets.map((t) => t.id), [10]);
+
+  const globalSearch = computeUnifiedTicketBucketsAndSearch({
+    buckets,
+    selectedTab: 'IN_WORK',
+    searchQuery: 'русклимат',
+    searchScopedToTab: false
+  });
+  assert.equal(globalSearch.totalSearchMatches, 2);
+  assert.equal(globalSearch.tabCounts.REQUIRES_DOCUMENT, 1);
+  assert.equal(globalSearch.tabCounts.REJECTED, 1);
+  assert.equal(globalSearch.tabCounts.IN_WORK, 0);
+  assert.deepEqual(globalSearch.visibleTickets.map((t) => t.id), [30, 60]);
+
+  const scopedSearch = computeUnifiedTicketBucketsAndSearch({
+    buckets,
+    selectedTab: 'REJECTED',
+    searchQuery: 'русклимат',
+    searchScopedToTab: true
+  });
+  assert.deepEqual(scopedSearch.visibleTickets.map((t) => t.id), [60]);
 });

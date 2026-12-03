@@ -278,8 +278,20 @@ data class TicketItem(
     val categories: String = "",
     val typeName: String = "",
     val isClosed: Boolean = false,
+    val isRejected: Boolean = false,
     val hasAvrAttached: Boolean = false,
     val isObserverTicket: Boolean = false
+)
+
+@Immutable
+data class TicketBucketsSnapshot(
+    val inWork: List<TicketItem> = emptyList(),
+    val completed: List<TicketItem> = emptyList(),
+    val requiresDocument: List<TicketItem> = emptyList(),
+    val observer: List<TicketItem> = emptyList(),
+    val closed: List<TicketItem> = emptyList(),
+    val rejected: List<TicketItem> = emptyList(),
+    val isResolvingHistory: Boolean = false
 )
 
 @Immutable

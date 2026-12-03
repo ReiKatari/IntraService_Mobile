@@ -14,11 +14,13 @@ import {
   findBestRepairedTarget,
   findClosedStatusIds,
   findDocumentRequiredStatusIds,
+  findRejectedStatusIds,
   formatApiDateTime,
   formatLocalDateTime,
   isAllowedListStatusName,
   isDirectRepairedEligibleStatus,
   isOverdueDate,
+  isRejectedStatusName,
   isVpnBlockedHttpStatus,
   isWithinLast30Days,
   mergeActiveWithAppCompletedRepaired,
@@ -368,8 +370,9 @@ export class IntraRepository {
       const stName = String(t.StatusName || stObj?.Name || '').trim();
       const isFinal = Boolean(t.StatusIsFinal || stObj?.IsFinal);
       const hasClosedDate = Boolean(t.Closed && String(t.Closed).trim());
-      if (!includeClosed && (isFinal || hasClosedDate)) continue;
-      if (applyAllowedStatusFilter && !isAllowedListStatusName(stName)) continue;
+      const isRejected = isRejectedStatusName(stName);
+      if (!includeClosed && (isFinal || hasClosedDate || isRejected)) continue;
+      if (applyAllowedStatusFilter && (!isAllowedListStatusName(stName) || isRejected)) continue;
 
       const attachments = parseAttachments(t);
       const hasAvrAttached = attachments.some(
@@ -377,9 +380,10 @@ export class IntraRepository {
       );
       const rawDesc = stripHtmlToText(t.Description || '');
       const preview = rawDesc.length > 140 ? `${rawDesc.slice(0, 140)}...` : rawDesc;
-      const isCurRep = stName.toLowerCase().includes(REPAIRED_STATUS_KEYWORD) || repairedIds.has(t.StatusId);
+      const isCurRep = !isRejected && (stName.toLowerCase().includes(REPAIRED_STATUS_KEYWORD) || repairedIds.has(t.StatusId));
       const cacheKey = `${t.Id}|${String(t.Changed || '')}`;
       const cachedHad = historyMap[cacheKey] === true;
+      const isClosed = !isRejected && Boolean(isClosedFlag || isFinal || hasClosedDate || normalizeStatusName(stName).includes('закрыт'));
 
       items.push({
         id: t.Id,
@@ -404,7 +408,8 @@ export class IntraRepository {
         isOverdue: Boolean(t.ResolutionOverdue) || isOverdueDate(t.Deadline),
         attachmentCount: attachments.length,
         hasAvrAttached,
-        isClosed: Boolean(isClosedFlag || isFinal || hasClosedDate),
+        isClosed,
+        isRejected,
         isObserverTicket: Boolean(isObserverFlag),
         hasHadRepairedStatus: Boolean(isCurRep || cachedHad),
         isLifetimeChecked: Boolean(isCurRep || (cacheKey in historyMap))
@@ -495,17 +500,27 @@ export class IntraRepository {
     }
 
     if (filter === 'OBSERVER') {
-      const tasks = await this._fetchTasksPaged({
-        observerId: this.session.userId,
-        maxPages: 5
-      });
-      return this._buildItemsFromTasks(tasks, {
+      const since30 = thirtyDaysAgoIsoDate();
+      const [liveObs, archObs] = await Promise.all([
+        this._fetchTasksPaged({
+          observerId: this.session.userId,
+          archive: false,
+          maxPages: 6
+        }),
+        this._fetchTasksPaged({
+          observerId: this.session.userId,
+          archive: true,
+          changedMoreThan: since30,
+          maxPages: 3
+        }).catch(() => [])
+      ]);
+      return this._buildItemsFromTasks([...liveObs, ...archObs], {
         applyAllowedStatusFilter: false,
         includeClosed: true,
         isObserverFlag: true
       }).map((item) => {
-        const k = normalizeStatusName(item.statusName);
-        const isDone = item.hasHadRepairedStatus || item.isClosed || k.includes('закрыт') || k.includes('отменен') || k.includes('отменён');
+        if (item.isRejected) return null;
+        const isDone = item.hasHadRepairedStatus || item.isClosed;
         if (isDone) {
           return isWithinLast30Days(item.changedRaw, item.changedText)
             ? { ...item, hasHadRepairedStatus: true, isLifetimeChecked: true }
@@ -539,14 +554,186 @@ export class IntraRepository {
         includeClosed: true,
         isClosedFlag: true
       });
-      return built.filter((t) => {
-        const k = normalizeStatusName(t.statusName);
-        return (t.isClosed || k.includes('закрыт') || k.includes('отменен') || k.includes('отменён')) &&
-          isWithinLast30Days(t.changedRaw, t.changedText);
-      }).map((t) => ({ ...t, hasHadRepairedStatus: true, isClosed: true, isLifetimeChecked: true }));
+      return built.filter((t) => (
+        !t.isRejected &&
+        (t.isClosed || normalizeStatusName(t.statusName).includes('закрыт')) &&
+        isWithinLast30Days(t.changedRaw, t.changedText)
+      )).map((t) => ({ ...t, hasHadRepairedStatus: true, isClosed: true, isRejected: false, isLifetimeChecked: true }));
     }
 
     return this.loadOpenTickets();
+  }
+
+  async loadAllTicketBuckets() {
+    if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
+    const statuses = await this._ensureStatuses();
+    const targetIds = statuses.filter((s) => isAllowedListStatusName(s.Name)).map((s) => s.Id);
+    const repairedIds = statuses
+      .filter((s) => normalizeStatusName(s.Name).includes(REPAIRED_STATUS_KEYWORD))
+      .map((s) => s.Id);
+    const closedIds = findClosedStatusIds(statuses);
+    const docIds = findDocumentRequiredStatusIds(statuses);
+    const rejectedIds = findRejectedStatusIds(statuses);
+    const completedStatusIds = Array.from(new Set([...repairedIds, ...closedIds]));
+    const since30 = thirtyDaysAgoIsoDate();
+
+    const [
+      openTasks,
+      doneLive,
+      doneArch,
+      docTasks,
+      obsLive,
+      obsArch,
+      rejLive,
+      rejArch
+    ] = await Promise.all([
+      this._fetchTasksPaged({
+        executorId: this.session.userId,
+        statusIds: targetIds,
+        maxPages: 8
+      }),
+      completedStatusIds.length > 0
+        ? this._fetchTasksPaged({
+            executorId: this.session.userId,
+            statusIds: completedStatusIds,
+            archive: false,
+            changedMoreThan: since30,
+            maxPages: 3
+          }).catch(() => [])
+        : Promise.resolve([]),
+      completedStatusIds.length > 0
+        ? this._fetchTasksPaged({
+            executorId: this.session.userId,
+            statusIds: completedStatusIds,
+            archive: true,
+            changedMoreThan: since30,
+            maxPages: 3
+          }).catch(() => [])
+        : Promise.resolve([]),
+      docIds.length > 0
+        ? this._fetchTasksPaged({
+            executorId: this.session.userId,
+            statusIds: docIds,
+            maxPages: 5
+          }).catch(() => [])
+        : Promise.resolve([]),
+      this._fetchTasksPaged({
+        observerId: this.session.userId,
+        archive: false,
+        maxPages: 6
+      }).catch(() => []),
+      this._fetchTasksPaged({
+        observerId: this.session.userId,
+        archive: true,
+        changedMoreThan: since30,
+        maxPages: 3
+      }).catch(() => []),
+      rejectedIds.length > 0
+        ? this._fetchTasksPaged({
+            executorId: this.session.userId,
+            statusIds: rejectedIds,
+            archive: false,
+            changedMoreThan: since30,
+            maxPages: 3
+          }).catch(() => [])
+        : Promise.resolve([]),
+      rejectedIds.length > 0
+        ? this._fetchTasksPaged({
+            executorId: this.session.userId,
+            statusIds: rejectedIds,
+            archive: true,
+            changedMoreThan: since30,
+            maxPages: 3
+          }).catch(() => [])
+        : Promise.resolve([])
+    ]);
+
+    const rawActive = this._buildItemsFromTasks(openTasks, { applyAllowedStatusFilter: true, includeClosed: false });
+    const builtDone = this._buildItemsFromTasks([...doneLive, ...doneArch], {
+      applyAllowedStatusFilter: false,
+      includeClosed: true
+    });
+
+    const serverCompletedItems = builtDone
+      .filter((t) => !t.isRejected && isWithinLast30Days(t.changedRaw, t.changedText))
+      .map((t) => ({ ...t, hasHadRepairedStatus: true, isLifetimeChecked: true }));
+
+    const rawLocalCompleted = StorageService.loadAppCompletedRepaired(this.session.userId);
+    const localCompleted = rawLocalCompleted.filter((t) => !isRejectedStatusName(t.statusName) && isWithinLast30Days(t.changedRaw, t.changedText));
+    if (localCompleted.length !== rawLocalCompleted.length) {
+      StorageService.saveAppCompletedRepaired(this.session.userId, localCompleted);
+    }
+
+    const doneSeen = new Set();
+    const mergedCompleted = [];
+    for (const item of [...serverCompletedItems, ...localCompleted]) {
+      if (!item || doneSeen.has(item.id)) continue;
+      doneSeen.add(item.id);
+      mergedCompleted.push(item);
+    }
+
+    const activeRepairedIds = new Set(mergedCompleted.map((t) => t.id));
+    const IN_WORK = rawActive.filter((t) => !activeRepairedIds.has(t.id) && !t.isClosed && !t.isRejected && !t.hasHadRepairedStatus);
+
+    StorageService.saveTicketCache(this.session.userId, rawActive);
+    StorageService.saveAppCompletedRepaired(this.session.userId, mergedCompleted);
+
+    const REQUIRES_DOCUMENT = docIds.length > 0
+      ? this._buildItemsFromTasks(docTasks, { applyAllowedStatusFilter: false, includeClosed: false }).filter((t) => !t.isRejected && !t.isClosed)
+      : IN_WORK.filter((it) => !it.hasAvrAttached);
+
+    const obsBuilt = this._buildItemsFromTasks([...obsLive, ...obsArch], {
+      applyAllowedStatusFilter: false,
+      includeClosed: true,
+      isObserverFlag: true
+    });
+
+    const OBSERVER = [];
+    const obsRejected = [];
+    for (const item of obsBuilt) {
+      if (item.isRejected) {
+        if (isWithinLast30Days(item.changedRaw, item.changedText)) {
+          obsRejected.push(item);
+        }
+        continue;
+      }
+      const isDone = item.hasHadRepairedStatus || item.isClosed;
+      if (isDone) {
+        if (isWithinLast30Days(item.changedRaw, item.changedText)) {
+          OBSERVER.push({ ...item, hasHadRepairedStatus: true, isLifetimeChecked: true });
+        }
+      } else {
+        OBSERVER.push(item);
+      }
+    }
+
+    const CLOSED = builtDone
+      .filter((t) => !t.isRejected && (t.isClosed || normalizeStatusName(t.statusName).includes('закрыт')) && isWithinLast30Days(t.changedRaw, t.changedText))
+      .map((t) => ({ ...t, hasHadRepairedStatus: true, isClosed: true, isRejected: false, isLifetimeChecked: true }));
+
+    const execRejected = this._buildItemsFromTasks([...rejLive, ...rejArch], {
+      applyAllowedStatusFilter: false,
+      includeClosed: true
+    }).filter((t) => isWithinLast30Days(t.changedRaw, t.changedText));
+
+    const rejSeen = new Set();
+    const REJECTED = [];
+    for (const item of [...execRejected, ...obsRejected]) {
+      if (!item || rejSeen.has(item.id)) continue;
+      rejSeen.add(item.id);
+      REJECTED.push({ ...item, isRejected: true });
+    }
+
+    const buckets = {
+      IN_WORK,
+      COMPLETED: mergedCompleted,
+      REQUIRES_DOCUMENT,
+      OBSERVER,
+      CLOSED,
+      REJECTED
+    };
+    this.lastBuckets = buckets;
+    return buckets;
   }
 
   async resolveRepairedHistoryForTickets(items) {
@@ -608,7 +795,13 @@ export class IntraRepository {
     if (this.detailCache.has(taskId)) {
       return this.detailCache.get(taskId);
     }
-    const item = this.getCachedTickets().find((t) => Number(t.id) === Number(taskId));
+    let item = this.getCachedTickets().find((t) => Number(t.id) === Number(taskId));
+    if (!item && this.lastBuckets) {
+      for (const arr of Object.values(this.lastBuckets)) {
+        item = (arr || []).find((t) => Number(t.id) === Number(taskId));
+        if (item) break;
+      }
+    }
     if (!item) return null;
     const allStatuses = this._allStatusesList();
     const repairedTarget = findBestRepairedTarget(allStatuses) || StorageService.loadRepairedStatusHint();
