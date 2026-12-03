@@ -378,16 +378,14 @@ fun TaskListScreen(
                         compact = true,
                         modifier = Modifier.weight(1.05f)
                     )
-                    if (state.selectedFilter == TicketFilter.ALL) {
-                        TicketTabSwitcher(
-                            selectedTab = state.selectedTab,
-                            countWithoutRepaired = state.countWithoutRepaired,
-                            countHadRepaired = state.countHadRepaired,
-                            compact = true,
-                            onSelectTab = viewModel::selectTab,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
+                    TicketTabSwitcher(
+                        selectedTab = state.selectedTab,
+                        countWithoutRepaired = state.countWithoutRepaired,
+                        countHadRepaired = state.countHadRepaired,
+                        compact = true,
+                        onSelectTab = viewModel::selectTab,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             } else {
                 CompactSearchField(
@@ -397,16 +395,14 @@ fun TaskListScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                if (state.selectedFilter == TicketFilter.ALL) {
-                    TicketTabSwitcher(
-                        selectedTab = state.selectedTab,
-                        countWithoutRepaired = state.countWithoutRepaired,
-                        countHadRepaired = state.countHadRepaired,
-                        compact = false,
-                        onSelectTab = viewModel::selectTab,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
+                TicketTabSwitcher(
+                    selectedTab = state.selectedTab,
+                    countWithoutRepaired = state.countWithoutRepaired,
+                    countHadRepaired = state.countHadRepaired,
+                    compact = false,
+                    onSelectTab = viewModel::selectTab,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
 
             CompactFilterChipsRow(

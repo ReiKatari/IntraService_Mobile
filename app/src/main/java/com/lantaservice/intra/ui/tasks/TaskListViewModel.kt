@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.lantaservice.intra.data.model.IntraCustomFieldsLogic
 import com.lantaservice.intra.data.model.TicketFilter
 import com.lantaservice.intra.data.model.TicketItem
 import com.lantaservice.intra.data.repository.IntraNetworkException
@@ -46,10 +47,10 @@ data class TaskListUiState(
     val showVpnSettingsHint: Boolean = false
 ) {
     val visibleTickets: List<TicketItem>
-        get() = when {
-            selectedFilter != TicketFilter.ALL -> filteredTickets
-            selectedTab == TicketTab.WITHOUT_REPAIRED -> withoutRepairedTickets
-            else -> hadRepairedTickets
+        get() = if (selectedTab == TicketTab.WITHOUT_REPAIRED) {
+            withoutRepairedTickets
+        } else {
+            hadRepairedTickets
         }
 
     companion object {
@@ -74,10 +75,10 @@ data class TaskListUiState(
             var totalHad = 0
 
             state.tickets.forEach { t ->
-                if (t.hasHadRepairedStatus) totalHad++ else totalWithout++
+                if (t.hasHadRepairedStatus || t.isClosed) totalHad++ else totalWithout++
             }
             matchingSearch.forEach { t ->
-                if (t.hasHadRepairedStatus) hadRep += t else withoutRep += t
+                if (t.hasHadRepairedStatus || t.isClosed) hadRep += t else withoutRep += t
             }
             return state.copy(
                 filteredTickets = matchingSearch,
@@ -146,16 +147,43 @@ class TaskListViewModel(
     }
 
     fun selectTab(tab: TicketTab) {
-        _uiState.update { it.copy(selectedTab = tab) }
+        val cur = _uiState.value
+        val needResetToAll = (tab == TicketTab.WITHOUT_REPAIRED && cur.selectedFilter == TicketFilter.CLOSED) ||
+            (tab == TicketTab.HAD_REPAIRED && cur.selectedFilter == TicketFilter.REQUIRES_DOCUMENT && cur.countHadRepaired == 0)
+        if (needResetToAll) {
+            val cachedAll = filterCache[TicketFilter.ALL] ?: repository.getCachedTicketsForCurrentUser()
+            _uiState.update { state ->
+                TaskListUiState.recompute(
+                    state.copy(
+                        selectedTab = tab,
+                        selectedFilter = TicketFilter.ALL,
+                        tickets = cachedAll,
+                        isLoading = cachedAll.isEmpty(),
+                        errorMessage = null,
+                        showVpnSettingsHint = false
+                    )
+                )
+            }
+            loadTickets(isPullToRefresh = false)
+        } else {
+            _uiState.update { it.copy(selectedTab = tab) }
+        }
     }
 
     fun selectFilter(filter: TicketFilter) {
-        if (_uiState.value.selectedFilter == filter) return
+        val cur = _uiState.value
+        if (cur.selectedFilter == filter) return
+        val nextTab = if (IntraCustomFieldsLogic.resolveTabForFilter(filter, cur.selectedTab == TicketTab.HAD_REPAIRED)) {
+            TicketTab.HAD_REPAIRED
+        } else {
+            TicketTab.WITHOUT_REPAIRED
+        }
         val cachedForFilter = filterCache[filter]
         _uiState.update { state ->
             TaskListUiState.recompute(
                 state.copy(
                     selectedFilter = filter,
+                    selectedTab = nextTab,
                     tickets = cachedForFilter ?: if (filter == TicketFilter.ALL) repository.getCachedTicketsForCurrentUser() else emptyList(),
                     isLoading = cachedForFilter == null,
                     errorMessage = null,
@@ -217,7 +245,7 @@ class TaskListViewModel(
             result.onSuccess { snapshot ->
                 filterCache[activeFilter] = snapshot.tickets
                 _uiState.update { state ->
-                    TaskListUiState.recompute(
+                    val recomputed = TaskListUiState.recompute(
                         state.copy(
                             isLoading = false,
                             isRefreshing = false,
@@ -228,6 +256,14 @@ class TaskListViewModel(
                             showVpnSettingsHint = false
                         )
                     )
+                    val resolvedIsDone = IntraCustomFieldsLogic.resolveTabForFilter(
+                        filter = activeFilter,
+                        currentTabIsRepaired = recomputed.selectedTab == TicketTab.HAD_REPAIRED,
+                        observerOpenCount = recomputed.countWithoutRepaired,
+                        observerDoneCount = recomputed.countHadRepaired
+                    )
+                    val nextTab = if (resolvedIsDone) TicketTab.HAD_REPAIRED else TicketTab.WITHOUT_REPAIRED
+                    if (nextTab != recomputed.selectedTab) recomputed.copy(selectedTab = nextTab) else recomputed
                 }
             }.onFailure { err ->
                 val isVpn = (err as? IntraNetworkException)?.isVpnBlocked == true

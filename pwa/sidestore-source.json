@@ -21,12 +21,21 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "2.6.0",
+          "buildVersion": "31",
+          "date": "2026-12-03",
+          "localizedDescription": "IntraService Mobile 2.6.0: постоянные вкладки В работе/Выполнено с автопереключением при фильтрах, отображение выполненных и закрытых заявок за последние 30 дней, блок Товары заявки (Парт-номер, УТ, Количество) со строками и умный выбор склада (Инженер ОТС) с автофильтрацией и флагом Другой склад.",
+          "downloadURL": "https://github.com/ReiKatari/IntraService_Mobile/releases/download/v2.6.0/IntraService-Mobile-iOS-2.6.0.ipa",
+          "size": 2815565,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "2.5.0",
           "buildVersion": "30",
           "date": "2026-12-03",
           "localizedDescription": "IntraService Mobile 2.5.0: уведомления о новых заявках и за 1 час до просрока с запросом при первом запуске, компактные фильтры («Все», «Требуется документ», «В наблюдателях», «Закрытые»), исправление закрытия заявок по картриджам без тест-листа и счётчика и чекбокс «Нет доступа».",
           "downloadURL": "https://github.com/ReiKatari/IntraService_Mobile/releases/download/v2.5.0/IntraService-Mobile-iOS-2.5.0.ipa",
-          "size": 2709122,
+          "size": 2815565,
           "minOSVersion": "16.0"
         },
         {

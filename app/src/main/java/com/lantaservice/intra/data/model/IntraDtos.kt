@@ -138,6 +138,8 @@ data class TaskSummaryDto(
     @SerialName("Executors") val executors: String? = null,
     @SerialName("ObserverIds") val observerIds: String? = null,
     @SerialName("Observers") val observers: String? = null,
+    @SerialName("TypeId") val typeId: Int? = null,
+    @SerialName("TaskTypeId") val taskTypeId: Int? = null,
     @SerialName("TypeName") val typeName: String? = null,
     @SerialName("FileIds") val fileIds: String? = null,
     @SerialName("FileNames") val fileNames: String? = null,
@@ -324,7 +326,10 @@ data class TicketDetail(
     val availableTransitions: List<TaskStatusSimpleViewDto> = emptyList(),
     val categories: String = "",
     val typeName: String = "",
-    val isCartridgeCategory: Boolean = false
+    val isCartridgeCategory: Boolean = false,
+    val typeId: Int? = null,
+    val serviceId: Int? = null,
+    val customFieldsMeta: TicketCustomFieldsMeta = TicketCustomFieldsMeta()
 )
 
 @Immutable

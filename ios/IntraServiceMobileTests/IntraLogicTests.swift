@@ -258,4 +258,164 @@ final class IntraLogicTests: XCTestCase {
         XCTAssertEqual(urgent.map(\.ticket.id), [101])
         XCTAssertEqual(urgent.first?.minutesLeft, 45)
     }
+
+    func testWarehouseFilteringAll22OptionsAndCustomFields() {
+        let realWarehouses: [TaskTypeComboBoxOption] = [
+            "Даулеткалиев Ерлан Сагидулаевич (Оренбург) УТ0000114",
+            "Самара СЦ оборудование для сдачи в аренду УТ0000151",
+            "Согаз (СЦ МСК, Москва, Академика Сахарова, д. 10) УТ0000086",
+            "Склад УСИ РусГидро Власова 51 УТ0000250",
+            "Согаз Мед (СЦ МСК, Москва, 2й Южнопортовый проезд УТ0000087",
+            "Промсвязьбанк (Москва ,Балчуг 3/2 /Садовническая) УТ0000228",
+            "Согаз (г.Москва,Доброслободская 19) УТ0000243",
+            "Промсвязьбанк (Москва, Нижегородская, д. 70) УТ0000326",
+            "Р-Климат (СЦ МСК, Киржач, ул. Первомайская, д.1) УТ0000092",
+            "Промсвязьбанк (СЦ МСК, Славянская пл 2/5) УТ0000213",
+            "Коденко Сергей Евгеньевич - Ростов-на-Дону (УСИ) УТ0000321",
+            "Шарапов Павел Алексеевич (УСИ) УТ0000288",
+            "Качалов Иван (ОТC Сыктывкар) УТ0000245",
+            "Хакасия ОТС УТ0000170",
+            "Аврамович Эдуард Валерьевич (ОТС) УТ0000229",
+            "Заблоцкий Андрей Николаевич (УСИ) УТ0000301",
+            "Белоусов Анатолий Алексеевич (ОТС) УТ0000227",
+            "Мельников Анатолий Викторович (Екатеринбург) УТ0000100",
+            "Краснодар оборудование для сдачи в аренду УТ0000056",
+            "Низамутдинов Ренат Сагетдинович (СЦ Краснодар ) УТ0000255",
+            "Максименко Владислав Иванович (УСИ) УТ0000265",
+            "Р-Климат (СЦ МСК, Москва, ул.Нарвская, д.21) УТ0000091"
+        ].enumerated().map { idx, name in
+            TaskTypeComboBoxOption(id: 1000 + idx, name: name)
+        }
+        let multiField = TaskTypeFieldDef(
+            id: 42,
+            name: "Инженер ОТС",
+            fieldTypeId: 5,
+            options: realWarehouses + [TaskTypeComboBoxOption(id: 2001, name: "Иванов Иван Петрович (ОТС 2) УТ0000999")]
+        )
+        let exactField = TaskTypeFieldDef(id: 42, name: "Инженер ОТС", fieldTypeId: 5, options: realWarehouses)
+
+        // 1 personal match -> auto-selected
+        let singleState = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField: exactField,
+            currentRawValue: nil,
+            engineerDisplayName: "Шарапов Павел Алексеевич",
+            otherWarehouse: false
+        )
+        XCTAssertTrue(singleState.autoSelected)
+        XCTAssertEqual(singleState.selectedOption?.name, "Шарапов Павел Алексеевич (УСИ) УТ0000288")
+        XCTAssertEqual(singleState.visibleOptions.count, 1)
+
+        // Multiple personal matches -> no auto-select, list limited to personal matches
+        let multiWithSameName = realWarehouses + [
+            TaskTypeComboBoxOption(id: 3001, name: "Аврамович Эдуард Резерв (ОТС) УТ0000888")
+        ]
+        let multiFieldSame = TaskTypeFieldDef(id: 42, name: "Инженер ОТС", fieldTypeId: 5, options: multiWithSameName)
+        let multiState = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField: multiFieldSame,
+            currentRawValue: nil,
+            engineerDisplayName: "Аврамович Эдуард Валерьевич",
+            otherWarehouse: false
+        )
+        XCTAssertFalse(multiState.autoSelected)
+        XCTAssertNil(multiState.selectedOption)
+        XCTAssertEqual(multiState.visibleOptions.count, 2)
+
+        // 0 personal matches -> general warehouses only (no personal engineer warehouses)
+        let generalState = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField: multiField,
+            currentRawValue: nil,
+            engineerDisplayName: "Петров Алексей",
+            otherWarehouse: false
+        )
+        XCTAssertTrue(generalState.usingGeneralFallback)
+        XCTAssertNil(generalState.selectedOption)
+        XCTAssertTrue(generalState.visibleOptions.contains { $0.name.contains("Хакасия ОТС") })
+        XCTAssertTrue(generalState.visibleOptions.contains { $0.name.contains("Самара СЦ") })
+        XCTAssertTrue(generalState.visibleOptions.contains { $0.name.contains("Промсвязьбанк") })
+        XCTAssertFalse(generalState.visibleOptions.contains { $0.name.contains("Даулеткалиев Ерлан") })
+        XCTAssertFalse(generalState.visibleOptions.contains { $0.name.contains("Иванов Иван") })
+
+        // "Другой склад" unlocks all options
+        let unlockedState = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField: exactField,
+            currentRawValue: nil,
+            engineerDisplayName: "Петров Алексей",
+            otherWarehouse: true
+        )
+        XCTAssertFalse(unlockedState.usingGeneralFallback)
+        XCTAssertEqual(unlockedState.visibleOptions.count, 22)
+
+        // Saved warehouse outside filtered list enables shouldEnableOtherWarehouse
+        let savedOther = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField: exactField,
+            currentRawValue: String(realWarehouses[0].id),
+            engineerDisplayName: "Шарапов Павел Алексеевич",
+            otherWarehouse: false
+        )
+        XCTAssertTrue(savedOther.shouldEnableOtherWarehouse)
+        XCTAssertEqual(savedOther.selectedOption?.id, realWarehouses[0].id)
+    }
+
+    func testCustomFieldsParsingPayload30DaysAndFilterTabSwitching() {
+        let rootJson: [String: Any] = [
+            "Task": [
+                "Id": 555,
+                "Data": "<Data><field id=\"10\">TK-1170; 106R02773</field><field id=\"11\">УТ001; УТ002</field><field id=\"12\">2; 1</field><field id=\"42\">1001</field></Data>"
+            ],
+            "TaskType": [
+                "TaskTypeFields": [
+                    ["Id": 9, "Name": "ОТС", "FieldTypeId": 5, "TaskTypeComboBoxes": [["Id": 999, "Name": "Чужой ОТС"]]],
+                    ["Id": 10, "Name": "Парт-номер (артикул)", "FieldTypeId": 1],
+                    ["Id": 11, "Name": "УТ", "FieldTypeId": 1],
+                    ["Id": 12, "Name": "Количество", "FieldTypeId": 1],
+                    ["Id": 42, "Name": "Инженер ОТС", "FieldTypeId": 5, "TaskTypeComboBoxes": [["Id": 1001, "Name": "Хакасия ОТС УТ0000170"]]]
+                ]
+            ]
+        ]
+        let defs = IntraCustomFieldsLogic.parseTaskTypeFields(rootJson: rootJson)
+        let vals = IntraCustomFieldsLogic.extractCustomFieldValues(rootJson: rootJson)
+        let meta = IntraCustomFieldsLogic.resolveCustomFieldsMeta(
+            typeId: 7,
+            serviceId: 3,
+            typeName: "Выезд",
+            fieldDefs: defs,
+            fieldValues: vals
+        )
+        XCTAssertEqual(meta.warehouseField?.id, 42)
+        XCTAssertEqual(meta.partNumberField?.id, 10)
+        XCTAssertEqual(meta.utField?.id, 11)
+        XCTAssertEqual(meta.quantityField?.id, 12)
+
+        let parsedRows = IntraCustomFieldsLogic.parsePartRowsFromFields(meta: meta)
+        XCTAssertEqual(parsedRows.count, 2)
+        XCTAssertEqual(parsedRows[0].partNumber, "TK-1170")
+        XCTAssertEqual(parsedRows[1].ut, "УТ002")
+
+        let payload = IntraCustomFieldsLogic.buildCustomFieldsUpdatePayload(
+            meta: meta,
+            partRows: parsedRows,
+            warehouseOption: meta.warehouseField?.options.first,
+            includeWarehouse: true
+        )
+        XCTAssertEqual(payload.fieldValues["Field10"], "TK-1170; 106R02773")
+        XCTAssertEqual(payload.fieldValues["Field11"], "УТ001; УТ002")
+        XCTAssertEqual(payload.fieldValues["Field12"], "2; 1")
+        XCTAssertEqual(payload.fieldValues["Field42"], "1001")
+        XCTAssertEqual(payload.comboNameFallbacks["Field42"], "Хакасия ОТС УТ0000170")
+
+        // 30-day retention checks
+        let now = Date(timeIntervalSince1970: 1_765_000_000)
+        let iso = ISO8601DateFormatter()
+        let recent = iso.string(from: now.addingTimeInterval(-10 * 24 * 3600))
+        let stale = iso.string(from: now.addingTimeInterval(-45 * 24 * 3600))
+        XCTAssertTrue(IntraCustomFieldsLogic.isWithinLast30Days(rawDate: recent, now: now))
+        XCTAssertFalse(IntraCustomFieldsLogic.isWithinLast30Days(rawDate: stale, now: now))
+        XCTAssertEqual(IntraCustomFieldsLogic.thirtyDaysAgoIsoDate(now: now).count, 10)
+
+        // Smart tab auto-switching checks
+        XCTAssertTrue(IntraCustomFieldsLogic.resolveTabForFilter(filter: .closed, currentTabIsDone: false))
+        XCTAssertFalse(IntraCustomFieldsLogic.resolveTabForFilter(filter: .requiresDocument, currentTabIsDone: true))
+        XCTAssertTrue(IntraCustomFieldsLogic.resolveTabForFilter(filter: .observer, currentTabIsDone: false, observerOpenCount: 0, observerDoneCount: 3))
+        XCTAssertFalse(IntraCustomFieldsLogic.resolveTabForFilter(filter: .observer, currentTabIsDone: true, observerOpenCount: 2, observerDoneCount: 0))
+    }
 }

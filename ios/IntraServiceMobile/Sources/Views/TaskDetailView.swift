@@ -25,6 +25,18 @@ struct TaskDetailView: View {
     @State private var noAccess = false
     @State private var geoSnapshot: GeoAddressSnapshot?
 
+    @State private var partItems: [TicketPartItemRow] = [TicketPartItemRow()]
+    @State private var isPartsExpanded = false
+    @State private var partsEdited = false
+    @State private var isWarehouseExpanded = true
+    @State private var otherWarehouse = false
+    @State private var selectedWarehouseOption: TaskTypeComboBoxOption?
+    @State private var warehouseSelectionState = WarehouseSelectionState()
+    @State private var warehouseAutoSelected = false
+    @State private var warehouseManualOverride = false
+    @State private var showWarehousePicker = false
+    @State private var warehouseSearch = ""
+
     @State private var isInfoExpanded = true
     @State private var isStatusExpanded = true
     @State private var isDocsExpanded = true
@@ -57,12 +69,19 @@ struct TaskDetailView: View {
     private let lockTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var hasChanges: Bool {
-        !pendingPhotos.isEmpty ||
-        !commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-        markAsRepaired ||
-        noAccess ||
-        TaskSaveValidator.isValidCounter(counterValue) ||
-        !serialNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let initialWh = detail?.customFieldsMeta.warehouseField.flatMap {
+            detail?.customFieldsMeta.initialFieldValues[$0.id]
+        } ?? ""
+        let whChanged = warehouseManualOverride ||
+            (warehouseAutoSelected && selectedWarehouseOption != nil && initialWh.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        return !pendingPhotos.isEmpty ||
+            !commentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            markAsRepaired ||
+            noAccess ||
+            partsEdited ||
+            whChanged ||
+            TaskSaveValidator.isValidCounter(counterValue) ||
+            !serialNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func isSkipTestListAndCounter(_ d: TicketDetail?) -> Bool {
@@ -221,6 +240,9 @@ struct TaskDetailView: View {
         } message: { target in
             Text("Заявка будет переведена в статус «\(target.name)», после чего станет доступен статус «Починил».")
         }
+        .sheet(isPresented: $showWarehousePicker) {
+            warehousePickerSheet
+        }
     }
 
     private var topBar: some View {
@@ -293,6 +315,8 @@ struct TaskDetailView: View {
 
                 ticketInfoCard(d)
                 quickRepairedStatusCard(d)
+                warehouseSelectorCard(d)
+                partsItemsCard()
                 attachmentsCard(d)
 
                 if !d.history.isEmpty {
@@ -471,6 +495,304 @@ struct TaskDetailView: View {
             }
         }
         .intraCard()
+    }
+
+    private func warehouseSelectorCard(_ d: TicketDetail) -> some View {
+        let meta = d.customFieldsMeta
+        let wf = meta.warehouseField
+        let badgeText: String = {
+            if let sel = selectedWarehouseOption {
+                return warehouseAutoSelected && !warehouseManualOverride ? "Автоподбор" : sel.name
+            }
+            return "Не выбран"
+        }()
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                isWarehouseExpanded.toggle()
+            } label: {
+                HStack {
+                    Image(systemName: "shippingbox").foregroundColor(IntraColors.brandPrimary)
+                    Text("Склад (Инженер ОТС)").font(.headline).foregroundColor(IntraColors.textPrimary)
+                    Spacer()
+                    IntraPill(
+                        text: badgeText.count > 22 ? String(badgeText.prefix(20)) + "..." : badgeText,
+                        fg: selectedWarehouseOption != nil ? IntraColors.emeraldDeep : IntraColors.textSecondary,
+                        bg: selectedWarehouseOption != nil ? IntraColors.emeraldTint : IntraColors.backgroundIce
+                    )
+                    Image(systemName: isWarehouseExpanded ? "chevron.up" : "chevron.down")
+                        .foregroundColor(IntraColors.textSecondary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isWarehouseExpanded {
+                Button {
+                    applyWarehouseFilterChange(!otherWarehouse, meta: meta)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: otherWarehouse ? "checkmark.square.fill" : "square")
+                            .font(.title3)
+                            .foregroundColor(otherWarehouse ? IntraColors.brandPrimary : IntraColors.textSecondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Другой склад")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(IntraColors.textPrimary)
+                            Text("Разблокировать выбор из всех складов в Интре")
+                                .font(.caption2)
+                                .foregroundColor(IntraColors.textSecondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(IntraColors.surfaceMuted)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
+                }
+                .buttonStyle(.plain)
+
+                if wf != nil && !warehouseSelectionState.visibleOptions.isEmpty {
+                    Button {
+                        warehouseSearch = ""
+                        showWarehousePicker = true
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Выбранный склад")
+                                    .font(.caption2)
+                                    .foregroundColor(IntraColors.textTertiary)
+                                Text(selectedWarehouseOption?.name ?? "Выберите склад из списка...")
+                                    .font(.subheadline)
+                                    .foregroundColor(selectedWarehouseOption != nil ? IntraColors.textPrimary : IntraColors.textSecondary)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption)
+                                .foregroundColor(IntraColors.textSecondary)
+                        }
+                        .padding(12)
+                        .background(IntraColors.surfaceMuted)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
+                    }
+                    .buttonStyle(.plain)
+
+                    let hint: String = {
+                        if otherWarehouse {
+                            return "Показаны все доступные склады в Интре (\(warehouseSelectionState.visibleOptions.count))."
+                        }
+                        if warehouseAutoSelected && !warehouseManualOverride {
+                            return "Склад определён автоматически по ФИО инженера."
+                        }
+                        if warehouseSelectionState.usingGeneralFallback {
+                            return "Именной склад не найден - показаны общие склады без привязки к ФИО."
+                        }
+                        if warehouseSelectionState.visibleOptions.count > 1 {
+                            return "Найдено несколько складов по вашему ФИО - выберите нужный из списка."
+                        }
+                        return "Доступно складов: \(warehouseSelectionState.visibleOptions.count)."
+                    }()
+                    Text(hint)
+                        .font(.caption2)
+                        .foregroundColor(IntraColors.textSecondary)
+                } else {
+                    Text(wf == nil
+                        ? "Поле «Инженер ОТС» не передано сервером для этого типа заявки."
+                        : "Список складов для поля «Инженер ОТС» пуст.")
+                        .font(.caption2)
+                        .foregroundColor(IntraColors.textSecondary)
+                }
+            }
+        }
+        .intraCard()
+    }
+
+    private func partsItemsCard() -> some View {
+        let filledCount = partItems.filter { !$0.isBlankRow }.count
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                isPartsExpanded.toggle()
+            } label: {
+                HStack {
+                    Image(systemName: "wrench.and.screwdriver").foregroundColor(IntraColors.brandPrimary)
+                    Text("Товары заявки").font(.headline).foregroundColor(IntraColors.textPrimary)
+                    Spacer()
+                    IntraPill(
+                        text: filledCount > 0 ? "\(filledCount) шт." : "1 стр.",
+                        fg: filledCount > 0 ? IntraColors.brandPrimary : IntraColors.textSecondary,
+                        bg: filledCount > 0 ? IntraColors.skyTint : IntraColors.backgroundIce
+                    )
+                    Image(systemName: isPartsExpanded ? "chevron.up" : "chevron.down")
+                        .foregroundColor(IntraColors.textSecondary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isPartsExpanded {
+                VStack(spacing: 10) {
+                    ForEach(Array(partItems.enumerated()), id: \.element.id) { idx, _ in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Строка \(idx + 1)")
+                                    .font(.caption.bold())
+                                    .foregroundColor(IntraColors.textSecondary)
+                                Spacer()
+                                Button {
+                                    partsEdited = true
+                                    if partItems.count > 1 {
+                                        partItems.remove(at: idx)
+                                    } else {
+                                        partItems[0] = TicketPartItemRow()
+                                    }
+                                } label: {
+                                    Text("Удалить")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(IntraColors.errorRed)
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Парт-номер (артикул)")
+                                    .font(.caption2)
+                                    .foregroundColor(IntraColors.textSecondary)
+                                TextField("Например: TK-1170 / 106R02773", text: Binding(
+                                    get: { partItems.indices.contains(idx) ? partItems[idx].partNumber : "" },
+                                    set: { val in
+                                        guard partItems.indices.contains(idx) else { return }
+                                        partItems[idx].partNumber = val
+                                        partsEdited = true
+                                    }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                            }
+
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("УТ")
+                                        .font(.caption2)
+                                        .foregroundColor(IntraColors.textSecondary)
+                                    TextField("УТ", text: Binding(
+                                        get: { partItems.indices.contains(idx) ? partItems[idx].ut : "" },
+                                        set: { val in
+                                            guard partItems.indices.contains(idx) else { return }
+                                            partItems[idx].ut = val
+                                            partsEdited = true
+                                        }
+                                    ))
+                                    .textFieldStyle(.roundedBorder)
+                                }
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Количество")
+                                        .font(.caption2)
+                                        .foregroundColor(IntraColors.textSecondary)
+                                    TextField("1", text: Binding(
+                                        get: { partItems.indices.contains(idx) ? partItems[idx].quantity : "" },
+                                        set: { val in
+                                            guard partItems.indices.contains(idx) else { return }
+                                            partItems[idx].quantity = val
+                                            partsEdited = true
+                                        }
+                                    ))
+                                    .keyboardType(.numbersAndPunctuation)
+                                    .textFieldStyle(.roundedBorder)
+                                }
+                                .frame(width: 110)
+                            }
+                        }
+                        .padding(10)
+                        .background(IntraColors.surfaceMuted)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
+                    }
+
+                    Button {
+                        partItems.append(TicketPartItemRow())
+                        partsEdited = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "plus.circle.fill")
+                            Text("Добавить строку")
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Text("Чтобы записать товары и склад, нажмите «Сохранить» внизу карточки заявки.")
+                        .font(.caption2)
+                        .foregroundColor(IntraColors.textSecondary)
+                }
+            }
+        }
+        .intraCard()
+    }
+
+    private var warehousePickerSheet: some View {
+        let q = warehouseSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = warehouseSelectionState.visibleOptions.filter {
+            q.isEmpty || $0.name.lowercased().contains(q)
+        }
+        return NavigationStack {
+            VStack(spacing: 0) {
+                HStack {
+                    Image(systemName: "magnifyingglass").foregroundColor(IntraColors.textTertiary)
+                    TextField("Поиск склада...", text: $warehouseSearch)
+                        .textInputAutocapitalization(.never)
+                }
+                .padding(10)
+                .background(IntraColors.surfaceMuted)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .padding(12)
+
+                List {
+                    Button {
+                        selectedWarehouseOption = nil
+                        warehouseManualOverride = true
+                        warehouseAutoSelected = false
+                        showWarehousePicker = false
+                    } label: {
+                        HStack {
+                            Text("Не выбрано")
+                                .foregroundColor(IntraColors.textSecondary)
+                            Spacer()
+                            if selectedWarehouseOption == nil {
+                                Image(systemName: "checkmark").foregroundColor(IntraColors.brandPrimary)
+                            }
+                        }
+                    }
+
+                    ForEach(filtered) { opt in
+                        Button {
+                            selectedWarehouseOption = opt
+                            warehouseManualOverride = true
+                            warehouseAutoSelected = false
+                            showWarehousePicker = false
+                        } label: {
+                            HStack {
+                                Text(opt.name)
+                                    .foregroundColor(IntraColors.textPrimary)
+                                    .multilineTextAlignment(.leading)
+                                Spacer()
+                                if selectedWarehouseOption?.id == opt.id {
+                                    Image(systemName: "checkmark").foregroundColor(IntraColors.brandPrimary)
+                                }
+                            }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+            }
+            .navigationTitle("Выбор склада (Инженер ОТС)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { showWarehousePicker = false }
+                }
+            }
+        }
     }
 
     private func attachmentsCard(_ d: TicketDetail) -> some View {
@@ -902,6 +1224,7 @@ struct TaskDetailView: View {
         do {
             let loaded = try await fastTask
             detail = loaded
+            applyLoadedCustomFields(loaded)
             if let queued = repository.outboxEntries.first(where: { $0.taskId == taskId }),
                pendingPhotos.isEmpty {
                 commentText = queued.userComment
@@ -1025,15 +1348,38 @@ struct TaskDetailView: View {
                     }
                     return
                 }
+                let initialWh = d.customFieldsMeta.warehouseField.flatMap {
+                    d.customFieldsMeta.initialFieldValues[$0.id]
+                } ?? ""
+                let includeWarehouse = selectedWarehouseOption != nil && (
+                    warehouseManualOverride ||
+                    warehouseAutoSelected ||
+                    initialWh.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+                let cfPayload = IntraCustomFieldsLogic.buildCustomFieldsUpdatePayload(
+                    meta: d.customFieldsMeta,
+                    partRows: partItems,
+                    warehouseOption: selectedWarehouseOption,
+                    includeWarehouse: includeWarehouse
+                )
+                let baseComment = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let extraFallback = cfPayload.fallbackCommentLines.joined(separator: "\n\n")
+                let effectiveComment: String = {
+                    if extraFallback.isEmpty { return commentText }
+                    if baseComment.isEmpty { return extraFallback }
+                    return "\(baseComment)\n\n\(extraFallback)"
+                }()
                 let res = try await repository.saveTicketChanges(
                     detail: d,
                     newStatusId: targetId,
-                    userComment: commentText,
+                    userComment: effectiveComment,
                     counterValue: counterValue,
                     serialNumber: serialNumber,
                     pendingPhotos: pendingPhotos,
                     geoSnapshot: geoSnapshot,
-                    noAccess: noAccess
+                    noAccess: noAccess,
+                    customFields: cfPayload.fieldValues,
+                    customFieldFallbackNames: cfPayload.comboNameFallbacks
                 )
                 await MainActor.run {
                     isSaving = false
@@ -1046,6 +1392,66 @@ struct TaskDetailView: View {
                     actionError = error.localizedDescription
                 }
             }
+        }
+    }
+
+    private func applyLoadedCustomFields(_ loaded: TicketDetail) {
+        let meta = loaded.customFieldsMeta
+        if !partsEdited {
+            let rows = IntraCustomFieldsLogic.parsePartRowsFromFields(meta: meta)
+            partItems = rows.isEmpty ? [TicketPartItemRow()] : rows
+        }
+        let wf = meta.warehouseField
+        let currentRaw = wf.flatMap { meta.initialFieldValues[$0.id] }
+        let ws = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField: wf,
+            currentRawValue: currentRaw,
+            engineerDisplayName: repository.currentSession?.displayName,
+            otherWarehouse: otherWarehouse,
+            previousSelection: selectedWarehouseOption,
+            manualOverride: warehouseManualOverride
+        )
+        warehouseSelectionState = ws
+        if ws.shouldEnableOtherWarehouse && !otherWarehouse {
+            otherWarehouse = true
+            let unlocked = IntraCustomFieldsLogic.resolveWarehouseSelection(
+                warehouseField: wf,
+                currentRawValue: currentRaw,
+                engineerDisplayName: repository.currentSession?.displayName,
+                otherWarehouse: true,
+                previousSelection: selectedWarehouseOption,
+                manualOverride: warehouseManualOverride
+            )
+            warehouseSelectionState = unlocked
+        }
+        if !warehouseManualOverride {
+            selectedWarehouseOption = warehouseSelectionState.selectedOption
+            warehouseAutoSelected = warehouseSelectionState.autoSelected
+        }
+    }
+
+    private func applyWarehouseFilterChange(_ newOther: Bool, meta: TicketCustomFieldsMeta) {
+        otherWarehouse = newOther
+        let wf = meta.warehouseField
+        let currentRaw = wf.flatMap { meta.initialFieldValues[$0.id] }
+        let ws = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField: wf,
+            currentRawValue: currentRaw,
+            engineerDisplayName: repository.currentSession?.displayName,
+            otherWarehouse: newOther,
+            previousSelection: selectedWarehouseOption,
+            manualOverride: warehouseManualOverride
+        )
+        warehouseSelectionState = ws
+        if !newOther,
+           let cur = selectedWarehouseOption,
+           !ws.visibleOptions.contains(where: { $0.id == cur.id }) {
+            selectedWarehouseOption = ws.selectedOption
+            warehouseAutoSelected = ws.autoSelected
+            warehouseManualOverride = false
+        } else if !warehouseManualOverride {
+            selectedWarehouseOption = ws.selectedOption
+            warehouseAutoSelected = ws.autoSelected
         }
     }
 

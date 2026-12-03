@@ -3,7 +3,7 @@ import Foundation
 enum IntraConfig {
     static let fixedBaseURL = "https://intra.lantaservice.com"
     static let serverDisplayHost = "intra.lantaservice.com"
-    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.5.0"
+    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.6.0"
     static let allowedListStatusNames: Set<String> = [
         "доведена до сп",
         "направлен си",
@@ -114,6 +114,8 @@ struct TaskSummaryDto: Codable {
     let PriorityName: String?
     let ServiceId: Int?
     let ServiceName: String?
+    let TypeId: Int?
+    let TaskTypeId: Int?
     let Categories: String?
     let TypeName: String?
     let Created: String?
@@ -458,6 +460,130 @@ struct AvailableStatusTransition: Identifiable, Equatable, Hashable {
     let name: String
 }
 
+struct TaskTypeComboBoxOption: Codable, Equatable, Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let parentId: Int?
+    let path: String
+
+    init(id: Int, name: String, parentId: Int? = nil, path: String = "") {
+        self.id = id
+        self.name = name
+        self.parentId = parentId
+        self.path = path
+    }
+}
+
+struct TaskTypeFieldDef: Codable, Equatable, Identifiable {
+    let id: Int
+    let name: String
+    let fieldTypeId: Int
+    let isRequired: Bool
+    let defaultValue: String
+    let rights: Int
+    let options: [TaskTypeComboBoxOption]
+
+    init(
+        id: Int,
+        name: String,
+        fieldTypeId: Int = 1,
+        isRequired: Bool = false,
+        defaultValue: String = "",
+        rights: Int = 0,
+        options: [TaskTypeComboBoxOption] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.fieldTypeId = fieldTypeId
+        self.isRequired = isRequired
+        self.defaultValue = defaultValue
+        self.rights = rights
+        self.options = options
+    }
+}
+
+struct TicketPartItemRow: Codable, Equatable, Identifiable {
+    var id: String
+    var partNumber: String
+    var ut: String
+    var quantity: String
+
+    init(id: String = UUID().uuidString, partNumber: String = "", ut: String = "", quantity: String = "") {
+        self.id = id
+        self.partNumber = partNumber
+        self.ut = ut
+        self.quantity = quantity
+    }
+
+    var isBlankRow: Bool {
+        partNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        ut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        quantity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+struct TicketCustomFieldsMeta: Equatable {
+    let typeId: Int?
+    let serviceId: Int?
+    let typeName: String
+    let partNumberField: TaskTypeFieldDef?
+    let utField: TaskTypeFieldDef?
+    let quantityField: TaskTypeFieldDef?
+    let combinedItemsField: TaskTypeFieldDef?
+    let warehouseField: TaskTypeFieldDef?
+    let initialFieldValues: [Int: String]
+
+    init(
+        typeId: Int? = nil,
+        serviceId: Int? = nil,
+        typeName: String = "",
+        partNumberField: TaskTypeFieldDef? = nil,
+        utField: TaskTypeFieldDef? = nil,
+        quantityField: TaskTypeFieldDef? = nil,
+        combinedItemsField: TaskTypeFieldDef? = nil,
+        warehouseField: TaskTypeFieldDef? = nil,
+        initialFieldValues: [Int: String] = [:]
+    ) {
+        self.typeId = typeId
+        self.serviceId = serviceId
+        self.typeName = typeName
+        self.partNumberField = partNumberField
+        self.utField = utField
+        self.quantityField = quantityField
+        self.combinedItemsField = combinedItemsField
+        self.warehouseField = warehouseField
+        self.initialFieldValues = initialFieldValues
+    }
+}
+
+struct WarehouseSelectionState: Equatable {
+    let visibleOptions: [TaskTypeComboBoxOption]
+    let selectedOption: TaskTypeComboBoxOption?
+    let autoSelected: Bool
+    let usingGeneralFallback: Bool
+    let shouldEnableOtherWarehouse: Bool
+
+    init(
+        visibleOptions: [TaskTypeComboBoxOption] = [],
+        selectedOption: TaskTypeComboBoxOption? = nil,
+        autoSelected: Bool = false,
+        usingGeneralFallback: Bool = false,
+        shouldEnableOtherWarehouse: Bool = false
+    ) {
+        self.visibleOptions = visibleOptions
+        self.selectedOption = selectedOption
+        self.autoSelected = autoSelected
+        self.usingGeneralFallback = usingGeneralFallback
+        self.shouldEnableOtherWarehouse = shouldEnableOtherWarehouse
+    }
+}
+
+struct CustomFieldsPayloadResult: Equatable {
+    let fieldValues: [String: String]
+    let comboNameFallbacks: [String: String]
+    let fallbackCommentLines: [String]
+}
+
 struct TicketDetail: Identifiable, Equatable {
     let id: Int
     let name: String
@@ -469,6 +595,9 @@ struct TicketDetail: Identifiable, Equatable {
     let categories: String
     let typeName: String
     let isCartridgeCategory: Bool
+    let typeId: Int?
+    let serviceId: Int?
+    let customFieldsMeta: TicketCustomFieldsMeta
     let creatorName: String
     let creatorPhone: String?
     let executors: String
@@ -589,6 +718,8 @@ struct PendingOutboxEntry: Codable, Identifiable, Equatable {
     var lastError: String?
     let photos: [PendingOutboxPhotoRef]
     let noAccess: Bool
+    let customFields: [String: String]
+    let customFieldFallbackNames: [String: String]
 
     init(
         taskId: Int,
@@ -607,7 +738,9 @@ struct PendingOutboxEntry: Codable, Identifiable, Equatable {
         attemptCount: Int,
         lastError: String?,
         photos: [PendingOutboxPhotoRef],
-        noAccess: Bool = false
+        noAccess: Bool = false,
+        customFields: [String: String] = [:],
+        customFieldFallbackNames: [String: String] = [:]
     ) {
         self.taskId = taskId
         self.userId = userId
@@ -626,6 +759,8 @@ struct PendingOutboxEntry: Codable, Identifiable, Equatable {
         self.lastError = lastError
         self.photos = photos
         self.noAccess = noAccess
+        self.customFields = customFields
+        self.customFieldFallbackNames = customFieldFallbackNames
     }
 
     init(from decoder: Decoder) throws {
@@ -647,6 +782,8 @@ struct PendingOutboxEntry: Codable, Identifiable, Equatable {
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         photos = try c.decode([PendingOutboxPhotoRef].self, forKey: .photos)
         noAccess = try c.decodeIfPresent(Bool.self, forKey: .noAccess) ?? false
+        customFields = try c.decodeIfPresent([String: String].self, forKey: .customFields) ?? [:]
+        customFieldFallbackNames = try c.decodeIfPresent([String: String].self, forKey: .customFieldFallbackNames) ?? [:]
     }
 }
 

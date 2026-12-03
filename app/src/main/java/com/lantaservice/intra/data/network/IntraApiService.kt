@@ -4,8 +4,8 @@ import com.lantaservice.intra.data.model.CurrentUserDto
 import com.lantaservice.intra.data.model.TaskLifetimeResponseDto
 import com.lantaservice.intra.data.model.TaskListResponseDto
 import com.lantaservice.intra.data.model.TaskStatusDto
-import com.lantaservice.intra.data.model.UpdateTaskRequestDto
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import okhttp3.MultipartBody
 import okhttp3.ResponseBody
 import retrofit2.Response
@@ -41,6 +41,7 @@ interface IntraApiService {
         @Query("ObserverIds") observerIds: String? = null,
         @Query("StatusIds") statusIds: String? = null,
         @Query("archive") archive: Boolean? = null,
+        @Query("ChangedMoreThan") changedMoreThan: String? = null,
         @Query("include") include: String = "status,priority,service",
         @Query("sort") sort: String = "Changed desc",
         @Query("pagesize") pageSize: Int = 200,
@@ -50,7 +51,13 @@ interface IntraApiService {
     @GET("api/task/{taskId}")
     suspend fun getTaskDetail(
         @Path("taskId") taskId: Int,
-        @Query("include") include: String = "status,priority,service,usertaskrights"
+        @Query("include") include: String = "status,priority,service,usertaskrights,tasktype"
+    ): Response<JsonElement>
+
+    @GET("api/tasktype/{taskTypeId}")
+    suspend fun getTaskType(
+        @Path("taskTypeId") taskTypeId: Int,
+        @Query("serviceid") serviceId: Int
     ): Response<JsonElement>
 
     @GET("api/tasklifetime")
@@ -71,7 +78,7 @@ interface IntraApiService {
     @PUT("api/task/{taskId}")
     suspend fun updateTask(
         @Path("taskId") taskId: Int,
-        @Body body: UpdateTaskRequestDto
+        @Body body: JsonObject
     ): Response<ResponseBody>
 
     @GET("api/taskfile/{fileId}")

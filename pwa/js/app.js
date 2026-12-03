@@ -9,12 +9,16 @@ import {
   DeadlineUrgencyDetector,
   PhotoDocumentTypeLock,
   TaskSaveValidator,
+  WarehouseSelectorLogic,
+  buildCustomFieldsUpdatePayload,
   compareSerialWithTicket,
   extractExpectedSerialFromTicket,
   formatLocalDateTime,
   groupThousands,
   isDirectRepairedEligibleStatus,
+  parsePartRowsFromFields,
   priorityDotClass,
+  resolveTabForFilter,
   statusPillVariant
 } from './formatters.js';
 import { extractSerialFromLines, normalizePrinterSerial } from './ocrParsers.js';
@@ -134,6 +138,15 @@ const state = {
   isHistoryExpanded: false,
   historyShowAll: false,
   isGeoExpanded: false,
+  partItems: [{ partNumber: '', ut: '', quantity: '' }],
+  isPartsExpanded: false,
+  partsEdited: false,
+  isWarehouseExpanded: true,
+  otherWarehouse: false,
+  selectedWarehouseOption: null,
+  warehouseSelectionState: null,
+  warehouseAutoSelected: false,
+  warehouseManualOverride: false,
   isSaving: false,
   savingStage: '',
   saveActionMessage: null,
@@ -411,6 +424,11 @@ async function loadTickets(isRefresh = false) {
     state.lastUpdatedTime = formatLocalDateTime();
     state.listError = null;
     state.listVpnHint = false;
+    if (activeFilter === 'OBSERVER') {
+      const doneCount = items.filter((t) => Boolean(t.hasHadRepairedStatus || t.isClosed)).length;
+      const openCount = items.length - doneCount;
+      state.selectedTab = resolveTabForFilter('OBSERVER', state.selectedTab, openCount, doneCount);
+    }
     if (activeFilter === 'ALL') {
       processWebNotificationsForTickets(repo.session.userId, items).catch(() => {});
       repo.resolveRepairedHistoryForTickets(items).then((enriched) => {
@@ -439,6 +457,7 @@ async function loadTickets(isRefresh = false) {
 function selectFilter(filterKey) {
   if (state.selectedFilter === filterKey) return;
   state.selectedFilter = filterKey;
+  state.selectedTab = resolveTabForFilter(filterKey, state.selectedTab);
   const cached = filterCache.get(filterKey);
   state.tickets = cached || (filterKey === 'ALL' ? repo.getCachedTickets() : []);
   state.listError = null;
@@ -488,6 +507,15 @@ async function openTicketDetail(taskId) {
   state.isHistoryExpanded = false;
   state.historyShowAll = false;
   state.isGeoExpanded = false;
+  state.partItems = [{ partNumber: '', ut: '', quantity: '' }];
+  state.isPartsExpanded = false;
+  state.partsEdited = false;
+  state.isWarehouseExpanded = true;
+  state.otherWarehouse = false;
+  state.selectedWarehouseOption = null;
+  state.warehouseSelectionState = null;
+  state.warehouseAutoSelected = false;
+  state.warehouseManualOverride = false;
   state.savingStage = '';
   state.saveActionMessage = null;
 
@@ -536,6 +564,7 @@ async function reloadDetailPreservingEdits() {
     };
     if (!state.detail.canSetRepaired) state.markAsRepaired = false;
     hydrateServerImageThumbs(state.detail.attachments);
+    syncCustomFieldsStateFromDetail(state.detail);
     if (state.serialNumber) {
       updateSerialWithTicketCheck(state.serialNumber, state.serialSourceLabel);
     }
@@ -923,6 +952,32 @@ async function openAttachmentPreview(att) {
   }
 }
 
+function syncCustomFieldsStateFromDetail(detail) {
+  const meta = detail?.customFieldsMeta;
+  if (!meta) return;
+  if (!state.partsEdited) {
+    const parsed = parsePartRowsFromFields(meta);
+    state.partItems = parsed;
+    if (parsed.some((r) => r.partNumber || r.ut || r.quantity)) {
+      state.isPartsExpanded = true;
+    }
+  }
+  const wField = meta.warehouseField;
+  const rawSaved = wField ? (meta.initialFieldValues?.[wField.id] || '') : '';
+  const wState = WarehouseSelectorLogic.resolveSelection({
+    warehouseField: wField,
+    currentRawValue: rawSaved,
+    engineerDisplayName: repo.session?.displayName || '',
+    otherWarehouse: state.otherWarehouse,
+    previousSelection: state.selectedWarehouseOption,
+    manualOverride: state.warehouseManualOverride
+  });
+  state.otherWarehouse = state.otherWarehouse || wState.shouldEnableOtherWarehouse;
+  state.warehouseSelectionState = wState;
+  state.selectedWarehouseOption = wState.selectedOption;
+  state.warehouseAutoSelected = wState.autoSelected;
+}
+
 function isSkipTestAndCounter() {
   return Boolean(state.detail?.isCartridgeCategory || state.noAccess);
 }
@@ -963,16 +1018,29 @@ async function handleSaveTicket() {
     if (state.markAsRepaired && newStatusId == null) {
       throw new Error('В системе не найден статус «Починил»');
     }
+    const cfPayload = buildCustomFieldsUpdatePayload({
+      meta: detail.customFieldsMeta,
+      partRows: state.partItems,
+      warehouseOption: state.selectedWarehouseOption,
+      includeWarehouse: Boolean(state.selectedWarehouseOption)
+    });
+    const combinedUserComment = [
+      state.commentText.trim(),
+      ...cfPayload.fallbackCommentLines
+    ].filter(Boolean).join('\n\n');
+
     const result = await repo.saveTicketChanges({
       detail,
       newStatusId,
-      userComment: state.commentText,
+      userComment: combinedUserComment,
       counterValue: state.counterValue,
       serialNumber: state.serialNumber,
       serialMatchNote: state.serialMatchNote,
       pendingPhotos: state.pendingPhotos,
       geoSnapshot: state.geoSnapshot,
-      noAccess: state.noAccess
+      noAccess: state.noAccess,
+      customFields: cfPayload.fieldValues,
+      customFieldFallbackNames: cfPayload.comboNameFallbacks
     });
 
     await refreshOutboxState();
@@ -1004,14 +1072,34 @@ async function handleSaveTicket() {
 }
 
 function computeHasChanges() {
+  const hasPartRows = state.partItems.some(
+    (r) => String(r?.partNumber || '').trim() || String(r?.ut || '').trim() || String(r?.quantity || '').trim()
+  );
   return Boolean(
     state.pendingPhotos.length > 0 ||
     state.commentText.trim() ||
     state.markAsRepaired ||
     TaskSaveValidator.isValidCounter(state.counterValue) ||
     state.serialNumber.trim() ||
-    state.noAccess
+    state.noAccess ||
+    state.partsEdited ||
+    hasPartRows ||
+    state.warehouseManualOverride ||
+    state.selectedWarehouseOption != null
   );
+}
+
+function updateSaveBtnReadiness() {
+  const saveBtn = document.getElementById('save-ticket-btn');
+  if (!saveBtn || !state.detail) return;
+  const ready = TaskSaveValidator.evaluate({
+    pendingPhotos: state.pendingPhotos,
+    existingAttachments: state.detail.attachments,
+    counterValue: state.counterValue,
+    hasChanges: computeHasChanges(),
+    skipTestListAndCounter: isSkipTestAndCounter()
+  }).isReadyToSave;
+  saveBtn.disabled = !ready || state.isSaving;
 }
 
 // ---------- Renderers ----------
@@ -1149,25 +1237,20 @@ function getFilteredTickets() {
       t.descriptionPreview.toLowerCase().includes(q)
     );
     if (matches) {
-      if (t.hasHadRepairedStatus) hadRep.push(t);
+      if (t.hasHadRepairedStatus || t.isClosed) hadRep.push(t);
       else withoutRep.push(t);
     }
   }
-  const matchingAll = base.filter((t) => !q || (
-    String(t.id).includes(q) ||
-    t.name.toLowerCase().includes(q) ||
-    t.serviceName.toLowerCase().includes(q) ||
-    (t.categories || '').toLowerCase().includes(q) ||
-    t.creatorName.toLowerCase().includes(q) ||
-    t.statusName.toLowerCase().includes(q) ||
-    t.descriptionPreview.toLowerCase().includes(q)
-  ));
+  totalWithout = 0;
+  totalHad = 0;
+  for (const t of base) {
+    if (t.hasHadRepairedStatus || t.isClosed) totalHad += 1;
+    else totalWithout += 1;
+  }
   return {
     totalWithout,
     totalHad,
-    visible: state.selectedFilter !== 'ALL'
-      ? matchingAll
-      : (state.selectedTab === 'HAD_REPAIRED' ? hadRep : withoutRep)
+    visible: state.selectedTab === 'HAD_REPAIRED' ? hadRep : withoutRep
   };
 }
 
@@ -1218,16 +1301,14 @@ function renderList() {
           ` : ''}
         </div>
 
-        ${state.selectedFilter === 'ALL' ? `
-          <div class="tabs-grid">
-            <button type="button" class="tab-btn ${state.selectedTab === 'WITHOUT_REPAIRED' ? 'active-blue' : ''}" data-tab="WITHOUT_REPAIRED">
-              В работе <span class="tab-count">${totalWithout}</span>
-            </button>
-            <button type="button" class="tab-btn ${state.selectedTab === 'HAD_REPAIRED' ? 'active-emerald' : ''}" data-tab="HAD_REPAIRED">
-              Выполнено <span class="tab-count">${totalHad}</span>
-            </button>
-          </div>
-        ` : ''}
+        <div class="tabs-grid">
+          <button type="button" class="tab-btn ${state.selectedTab === 'WITHOUT_REPAIRED' ? 'active-blue' : ''}" data-tab="WITHOUT_REPAIRED">
+            В работе <span class="tab-count">${totalWithout}</span>
+          </button>
+          <button type="button" class="tab-btn ${state.selectedTab === 'HAD_REPAIRED' ? 'active-emerald' : ''}" data-tab="HAD_REPAIRED">
+            Выполнено <span class="tab-count">${totalHad}</span>
+          </button>
+        </div>
 
         <div class="filter-chips-row" role="tablist" aria-label="Фильтры заявок">
           ${TICKET_FILTERS.map((f) => {
@@ -1678,6 +1759,104 @@ function renderDetailBody(d, queued) {
             ` : ''}
           </div>
         ` : ''}
+      </section>
+
+      <!-- 2b. Warehouse & Parts Custom Fields -->
+      ${d.customFieldsMeta?.warehouseField ? (() => {
+        const wField = d.customFieldsMeta.warehouseField;
+        const wState = state.warehouseSelectionState || WarehouseSelectorLogic.resolveSelection({
+          warehouseField: wField,
+          currentRawValue: d.customFieldsMeta.initialFieldValues?.[wField.id] || '',
+          engineerDisplayName: repo.session?.displayName || '',
+          otherWarehouse: state.otherWarehouse,
+          previousSelection: state.selectedWarehouseOption,
+          manualOverride: state.warehouseManualOverride
+        });
+        const sel = state.selectedWarehouseOption;
+        const hint = state.otherWarehouse
+          ? `Показаны все склады в Интре (${wState.visibleOptions.length})`
+          : (state.warehouseAutoSelected
+            ? 'Подобран автоматически для инженера'
+            : (wState.usingGeneralFallback
+              ? `Общие склады без привязки к ФИО (${wState.visibleOptions.length})`
+              : `Доступно складов: ${wState.visibleOptions.length}`));
+        return `
+          <section class="card">
+            <button type="button" class="collapse-header" id="toggle-warehouse-btn">
+              <span class="card-title-row">
+                <span class="section-ico">${svgIcon('swapHoriz', 20)}</span>
+                <span class="card-title">Склад (${esc(wField.name || 'Инженер ОТС')})</span>
+              </span>
+              <span style="display:inline-flex;align-items:center;gap:6px;">
+                <span class="pill ${sel ? 'pill-emerald' : 'pill-neutral'}" style="border-radius:8px;padding:2px 8px;font-size:11px;">
+                  ${sel ? (state.warehouseAutoSelected ? 'Авто' : 'Выбран') : 'Не выбран'}
+                </span>
+                <span class="collapse-chevron">${svgIcon(state.isWarehouseExpanded ? 'chevronUp' : 'chevronDown', 22)}</span>
+              </span>
+            </button>
+            ${state.isWarehouseExpanded ? `
+              <div class="card-collapse-body">
+                <button type="button" class="warehouse-trigger ${sel ? 'selected' : ''}" id="open-warehouse-picker-btn" ${state.isSaving ? 'disabled' : ''}>
+                  <div style="flex:1;min-width:0;text-align:left;">
+                    <div class="warehouse-trigger-title ${sel ? 'has-val' : ''}">${esc(sel ? sel.name : 'Выберите склад из списка...')}</div>
+                    <div class="warehouse-trigger-sub">${esc(hint)}</div>
+                  </div>
+                  <span style="color:var(--text-secondary);">${svgIcon('chevronDown', 20)}</span>
+                </button>
+                <label class="no-access-row ${state.otherWarehouse ? 'checked' : ''}" for="other-warehouse-checkbox">
+                  <input type="checkbox" id="other-warehouse-checkbox" ${state.otherWarehouse ? 'checked' : ''} ${state.isSaving ? 'disabled' : ''}>
+                  <div style="flex:1;min-width:0;">
+                    <div style="font-size:13.5px;font-weight:700;color:var(--text-primary);">Другой склад</div>
+                    <div style="font-size:11.5px;color:var(--text-secondary);">Разблокировать выбор из всех складов IntraService</div>
+                  </div>
+                </label>
+              </div>
+            ` : ''}
+          </section>
+        `;
+      })() : ''}
+
+      <section class="card">
+        ${(() => {
+          const filledRows = state.partItems.filter((r) => r.partNumber?.trim() || r.ut?.trim() || r.quantity?.trim()).length;
+          return `
+            <button type="button" class="collapse-header" id="toggle-parts-btn">
+              <span class="card-title-row">
+                <span class="section-ico">${svgIcon('description', 20)}</span>
+                <span class="card-title">Товары заявки</span>
+              </span>
+              <span style="display:inline-flex;align-items:center;gap:6px;">
+                <span class="pill ${filledRows > 0 ? 'pill-emerald' : 'pill-neutral'}" style="border-radius:8px;padding:2px 8px;font-size:11px;">
+                  ${filledRows > 0 ? `Строк: ${filledRows}` : 'Добавить'}
+                </span>
+                <span class="collapse-chevron">${svgIcon(state.isPartsExpanded ? 'chevronUp' : 'chevronDown', 22)}</span>
+              </span>
+            </button>
+            ${state.isPartsExpanded ? `
+              <div class="card-collapse-body">
+                ${state.partItems.map((row, idx) => `
+                  <div class="parts-row-card" data-part-idx="${idx}">
+                    <div class="parts-row-head">
+                      <span>Позиция ${idx + 1}</span>
+                      <button type="button" class="parts-del-btn" data-remove-part="${idx}" ${state.isSaving ? 'disabled' : ''}>Удалить</button>
+                    </div>
+                    <input type="text" class="parts-input" data-part-field="partNumber" data-part-idx="${idx}"
+                      placeholder="Парт-номер (артикул)" value="${esc(row.partNumber || '')}" ${state.isSaving ? 'disabled' : ''}>
+                    <div class="parts-row-grid">
+                      <input type="text" class="parts-input" data-part-field="ut" data-part-idx="${idx}"
+                        placeholder="УТ" value="${esc(row.ut || '')}" ${state.isSaving ? 'disabled' : ''}>
+                      <input type="text" inputmode="numeric" class="parts-input" data-part-field="quantity" data-part-idx="${idx}"
+                        placeholder="Количество" value="${esc(row.quantity || '')}" ${state.isSaving ? 'disabled' : ''}>
+                    </div>
+                  </div>
+                `).join('')}
+                <button type="button" class="btn btn-outline btn-full btn-sm" id="add-part-row-btn" ${state.isSaving ? 'disabled' : ''}>
+                  + Добавить строку
+                </button>
+              </div>
+            ` : ''}
+          `;
+        })()}
       </section>
 
       <!-- 3. AttachmentsCard (collapsible, expanded by default) -->
@@ -2220,6 +2399,64 @@ function renderModal() {
     return;
   }
 
+  if (m.kind === 'WAREHOUSE_PICKER') {
+    const q = String(m.search || '').trim().toLowerCase();
+    const filtered = !q ? m.options : m.options.filter((o) => o.name.toLowerCase().includes(q));
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop">
+        <div class="modal-sheet">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:17px;">${esc(m.title)}</strong>
+            <button type="button" id="close-wh-modal">${svgIcon('close', 20)}</button>
+          </div>
+          <div class="input-box">
+            <span class="input-ico">${svgIcon('search', 18)}</span>
+            <input id="wh-search-input" type="text" placeholder="Поиск склада..." value="${esc(m.search || '')}">
+          </div>
+          <div class="warehouse-picker-list">
+            ${filtered.length === 0 ? '<div style="padding:18px;text-align:center;color:var(--text-secondary);font-size:13px;">Совпадений не найдено</div>' : filtered.map((opt) => {
+              const sel = state.selectedWarehouseOption?.id === opt.id;
+              return `
+                <button type="button" class="warehouse-opt-btn ${sel ? 'selected' : ''}" data-pick-wh="${opt.id}">
+                  <span style="flex:1;text-align:left;">${esc(opt.name)}</span>
+                  ${sel ? svgIcon('checkCircle', 18) : ''}
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+    const searchEl = modalRoot.querySelector('#wh-search-input');
+    searchEl.focus();
+    searchEl.addEventListener('input', (e) => {
+      m.search = e.target.value;
+      const pos = e.target.selectionStart;
+      renderModal();
+      const restored = modalRoot.querySelector('#wh-search-input');
+      if (restored) {
+        restored.focus();
+        try { restored.setSelectionRange(pos, pos); } catch {}
+      }
+    });
+    modalRoot.querySelector('#close-wh-modal').onclick = () => { state.modal = null; renderModal(); };
+    modalRoot.querySelectorAll('[data-pick-wh]').forEach((b) => {
+      b.onclick = () => {
+        const pickedId = Number(b.dataset.pickWh);
+        const opt = m.options.find((o) => o.id === pickedId);
+        if (opt) {
+          state.selectedWarehouseOption = opt;
+          state.warehouseAutoSelected = false;
+          state.warehouseManualOverride = true;
+        }
+        state.modal = null;
+        renderModal();
+        render();
+      };
+    });
+    return;
+  }
+
   if (m.kind === 'IMAGE_PREVIEW') {
     modalRoot.innerHTML = `
       <div class="modal-backdrop" id="preview-backdrop">
@@ -2284,8 +2521,20 @@ function bindEvents() {
 
     document.querySelectorAll('[data-tab]').forEach((b) => {
       b.addEventListener('click', () => {
-        state.selectedTab = b.dataset.tab;
-        render();
+        const nextTab = b.dataset.tab;
+        const { totalHad } = getFilteredTickets();
+        const needReset = (nextTab === 'WITHOUT_REPAIRED' && state.selectedFilter === 'CLOSED') ||
+          (nextTab === 'HAD_REPAIRED' && state.selectedFilter === 'REQUIRES_DOCUMENT' && totalHad === 0);
+        state.selectedTab = nextTab;
+        if (needReset) {
+          state.selectedFilter = 'ALL';
+          state.tickets = filterCache.get('ALL') || repo.getCachedTickets();
+          state.listLoading = state.tickets.length === 0;
+          render();
+          loadTickets(false);
+        } else {
+          render();
+        }
       });
     });
 
@@ -2356,6 +2605,91 @@ function bindEvents() {
       });
     });
 
+    document.getElementById('toggle-warehouse-btn')?.addEventListener('click', () => {
+      state.isWarehouseExpanded = !state.isWarehouseExpanded;
+      render();
+    });
+
+    document.getElementById('open-warehouse-picker-btn')?.addEventListener('click', () => {
+      const wField = state.detail?.customFieldsMeta?.warehouseField;
+      if (!wField) return;
+      const wState = state.warehouseSelectionState || WarehouseSelectorLogic.resolveSelection({
+        warehouseField: wField,
+        currentRawValue: state.detail?.customFieldsMeta?.initialFieldValues?.[wField.id] || '',
+        engineerDisplayName: repo.session?.displayName || '',
+        otherWarehouse: state.otherWarehouse,
+        previousSelection: state.selectedWarehouseOption,
+        manualOverride: state.warehouseManualOverride
+      });
+      state.modal = {
+        kind: 'WAREHOUSE_PICKER',
+        title: `Склад (${wField.name || 'Инженер ОТС'})`,
+        options: wState.visibleOptions,
+        search: ''
+      };
+      renderModal();
+    });
+
+    document.getElementById('other-warehouse-checkbox')?.addEventListener('change', (e) => {
+      state.otherWarehouse = Boolean(e.target.checked);
+      const wField = state.detail?.customFieldsMeta?.warehouseField;
+      if (wField) {
+        const resolved = WarehouseSelectorLogic.resolveSelection({
+          warehouseField: wField,
+          currentRawValue: state.detail?.customFieldsMeta?.initialFieldValues?.[wField.id] || '',
+          engineerDisplayName: repo.session?.displayName || '',
+          otherWarehouse: state.otherWarehouse,
+          previousSelection: state.selectedWarehouseOption,
+          manualOverride: state.warehouseManualOverride
+        });
+        state.warehouseSelectionState = resolved;
+        state.selectedWarehouseOption = resolved.selectedOption;
+        state.warehouseAutoSelected = resolved.autoSelected;
+      }
+      render();
+    });
+
+    document.getElementById('toggle-parts-btn')?.addEventListener('click', () => {
+      state.isPartsExpanded = !state.isPartsExpanded;
+      render();
+    });
+
+    document.getElementById('add-part-row-btn')?.addEventListener('click', () => {
+      state.partItems.push({ partNumber: '', ut: '', quantity: '' });
+      state.isPartsExpanded = true;
+      state.partsEdited = true;
+      render();
+    });
+
+    document.querySelectorAll('[data-remove-part]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.removePart);
+        if (state.partItems.length <= 1) {
+          state.partItems = [{ partNumber: '', ut: '', quantity: '' }];
+        } else {
+          state.partItems.splice(idx, 1);
+        }
+        state.partsEdited = true;
+        render();
+      });
+    });
+
+    document.querySelectorAll('[data-part-field]').forEach((inp) => {
+      inp.addEventListener('input', (e) => {
+        const idx = Number(inp.dataset.partIdx);
+        const field = inp.dataset.partField;
+        if (!state.partItems[idx]) return;
+        let val = e.target.value;
+        if (field === 'quantity') {
+          val = val.replace(/\D/g, '').slice(0, 6);
+          if (e.target.value !== val) e.target.value = val;
+        }
+        state.partItems[idx][field] = val;
+        state.partsEdited = true;
+        updateSaveBtnReadiness();
+      });
+    });
+
     document.getElementById('no-access-checkbox')?.addEventListener('change', (e) => {
       state.noAccess = Boolean(e.target.checked);
       state.saveActionMessage = null;
@@ -2364,17 +2698,7 @@ function bindEvents() {
 
     document.getElementById('comment-textarea')?.addEventListener('input', (e) => {
       state.commentText = e.target.value;
-      const saveBtn = document.getElementById('save-ticket-btn');
-      if (saveBtn && state.detail) {
-        const ready = TaskSaveValidator.evaluate({
-          pendingPhotos: state.pendingPhotos,
-          existingAttachments: state.detail.attachments,
-          counterValue: state.counterValue,
-          hasChanges: computeHasChanges(),
-          skipTestListAndCounter: isSkipTestAndCounter()
-        }).isReadyToSave;
-        saveBtn.disabled = !ready || state.isSaving;
-      }
+      updateSaveBtnReadiness();
     });
 
     document.getElementById('take-photo-btn')?.addEventListener('click', () => openDocTypeBeforeCaptureModal({ preferCamera: true }));

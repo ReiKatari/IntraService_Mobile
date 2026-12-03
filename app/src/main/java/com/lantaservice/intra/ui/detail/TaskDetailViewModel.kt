@@ -7,14 +7,18 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.lantaservice.intra.data.geo.GeoAddressSnapshot
+import com.lantaservice.intra.data.model.IntraCustomFieldsLogic
 import com.lantaservice.intra.data.model.PendingPhoto
 import com.lantaservice.intra.data.model.PhotoDocumentType
 import com.lantaservice.intra.data.model.PhotoDocumentTypeLock
 import com.lantaservice.intra.data.model.SaveReadiness
 import com.lantaservice.intra.data.model.TaskAttachment
 import com.lantaservice.intra.data.model.TaskSaveValidator
+import com.lantaservice.intra.data.model.TaskTypeComboBoxOption
 import com.lantaservice.intra.data.model.TicketDetail
+import com.lantaservice.intra.data.model.TicketPartItemRow
 import com.lantaservice.intra.data.model.TicketSaveResult
+import com.lantaservice.intra.data.model.WarehouseSelectionState
 import com.lantaservice.intra.data.repository.IntraRepository
 import com.lantaservice.intra.data.storage.PendingOutboxEntry
 import com.lantaservice.intra.ui.components.ViewerPhoto
@@ -65,6 +69,15 @@ data class TaskDetailUiState(
     val isDocsExpanded: Boolean = true,
     val isHistoryExpanded: Boolean = false,
     val isGeoExpanded: Boolean = false,
+    val partItems: List<TicketPartItemRow> = listOf(TicketPartItemRow()),
+    val isPartsExpanded: Boolean = false,
+    val partsEdited: Boolean = false,
+    val isWarehouseExpanded: Boolean = true,
+    val otherWarehouse: Boolean = false,
+    val selectedWarehouseOption: TaskTypeComboBoxOption? = null,
+    val warehouseSelectionState: WarehouseSelectionState = WarehouseSelectionState(),
+    val warehouseAutoSelected: Boolean = false,
+    val warehouseManualOverride: Boolean = false,
     val viewerPhoto: ViewerPhoto? = null
 ) {
     val isCartridgeCategory: Boolean
@@ -73,13 +86,19 @@ data class TaskDetailUiState(
     val skipTestListAndCounter: Boolean
         get() = isCartridgeCategory || noAccess
 
+    val hasPartsOrWarehouseChanges: Boolean
+        get() = partsEdited || warehouseManualOverride || selectedWarehouseOption != null || partItems.any { !it.isBlankRow }
+
     val hasChangesToSave: Boolean
         get() = markAsRepaired ||
             pendingPhotos.isNotEmpty() ||
             commentText.isNotBlank() ||
             counterValue.isNotBlank() ||
             equipmentScan != null ||
-            noAccess
+            noAccess ||
+            partsEdited ||
+            warehouseManualOverride ||
+            selectedWarehouseOption != null
 
     val saveReadiness: SaveReadiness
         get() = TaskSaveValidator.evaluate(
@@ -204,13 +223,17 @@ class TaskDetailViewModel(
                 val fastRes = fastDeferred.await()
                 fastRes.onSuccess { detail ->
                     _uiState.update { cur ->
-                        cur.copy(
-                            isLoading = false,
-                            detail = detail.copy(
-                                history = if (detail.history.isNotEmpty()) detail.history else cur.detail?.history.orEmpty(),
-                                hasHadRepairedStatus = detail.hasHadRepairedStatus || (cur.detail?.hasHadRepairedStatus == true)
+                        val mergedDetail = detail.copy(
+                            history = if (detail.history.isNotEmpty()) detail.history else cur.detail?.history.orEmpty(),
+                            hasHadRepairedStatus = detail.hasHadRepairedStatus || (cur.detail?.hasHadRepairedStatus == true)
+                        )
+                        applyCustomFieldsToState(
+                            state = cur.copy(
+                                isLoading = false,
+                                detail = mergedDetail,
+                                loadError = null
                             ),
-                            loadError = null
+                            detail = mergedDetail
                         )
                     }
                 }.onFailure { err ->
@@ -299,6 +322,129 @@ class TaskDetailViewModel(
 
     fun toggleHistoryExpanded() {
         _uiState.update { it.copy(isHistoryExpanded = !it.isHistoryExpanded) }
+    }
+
+    fun togglePartsExpanded() {
+        _uiState.update { it.copy(isPartsExpanded = !it.isPartsExpanded) }
+    }
+
+    fun toggleWarehouseExpanded() {
+        _uiState.update { it.copy(isWarehouseExpanded = !it.isWarehouseExpanded) }
+    }
+
+    fun addPartRow() {
+        _uiState.update { state ->
+            state.copy(
+                partItems = state.partItems + TicketPartItemRow(),
+                isPartsExpanded = true,
+                partsEdited = true,
+                actionMessage = null
+            )
+        }
+    }
+
+    fun removePartRow(rowId: String) {
+        _uiState.update { state ->
+            val next = if (state.partItems.size <= 1) {
+                listOf(TicketPartItemRow())
+            } else {
+                state.partItems.filterNot { it.id == rowId }.ifEmpty { listOf(TicketPartItemRow()) }
+            }
+            state.copy(partItems = next, partsEdited = true, actionMessage = null)
+        }
+    }
+
+    fun updatePartRow(
+        rowId: String,
+        partNumber: String? = null,
+        ut: String? = null,
+        quantity: String? = null
+    ) {
+        _uiState.update { state ->
+            val next = state.partItems.map { row ->
+                if (row.id != rowId) row
+                else row.copy(
+                    partNumber = partNumber ?: row.partNumber,
+                    ut = ut ?: row.ut,
+                    quantity = quantity?.filter { it.isDigit() }?.take(6) ?: row.quantity
+                )
+            }
+            state.copy(partItems = next, partsEdited = true, actionMessage = null)
+        }
+    }
+
+    fun setOtherWarehouse(enabled: Boolean) {
+        _uiState.update { state ->
+            val meta = state.detail?.customFieldsMeta ?: return@update state.copy(otherWarehouse = enabled)
+            val rawSaved = meta.warehouseField?.let { meta.initialFieldValues[it.id] }
+            val resolved = IntraCustomFieldsLogic.resolveWarehouseSelection(
+                warehouseField = meta.warehouseField,
+                currentRawValue = rawSaved,
+                engineerDisplayName = repository.currentUserDisplayName(),
+                otherWarehouse = enabled,
+                previousSelection = state.selectedWarehouseOption,
+                manualOverride = state.warehouseManualOverride
+            )
+            state.copy(
+                otherWarehouse = enabled,
+                warehouseSelectionState = resolved,
+                selectedWarehouseOption = resolved.selectedOption,
+                warehouseAutoSelected = resolved.autoSelected,
+                actionMessage = null
+            )
+        }
+    }
+
+    fun selectWarehouseOption(option: TaskTypeComboBoxOption) {
+        _uiState.update { state ->
+            val meta = state.detail?.customFieldsMeta
+            val rawSaved = meta?.warehouseField?.let { meta.initialFieldValues[it.id] }
+            val resolved = IntraCustomFieldsLogic.resolveWarehouseSelection(
+                warehouseField = meta?.warehouseField,
+                currentRawValue = rawSaved,
+                engineerDisplayName = repository.currentUserDisplayName(),
+                otherWarehouse = state.otherWarehouse,
+                previousSelection = option,
+                manualOverride = true
+            )
+            state.copy(
+                selectedWarehouseOption = option,
+                warehouseSelectionState = resolved,
+                warehouseAutoSelected = false,
+                warehouseManualOverride = true,
+                actionMessage = null
+            )
+        }
+    }
+
+    private fun applyCustomFieldsToState(
+        state: TaskDetailUiState,
+        detail: TicketDetail
+    ): TaskDetailUiState {
+        val meta = detail.customFieldsMeta
+        val parsedRows = if (state.partsEdited) {
+            state.partItems
+        } else {
+            IntraCustomFieldsLogic.parsePartRowsFromFields(meta)
+        }
+        val expandParts = state.isPartsExpanded || parsedRows.any { !it.isBlankRow }
+        val rawSaved = meta.warehouseField?.let { meta.initialFieldValues[it.id] }
+        val wState = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField = meta.warehouseField,
+            currentRawValue = rawSaved,
+            engineerDisplayName = repository.currentUserDisplayName(),
+            otherWarehouse = state.otherWarehouse,
+            previousSelection = state.selectedWarehouseOption,
+            manualOverride = state.warehouseManualOverride
+        )
+        return state.copy(
+            partItems = parsedRows,
+            isPartsExpanded = expandParts,
+            otherWarehouse = state.otherWarehouse || wState.shouldEnableOtherWarehouse,
+            warehouseSelectionState = wState,
+            selectedWarehouseOption = wState.selectedOption,
+            warehouseAutoSelected = wState.autoSelected
+        )
     }
 
     fun toggleGeoExpanded() {
@@ -769,17 +915,30 @@ class TaskDetailViewModel(
                     actionMessage = null
                 )
             }
+            val cfPayload = IntraCustomFieldsLogic.buildCustomFieldsUpdatePayload(
+                meta = detail.customFieldsMeta,
+                partRows = state.partItems,
+                warehouseOption = state.selectedWarehouseOption,
+                includeWarehouse = state.selectedWarehouseOption != null
+            )
+            val combinedComment = buildList {
+                if (state.commentText.isNotBlank()) add(state.commentText.trim())
+                addAll(cfPayload.fallbackCommentLines)
+            }.joinToString("\n\n")
+
             val result = repository.saveTicketChanges(
                 taskId = taskId,
                 taskName = detail.name,
                 newStatusId = resolvedStatusId,
                 newStatusName = if (state.markAsRepaired) detail.repairedStatusName else null,
                 pendingPhotos = state.pendingPhotos,
-                comment = state.commentText,
+                comment = combinedComment,
                 counterValue = state.counterValue,
                 geoSnapshot = state.geoSnapshot,
                 equipmentScan = state.equipmentScan,
                 noAccess = state.noAccess,
+                customFields = cfPayload.fieldValues,
+                customFieldFallbackNames = cfPayload.comboNameFallbacks,
                 allowOfflineQueue = true,
                 forcedRecordedAtText = forcedRecordedAtText,
                 onStageChange = { stage ->

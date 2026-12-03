@@ -42,7 +42,9 @@ data class PendingOutboxEntry(
     val recordedAtText: String,
     val lastError: String? = null,
     val attemptCount: Int = 1,
-    val noAccess: Boolean = false
+    val noAccess: Boolean = false,
+    val customFields: Map<String, String> = emptyMap(),
+    val customFieldFallbackNames: Map<String, String> = emptyMap()
 )
 
 @Immutable

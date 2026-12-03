@@ -82,6 +82,7 @@ import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -146,8 +147,11 @@ import com.lantaservice.intra.data.model.PhotoDocumentType
 import com.lantaservice.intra.data.model.PhotoDocumentTypeLock
 import com.lantaservice.intra.data.model.TaskAttachment
 import com.lantaservice.intra.data.model.TaskSaveValidator
+import com.lantaservice.intra.data.model.TaskTypeComboBoxOption
 import com.lantaservice.intra.data.model.TicketDetail
+import com.lantaservice.intra.data.model.TicketPartItemRow
 import com.lantaservice.intra.data.model.TicketSaveResult
+import com.lantaservice.intra.data.model.WarehouseSelectionState
 import com.lantaservice.intra.data.storage.PendingOutboxEntry
 import com.lantaservice.intra.ui.camera.EquipmentScannerScreen
 import com.lantaservice.intra.ui.camera.SmartCameraScreen
@@ -610,6 +614,35 @@ fun TaskDetailScreen(
                                 },
                                 onTransitionStatus = viewModel::transitionToIntermediateStatus,
                                 onCommentChange = viewModel::onCommentChange
+                            )
+                        }
+
+                        if (detail.customFieldsMeta.warehouseField != null) {
+                            item {
+                                WarehouseSelectorCard(
+                                    fieldName = detail.customFieldsMeta.warehouseField.name.ifBlank { "Инженер ОТС" },
+                                    expanded = state.isWarehouseExpanded,
+                                    onToggleExpand = viewModel::toggleWarehouseExpanded,
+                                    selectionState = state.warehouseSelectionState,
+                                    selectedOption = state.selectedWarehouseOption,
+                                    otherWarehouse = state.otherWarehouse,
+                                    autoSelected = state.warehouseAutoSelected,
+                                    enabled = !state.isSaving,
+                                    onToggleOtherWarehouse = viewModel::setOtherWarehouse,
+                                    onSelectOption = viewModel::selectWarehouseOption
+                                )
+                            }
+                        }
+
+                        item {
+                            PartsItemsCard(
+                                rows = state.partItems,
+                                expanded = state.isPartsExpanded,
+                                enabled = !state.isSaving,
+                                onToggleExpand = viewModel::togglePartsExpanded,
+                                onAddRow = viewModel::addPartRow,
+                                onRemoveRow = viewModel::removePartRow,
+                                onUpdateRow = viewModel::updatePartRow
                             )
                         }
 
@@ -3605,6 +3638,506 @@ private fun AvrCounterCropDialog(
                             Text("Распознавание...")
                         } else {
                             Text("Распознать цифры")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PartsItemsCard(
+    rows: List<TicketPartItemRow>,
+    expanded: Boolean,
+    enabled: Boolean,
+    onToggleExpand: () -> Unit,
+    onAddRow: () -> Unit,
+    onRemoveRow: (String) -> Unit,
+    onUpdateRow: (String, String?, String?, String?) -> Unit
+) {
+    val filledCount = rows.count { !it.isBlankRow }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = IntraColors.SurfaceWhite,
+        border = BorderStroke(1.dp, IntraColors.SubtleBorder),
+        shadowElevation = 2.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onToggleExpand)
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FactCheck,
+                        contentDescription = null,
+                        tint = IntraColors.BrandPrimary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Товары заявки",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = IntraColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StatusPill(
+                        text = if (filledCount > 0) "Строк: $filledCount" else "Добавить",
+                        isRepaired = filledCount > 0
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                        tint = IntraColors.TextSecondary
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    rows.forEachIndexed { idx, row ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = IntraColors.SurfaceMuted,
+                            border = BorderStroke(1.dp, IntraColors.SubtleBorder)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Позиция ${idx + 1}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = IntraColors.TextSecondary
+                                    )
+                                    TextButton(
+                                        onClick = { onRemoveRow(row.id) },
+                                        enabled = enabled,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = null,
+                                            tint = IntraColors.ErrorRed,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Удалить",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = IntraColors.ErrorRed
+                                        )
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = row.partNumber,
+                                    onValueChange = { onUpdateRow(row.id, it, null, null) },
+                                    label = { Text("Парт-номер (артикул)") },
+                                    singleLine = true,
+                                    enabled = enabled,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = IntraColors.BrandPrimary,
+                                        unfocusedBorderColor = IntraColors.SubtleBorder,
+                                        focusedContainerColor = IntraColors.SurfaceWhite,
+                                        unfocusedContainerColor = IntraColors.SurfaceWhite
+                                    )
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = row.ut,
+                                        onValueChange = { onUpdateRow(row.id, null, it, null) },
+                                        label = { Text("УТ") },
+                                        singleLine = true,
+                                        enabled = enabled,
+                                        modifier = Modifier.weight(1.25f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = IntraColors.BrandPrimary,
+                                            unfocusedBorderColor = IntraColors.SubtleBorder,
+                                            focusedContainerColor = IntraColors.SurfaceWhite,
+                                            unfocusedContainerColor = IntraColors.SurfaceWhite
+                                        )
+                                    )
+                                    OutlinedTextField(
+                                        value = row.quantity,
+                                        onValueChange = { onUpdateRow(row.id, null, null, it) },
+                                        label = { Text("Количество") },
+                                        singleLine = true,
+                                        enabled = enabled,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = IntraColors.BrandPrimary,
+                                            unfocusedBorderColor = IntraColors.SubtleBorder,
+                                            focusedContainerColor = IntraColors.SurfaceWhite,
+                                            unfocusedContainerColor = IntraColors.SurfaceWhite
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onAddRow,
+                        enabled = enabled,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, IntraColors.BrandPrimary.copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AddCircleOutline,
+                            contentDescription = null,
+                            tint = IntraColors.BrandPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Добавить строку",
+                            color = IntraColors.BrandPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WarehouseSelectorCard(
+    fieldName: String,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    selectionState: WarehouseSelectionState,
+    selectedOption: TaskTypeComboBoxOption?,
+    otherWarehouse: Boolean,
+    autoSelected: Boolean,
+    enabled: Boolean,
+    onToggleOtherWarehouse: (Boolean) -> Unit,
+    onSelectOption: (TaskTypeComboBoxOption) -> Unit
+) {
+    var showPickerDialog by remember { mutableStateOf(false) }
+
+    if (showPickerDialog) {
+        WarehousePickerDialog(
+            title = "Выбор склада ($fieldName)",
+            options = selectionState.visibleOptions,
+            selectedId = selectedOption?.id,
+            onDismiss = { showPickerDialog = false },
+            onSelect = { opt ->
+                showPickerDialog = false
+                onSelectOption(opt)
+            }
+        )
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = IntraColors.SurfaceWhite,
+        border = BorderStroke(1.dp, IntraColors.SubtleBorder),
+        shadowElevation = 2.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onToggleExpand)
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SwapHoriz,
+                        contentDescription = null,
+                        tint = IntraColors.BrandPrimary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Склад ($fieldName)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = IntraColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (selectedOption != null) {
+                        StatusPill(
+                            text = if (autoSelected) "Авто" else "Выбран",
+                            isRepaired = true
+                        )
+                    } else {
+                        StatusPill(
+                            text = "Не выбран",
+                            isRepaired = false
+                        )
+                    }
+                    Icon(
+                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (expanded) "Свернуть" else "Развернуть",
+                        tint = IntraColors.TextSecondary
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(enabled = enabled && selectionState.visibleOptions.isNotEmpty()) {
+                                showPickerDialog = true
+                            },
+                        shape = RoundedCornerShape(14.dp),
+                        color = IntraColors.SurfaceMuted,
+                        border = BorderStroke(
+                            1.dp,
+                            if (selectedOption != null) IntraColors.EmeraldSuccess.copy(alpha = 0.55f) else IntraColors.SubtleBorder
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = selectedOption?.name ?: "Выберите склад из списка...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (selectedOption != null) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selectedOption != null) IntraColors.TextPrimary else IntraColors.TextTertiary
+                                )
+                                val hint = when {
+                                    otherWarehouse -> "Показаны все склады в Интре (${selectionState.visibleOptions.size})"
+                                    autoSelected -> "Подобран автоматически для инженера"
+                                    selectionState.usingGeneralFallback -> "Общие склады без привязки к ФИО (${selectionState.visibleOptions.size})"
+                                    else -> "Доступно складов: ${selectionState.visibleOptions.size}"
+                                }
+                                Text(
+                                    text = hint,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = IntraColors.TextSecondary
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.ExpandMore,
+                                contentDescription = "Открыть список",
+                                tint = IntraColors.TextSecondary
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (otherWarehouse) IntraColors.BrandPrimary.copy(alpha = 0.08f) else IntraColors.SurfaceMuted)
+                            .clickable(enabled = enabled) { onToggleOtherWarehouse(!otherWarehouse) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = otherWarehouse,
+                            onCheckedChange = { if (enabled) onToggleOtherWarehouse(it) }
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Другой склад",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = IntraColors.TextPrimary
+                            )
+                            Text(
+                                text = "Разблокировать выбор из всех складов IntraService",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = IntraColors.TextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WarehousePickerDialog(
+    title: String,
+    options: List<TaskTypeComboBoxOption>,
+    selectedId: Int?,
+    onDismiss: () -> Unit,
+    onSelect: (TaskTypeComboBoxOption) -> Unit
+) {
+    var search by remember { mutableStateOf("") }
+    val filtered = remember(options, search) {
+        val q = search.trim().lowercase()
+        if (q.isEmpty()) options else options.filter { it.name.lowercase().contains(q) }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .heightIn(max = 560.dp),
+            shape = RoundedCornerShape(22.dp),
+            color = IntraColors.SurfaceWhite,
+            border = BorderStroke(1.dp, IntraColors.SubtleBorder),
+            shadowElevation = 8.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = IntraColors.TextPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Закрыть")
+                    }
+                }
+
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text("Поиск склада...") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = IntraColors.BrandPrimary,
+                        unfocusedBorderColor = IntraColors.SubtleBorder,
+                        focusedContainerColor = IntraColors.SurfaceMuted,
+                        unfocusedContainerColor = IntraColors.SurfaceMuted
+                    )
+                )
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(filtered, key = { it.id }) { opt ->
+                        val isSel = opt.id == selectedId
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onSelect(opt) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isSel) IntraColors.EmeraldTint else IntraColors.SurfaceMuted,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSel) IntraColors.EmeraldSuccess else IntraColors.SubtleBorder
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = opt.name,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                    color = IntraColors.TextPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isSel) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = IntraColors.EmeraldDeep,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }

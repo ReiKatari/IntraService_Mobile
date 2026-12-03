@@ -685,3 +685,350 @@ export const DeadlineUrgencyDetector = {
     return urgent;
   }
 };
+
+export function resolveTabForFilter(filter, currentTab, observerOpenCount = null, observerDoneCount = null) {
+  if (filter === 'CLOSED') return 'HAD_REPAIRED';
+  if (filter === 'REQUIRES_DOCUMENT') return 'WITHOUT_REPAIRED';
+  if (filter === 'OBSERVER' && observerOpenCount != null && observerDoneCount != null) {
+    if (currentTab === 'HAD_REPAIRED' && observerDoneCount === 0 && observerOpenCount > 0) return 'WITHOUT_REPAIRED';
+    if (currentTab === 'WITHOUT_REPAIRED' && observerOpenCount === 0 && observerDoneCount > 0) return 'HAD_REPAIRED';
+  }
+  return currentTab;
+}
+
+export function isWithinLast30Days(rawDate, formattedDate = '', nowMs = Date.now()) {
+  const raw = String(rawDate || '').trim();
+  const fmt = String(formattedDate || '').trim();
+  if (!raw && !fmt) return true;
+  const d = parseApiDate(raw) || parseApiDate(fmt);
+  if (!d) {
+    const m = /^(\d{2})\.(\d{2})\.(\d{4})(?:\s+(\d{2}):(\d{2}))?/.exec(fmt || raw);
+    if (!m) return true;
+    const dt = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]), Number(m[4] || 12), Number(m[5] || 0));
+    const ms = dt.getTime();
+    return ms >= nowMs - 30 * 24 * 3600 * 1000 && ms <= nowMs + 24 * 3600 * 1000;
+  }
+  const ms = d.getTime();
+  return ms >= nowMs - 30 * 24 * 3600 * 1000 && ms <= nowMs + 24 * 3600 * 1000;
+}
+
+export function thirtyDaysAgoIsoDate(nowMs = Date.now()) {
+  const d = new Date(nowMs - 30 * 24 * 3600 * 1000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function normalizeCustomFieldName(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/ё/g, 'е')
+    .replace(/Ё/g, 'Е')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+export function parseTaskTypeFields(rawJson) {
+  if (!rawJson || typeof rawJson !== 'object') return [];
+  const taskType = rawJson.TaskType || rawJson.taskType || rawJson;
+  const arr = taskType?.TaskTypeFields || rawJson.TaskTypeFields || rawJson.Data || [];
+  if (!Array.isArray(arr)) return [];
+  return arr
+    .filter((f) => f && f.Id != null)
+    .map((f) => ({
+      id: Number(f.Id),
+      name: String(f.Name || ''),
+      fieldTypeId: Number(f.FieldTypeId || 1),
+      isRequired: Boolean(f.IsRequired),
+      defaultValue: String(f.DefaultValue || ''),
+      rights: Number(f.Rights || 0),
+      options: Array.isArray(f.TaskTypeComboBoxes)
+        ? f.TaskTypeComboBoxes
+            .filter((o) => o && o.Id != null && String(o.Name || '').trim())
+            .map((o) => ({
+              id: Number(o.Id),
+              name: String(o.Name || '').trim(),
+              parentId: o.ParentId != null ? Number(o.ParentId) : null,
+              path: String(o.Path || '')
+            }))
+        : []
+    }));
+}
+
+export function extractCustomFieldValues(rawJson) {
+  const out = {};
+  if (!rawJson || typeof rawJson !== 'object') return out;
+  const taskObj = rawJson.Task || rawJson;
+  const dataXml = String(taskObj?.Data || '');
+  if (dataXml) {
+    const rx = /<field\s+id="(\d+)"\s*>([\s\S]*?)<\/field>/gi;
+    let m;
+    while ((m = rx.exec(dataXml)) !== null) {
+      const fid = Number(m[1]);
+      const decoded = m[2]
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .trim();
+      if (decoded) out[fid] = decoded;
+    }
+  }
+  for (const [k, v] of Object.entries(taskObj || {})) {
+    const m = /^Field(\d+)$/i.exec(k);
+    if (!m || v == null) continue;
+    const text = String(v).trim();
+    if (text) out[Number(m[1])] = text;
+  }
+  return out;
+}
+
+export function resolveCustomFieldsMeta({
+  typeId = null,
+  serviceId = null,
+  typeName = '',
+  fieldDefs = [],
+  fieldValues = {}
+} = {}) {
+  const defs = Array.isArray(fieldDefs) ? fieldDefs : [];
+  const warehouseField = defs.find((f) => {
+    const n = normalizeCustomFieldName(f.name);
+    return n === 'инженер отс' || n.includes('инженер отс');
+  }) || defs.find((f) => f.fieldTypeId === 5 && normalizeCustomFieldName(f.name).includes('склад')) || null;
+
+  const partNumberField = defs.find((f) => {
+    const n = normalizeCustomFieldName(f.name);
+    return n.includes('парт-номер') || n.includes('партномер') || n.includes('артикул');
+  }) || null;
+
+  const utField = defs.find((f) => {
+    if (warehouseField && f.id === warehouseField.id) return false;
+    const n = normalizeCustomFieldName(f.name);
+    if (n.includes('статус')) return false;
+    return n === 'ут' || n.startsWith('ут ') || n.endsWith(' ут') ||
+      n.includes('код ут') || n.includes('номер ут') || n.includes('(ут)');
+  }) || null;
+
+  const quantityField = defs.find((f) => {
+    const n = normalizeCustomFieldName(f.name);
+    return n.includes('количество') || n.includes('кол-во') || n.includes('кол.');
+  }) || null;
+
+  const combinedItemsField = defs.find((f) => normalizeCustomFieldName(f.name).includes('товары')) || null;
+
+  return {
+    typeId,
+    serviceId,
+    typeName: String(typeName || ''),
+    partNumberField,
+    utField,
+    quantityField,
+    combinedItemsField,
+    warehouseField,
+    initialFieldValues: fieldValues || {}
+  };
+}
+
+export function parsePartRowsFromFields(meta) {
+  if (!meta) return [{ partNumber: '', ut: '', quantity: '' }];
+  const vals = meta.initialFieldValues || {};
+  const splitRaw = (raw) => {
+    const t = String(raw || '').trim();
+    if (!t) return [];
+    const sep = t.includes('\n') ? '\n' : ';';
+    return t.split(sep).map((s) => s.trim());
+  };
+  const pList = meta.partNumberField ? splitRaw(vals[meta.partNumberField.id]) : [];
+  const uList = meta.utField ? splitRaw(vals[meta.utField.id]) : [];
+  const qList = meta.quantityField ? splitRaw(vals[meta.quantityField.id]) : [];
+  const count = Math.max(pList.length, uList.length, qList.length);
+  if (count === 0) return [{ partNumber: '', ut: '', quantity: '' }];
+  return Array.from({ length: count }, (_, idx) => ({
+    partNumber: pList[idx] || '',
+    ut: uList[idx] || '',
+    quantity: qList[idx] || ''
+  }));
+}
+
+const WAREHOUSE_NON_PERSON_WORDS = new Set([
+  'склад', 'мед', 'банк', 'промсвязьбанк', 'согаз', 'русгидро',
+  'оборудование', 'аренда', 'аренду', 'для', 'сдачи', 'офис',
+  'центр', 'центральный', 'филиал', 'отдел', 'сервис', 'климат',
+  'москва', 'самара', 'краснодар', 'хакасия', 'екатеринбург',
+  'оренбург', 'сыктывкар', 'ростов', 'казань', 'новосибирск',
+  'пермь', 'уфа', 'воронеж', 'волгоград', 'тюмень', 'омск',
+  'челябинск', 'красноярск', 'иркутск', 'сочи', 'тула', 'рязань',
+  'тверь', 'ярославль', 'киржач', 'нижний', 'новгород',
+  'петербург', 'санкт', 'спб', 'мск', 'рф', 'россия',
+  'регион', 'город', 'область', 'край', 'республика',
+  'резерв', 'общий', 'основной', 'транзит', 'возврат',
+  'брак', 'зип', 'картридж', 'картриджи', 'ремонт',
+  'подмена', 'подменный', 'тест', 'тестовый', 'тестовая'
+]);
+
+export const WarehouseSelectorLogic = {
+  extractEngineerNameParts(displayName) {
+    const tokens = String(displayName || '')
+      .replace(/ё/g, 'е')
+      .replace(/Ё/g, 'Е')
+      .replace(/[^А-Яа-яA-Za-z\s-]/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
+    if (tokens.length < 2) return null;
+    return [tokens[0].toLowerCase(), tokens[1].toLowerCase()];
+  },
+
+  matchesEngineerWarehouse(warehouseName, engineerDisplayName) {
+    const parts = this.extractEngineerNameParts(engineerDisplayName);
+    if (!parts) return false;
+    const norm = String(warehouseName || '').replace(/ё/g, 'е').replace(/Ё/g, 'Е').toLowerCase();
+    const tokens = new Set(norm.split(/[^а-яa-z0-9]+/).filter(Boolean));
+    return tokens.has(parts[0]) && tokens.has(parts[1]);
+  },
+
+  hasPersonFullNamePrefix(warehouseName) {
+    let prefix = String(warehouseName || '').trim();
+    const parenIdx = prefix.indexOf('(');
+    if (parenIdx >= 0) prefix = prefix.slice(0, parenIdx);
+    const dashSep = prefix.indexOf(' - ');
+    if (dashSep >= 0) prefix = prefix.slice(0, dashSep);
+    const commaIdx = prefix.indexOf(',');
+    if (commaIdx >= 0) prefix = prefix.slice(0, commaIdx);
+    prefix = prefix.replace(/\s+УТ\d+.*$/i, '').trim();
+    if (!prefix || prefix.includes('-')) return false;
+    const tokens = prefix.split(/\s+/).filter(Boolean);
+    if (tokens.length < 2 || tokens.length > 3) return false;
+    for (const tok of tokens) {
+      if (!/^[А-ЯЁ][а-яё]{1,}$/.test(tok)) return false;
+      const normTok = tok.replace(/ё/g, 'е').replace(/Ё/g, 'Е').toLowerCase();
+      if (WAREHOUSE_NON_PERSON_WORDS.has(normTok)) return false;
+    }
+    return true;
+  },
+
+  resolveSelection({
+    warehouseField,
+    currentRawValue = '',
+    engineerDisplayName = '',
+    otherWarehouse = false,
+    previousSelection = null,
+    manualOverride = false
+  }) {
+    const allOptions = Array.isArray(warehouseField?.options) ? warehouseField.options : [];
+    if (allOptions.length === 0) {
+      return {
+        visibleOptions: [],
+        selectedOption: null,
+        autoSelected: false,
+        usingGeneralFallback: false,
+        shouldEnableOtherWarehouse: false
+      };
+    }
+
+    const personalMatches = allOptions.filter((o) => this.matchesEngineerWarehouse(o.name, engineerDisplayName));
+    const generalOptions = allOptions.filter((o) => !this.hasPersonFullNamePrefix(o.name));
+
+    const effectiveRaw = String(currentRawValue || '').trim();
+    const savedMatch = effectiveRaw
+      ? allOptions.find((o) => String(o.id) === effectiveRaw || o.name.toLowerCase() === effectiveRaw.toLowerCase()) || null
+      : null;
+
+    const baseFiltered = personalMatches.length > 0
+      ? personalMatches
+      : (generalOptions.length > 0 ? generalOptions : allOptions);
+
+    const needUnlock = Boolean(otherWarehouse || (savedMatch && !baseFiltered.some((o) => o.id === savedMatch.id)));
+    const visibleOptions = needUnlock ? allOptions : baseFiltered;
+
+    let selectedOption = null;
+    let autoSelected = false;
+    if (manualOverride && previousSelection) {
+      selectedOption = allOptions.find((o) => o.id === previousSelection.id) || previousSelection;
+    } else if (manualOverride) {
+      selectedOption = null;
+    } else if (savedMatch) {
+      selectedOption = savedMatch;
+    } else if (!needUnlock && personalMatches.length === 1) {
+      selectedOption = personalMatches[0];
+      autoSelected = true;
+    }
+
+    return {
+      visibleOptions,
+      selectedOption,
+      autoSelected,
+      usingGeneralFallback: personalMatches.length === 0 && !needUnlock,
+      shouldEnableOtherWarehouse: needUnlock
+    };
+  }
+};
+
+export function buildCustomFieldsUpdatePayload({
+  meta,
+  partRows = [],
+  warehouseOption = null,
+  includeWarehouse = true
+}) {
+  const fieldValues = {};
+  const comboNameFallbacks = {};
+  const fallbackCommentLines = [];
+
+  const nonEmptyRows = (partRows || []).filter(
+    (r) => String(r?.partNumber || '').trim() || String(r?.ut || '').trim() || String(r?.quantity || '').trim()
+  );
+  if (nonEmptyRows.length > 0) {
+    const pVals = nonEmptyRows.map((r) => String(r.partNumber || '').trim()).filter(Boolean);
+    const uVals = nonEmptyRows.map((r) => String(r.ut || '').trim()).filter(Boolean);
+    const qVals = nonEmptyRows.map((r) => String(r.quantity || '').trim()).filter(Boolean);
+    const joinForField = (field, values, sumIfNum = false) => {
+      if (sumIfNum && field.fieldTypeId === 2) {
+        const s = values.reduce((acc, v) => acc + (parseInt(v, 10) || 0), 0);
+        return s > 0 ? String(s) : values[0];
+      }
+      return values.join(field.fieldTypeId === 7 ? '\n' : '; ');
+    };
+    if (pVals.length > 0 && meta?.partNumberField) {
+      fieldValues[`Field${meta.partNumberField.id}`] = joinForField(meta.partNumberField, pVals);
+    }
+    if (uVals.length > 0 && meta?.utField) {
+      fieldValues[`Field${meta.utField.id}`] = joinForField(meta.utField, uVals);
+    }
+    if (qVals.length > 0 && meta?.quantityField) {
+      fieldValues[`Field${meta.quantityField.id}`] = joinForField(meta.quantityField, qVals, true);
+    }
+    if (meta?.combinedItemsField) {
+      const combined = nonEmptyRows.map((row) => [
+        String(row.partNumber || '').trim() ? `Артикул: ${String(row.partNumber).trim()}` : '',
+        String(row.ut || '').trim() ? `УТ: ${String(row.ut).trim()}` : '',
+        String(row.quantity || '').trim() ? `Кол-во: ${String(row.quantity).trim()}` : ''
+      ].filter(Boolean).join(' | ')).filter(Boolean).join('\n');
+      if (combined) fieldValues[`Field${meta.combinedItemsField.id}`] = combined;
+    }
+    if (!meta?.partNumberField || !meta?.utField || !meta?.quantityField) {
+      const lines = nonEmptyRows.map((row, idx) => {
+        const segs = [
+          String(row.partNumber || '').trim() ? `Парт-номер: ${String(row.partNumber).trim()}` : '',
+          String(row.ut || '').trim() ? `УТ: ${String(row.ut).trim()}` : '',
+          String(row.quantity || '').trim() ? `Кол-во: ${String(row.quantity).trim()}` : ''
+        ].filter(Boolean);
+        return `${idx + 1}. ${segs.join(', ')}`;
+      });
+      fallbackCommentLines.push(`Товары заявки:\n${lines.join('\n')}`);
+    }
+  }
+
+  if (includeWarehouse && warehouseOption) {
+    if (meta?.warehouseField) {
+      const key = `Field${meta.warehouseField.id}`;
+      fieldValues[key] = warehouseOption.id > 0 ? String(warehouseOption.id) : warehouseOption.name;
+      comboNameFallbacks[key] = warehouseOption.name;
+    } else {
+      fallbackCommentLines.push(`Склад (Инженер ОТС): ${warehouseOption.name}`);
+    }
+  }
+
+  return { fieldValues, comboNameFallbacks, fallbackCommentLines };
+}

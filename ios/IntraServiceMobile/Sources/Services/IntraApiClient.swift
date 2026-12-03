@@ -377,6 +377,7 @@ final class IntraApiClient {
         observerId: Int? = nil,
         statusIds: [Int] = [],
         archive: Bool? = nil,
+        changedMoreThan: String? = nil,
         pageSize: Int = 200,
         page: Int = 1
     ) async throws -> TaskListResponseDto {
@@ -399,6 +400,9 @@ final class IntraApiClient {
         if let archive {
             items.append(URLQueryItem(name: "archive", value: archive ? "true" : "false"))
         }
+        if let changedMoreThan, !changedMoreThan.isEmpty {
+            items.append(URLQueryItem(name: "ChangedMoreThan", value: changedMoreThan))
+        }
         comps.queryItems = items
         var req = try buildRequest(path: "api/task")
         req.url = comps.url
@@ -409,18 +413,24 @@ final class IntraApiClient {
         return try decoder.decode(TaskListResponseDto.self, from: data)
     }
 
-    func fetchTaskDetailRaw(taskId: Int) async throws -> (form: TaskFormDto, rawJson: [String: Any]) {
-        let req = try buildRequest(path: "api/task/\(taskId)?include=status,priority,service,usertaskrights")
+    func fetchTaskDetailRaw(taskId: Int) async throws -> (form: TaskFormDto, rawJson: [String: Any], rootJson: [String: Any]) {
+        let req = try buildRequest(path: "api/task/\(taskId)?include=status,priority,service,usertaskrights,tasktype")
         let (data, http) = try await perform(req)
         guard (200..<300).contains(http.statusCode) else {
             throw IntraApiError.http(http.statusCode, "Ошибка загрузки заявки #\(taskId) (HTTP \(http.statusCode))")
         }
         let rawObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         if let form = try? decoder.decode(TaskFormDto.self, from: data), form.Task != nil {
-            return (form, rawObj["Task"] as? [String: Any] ?? rawObj)
+            return (form, rawObj["Task"] as? [String: Any] ?? rawObj, rawObj)
         }
         let single = try decoder.decode(TaskSummaryDto.self, from: data)
-        return (TaskFormDto(Task: single, Statuses: nil, UserTaskRights: nil), rawObj)
+        return (TaskFormDto(Task: single, Statuses: nil, UserTaskRights: nil), rawObj, rawObj)
+    }
+
+    func fetchTaskTypeRaw(typeId: Int, serviceId: Int) async -> [String: Any]? {
+        guard let req = try? buildRequest(path: "api/tasktype/\(typeId)?serviceid=\(serviceId)") else { return nil }
+        guard let (data, http) = try? await perform(req), (200..<300).contains(http.statusCode) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
     func fetchTaskLifetime(taskId: Int) async throws -> TaskLifetimeResponseDto {
@@ -478,13 +488,28 @@ final class IntraApiClient {
         return tokens
     }
 
-    func updateTask(taskId: Int, statusId: Int?, fileTokens: String?, comment: String?) async throws {
-        let dto = UpdateTaskRequestDto(
-            StatusId: statusId,
-            FileTokens: fileTokens,
-            Comment: comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? comment : nil
-        )
-        let body = try JSONEncoder().encode(dto)
+    func updateTask(
+        taskId: Int,
+        statusId: Int?,
+        fileTokens: String?,
+        comment: String?,
+        customFields: [String: String] = [:],
+        customFieldFallbackNames: [String: String] = [:]
+    ) async throws {
+        func serializeBody(_ fields: [String: String]) throws -> Data {
+            var dict: [String: Any] = [:]
+            if let statusId { dict["StatusId"] = statusId }
+            if let fileTokens, !fileTokens.isEmpty { dict["FileTokens"] = fileTokens }
+            if let cmt = comment?.trimmingCharacters(in: .whitespacesAndNewlines), !cmt.isEmpty {
+                dict["Comment"] = cmt
+            }
+            for (k, v) in fields where !k.isEmpty && !v.isEmpty {
+                dict[k] = v
+            }
+            return try JSONSerialization.data(withJSONObject: dict)
+        }
+
+        let body = try serializeBody(customFields)
         let req = try buildRequest(
             path: "api/task/\(taskId)",
             method: "PUT",
@@ -492,7 +517,26 @@ final class IntraApiClient {
             body: body,
             timeout: 30
         )
-        let (data, http) = try await perform(req)
+        var (data, http) = try await perform(req)
+        if http.statusCode == 400 && !customFieldFallbackNames.isEmpty {
+            var swapped = customFields
+            var changed = false
+            for (k, nameVal) in customFieldFallbackNames where swapped[k] != nil && !nameVal.isEmpty && swapped[k] != nameVal {
+                swapped[k] = nameVal
+                changed = true
+            }
+            if changed {
+                let fbBody = try serializeBody(swapped)
+                let fbReq = try buildRequest(
+                    path: "api/task/\(taskId)",
+                    method: "PUT",
+                    contentType: "application/json",
+                    body: fbBody,
+                    timeout: 30
+                )
+                (data, http) = try await perform(fbReq)
+            }
+        }
         guard (200..<300).contains(http.statusCode) else {
             var msg = "Ошибка сохранения заявки (HTTP \(http.statusCode))"
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

@@ -6,6 +6,7 @@ import com.lantaservice.intra.data.geo.GeoCandidate
 import com.lantaservice.intra.data.geo.GeoSource
 import com.lantaservice.intra.data.geo.ParsedRussianAddress
 import com.lantaservice.intra.data.geo.ReverseGeocoderParser
+import com.lantaservice.intra.data.model.IntraCustomFieldsLogic
 import com.lantaservice.intra.data.model.PendingPhoto
 import com.lantaservice.intra.data.model.PhotoDocumentType
 import com.lantaservice.intra.data.model.PhotoDocumentTypeLock
@@ -14,7 +15,11 @@ import com.lantaservice.intra.data.model.TaskListResponseDto
 import com.lantaservice.intra.data.model.TaskSaveValidator
 import com.lantaservice.intra.data.model.TaskStatusDto
 import com.lantaservice.intra.data.model.TaskStatusSimpleViewDto
+import com.lantaservice.intra.data.model.TaskTypeComboBoxOption
+import com.lantaservice.intra.data.model.TaskTypeFieldDef
+import com.lantaservice.intra.data.model.TicketFilter
 import com.lantaservice.intra.data.model.TicketItem
+import com.lantaservice.intra.data.model.TicketPartItemRow
 import com.lantaservice.intra.data.model.UpdateTaskRequestDto
 import com.lantaservice.intra.data.model.extractFileTokens
 import com.lantaservice.intra.data.model.extractFileTokensFromRaw
@@ -2444,5 +2449,157 @@ class IntraLogicTest {
         assertEquals(setOf(18), IntraRepository.findDocumentRequiredStatusIds(statuses))
         assertEquals(setOf(40, 41), IntraRepository.findClosedStatusIds(statuses))
         assertTrue(IntraRepository.isDirectRepairedEligibleStatus("Требуется документ"))
+    }
+
+    @Test
+    fun warehouseSelectorClassifiesAll22WarehousesAndAutoSelectsEngineer() {
+        val rawNames = listOf(
+            "Даулеткалиев Ерлан Сагидулаевич (Оренбург) УТ0000114",
+            "Самара СЦ оборудование для сдачи в аренду УТ0000151",
+            "Согаз (СЦ МСК, Москва, Академика Сахарова, д. 10) УТ0000086",
+            "Склад УСИ РусГидро Власова 51 УТ0000250",
+            "Согаз Мед (СЦ МСК, Москва, 2й Южнопортовый проезд УТ0000087",
+            "Промсвязьбанк (Москва ,Балчуг 3/2 /Садовническая) УТ0000228",
+            "Согаз (г.Москва,Доброслободская 19) УТ0000243",
+            "Промсвязьбанк (Москва, Нижегородская, д. 70) УТ0000326",
+            "Р-Климат (СЦ МСК, Киржач, ул. Первомайская, д.1) УТ0000092",
+            "Промсвязьбанк (СЦ МСК, Славянская пл 2/5) УТ0000213",
+            "Коденко Сергей Евгеньевич - Ростов-на-Дону (УСИ) УТ0000321",
+            "Шарапов Павел Алексеевич (УСИ) УТ0000288",
+            "Качалов Иван (ОТС Сыктывкар) УТ0000245",
+            "Хакасия ОТС УТ0000170",
+            "Аврамович Эдуард Валерьевич (ОТС) УТ0000229",
+            "Заблоцкий Андрей Николаевич (УСИ) УТ0000301",
+            "Белоусов Анатолий Алексеевич (ОТС) УТ0000227",
+            "Мельников Анатолий Викторович (Екатеринбург) УТ0000100",
+            "Краснодар оборудование для сдачи в аренду УТ0000056",
+            "Низамутдинов Ренат Сагетдинович (СЦ Краснодар ) УТ0000255",
+            "Максименко Владислав Иванович (УСИ) УТ0000265",
+            "Р-Климат (СЦ МСК, Москва, ул.Нарвская, д.21) УТ0000091"
+        )
+        val field = TaskTypeFieldDef(
+            id = 88,
+            name = "Инженер ОТС",
+            fieldTypeId = 5,
+            options = rawNames.mapIndexed { idx, s -> TaskTypeComboBoxOption(id = 100 + idx, name = s) }
+        )
+
+        // 1. Single match -> auto-selected
+        val singleRes = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField = field,
+            currentRawValue = null,
+            engineerDisplayName = "Даулеткалиев Ерлан",
+            otherWarehouse = false
+        )
+        assertTrue(singleRes.autoSelected)
+        assertEquals(1, singleRes.visibleOptions.size)
+        assertTrue(singleRes.selectedOption!!.name.startsWith("Даулеткалиев Ерлан"))
+
+        // 2. Two warehouses for same engineer -> NO auto-select, list shows both
+        val fieldDup = field.copy(
+            options = field.options + TaskTypeComboBoxOption(id = 999, name = "Даулеткалиев Ерлан (Резерв) УТ0000999")
+        )
+        val multiRes = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField = fieldDup,
+            currentRawValue = null,
+            engineerDisplayName = "Даулеткалиев Ерлан Сагидулаевич",
+            otherWarehouse = false
+        )
+        assertFalse(multiRes.autoSelected)
+        assertNull(multiRes.selectedOption)
+        assertEquals(2, multiRes.visibleOptions.size)
+
+        // 3. No personal warehouse -> show ONLY general warehouses (12 items out of 22)
+        val noMatchRes = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField = field,
+            currentRawValue = null,
+            engineerDisplayName = "Воробьёва Ксения",
+            otherWarehouse = false
+        )
+        assertFalse(noMatchRes.autoSelected)
+        assertNull(noMatchRes.selectedOption)
+        assertTrue(noMatchRes.usingGeneralFallback)
+        assertEquals(12, noMatchRes.visibleOptions.size)
+        assertTrue(noMatchRes.visibleOptions.none { it.name.contains("Шарапов") || it.name.contains("Низамутдинов") })
+        assertTrue(noMatchRes.visibleOptions.any { it.name.contains("Согаз Мед") })
+        assertTrue(noMatchRes.visibleOptions.any { it.name.contains("Хакасия ОТС") })
+
+        // 4. "Другой склад" checked -> all 22 options unlocked
+        val unlocked = IntraCustomFieldsLogic.resolveWarehouseSelection(
+            warehouseField = field,
+            currentRawValue = null,
+            engineerDisplayName = "Воробьёва Ксения",
+            otherWarehouse = true
+        )
+        assertEquals(22, unlocked.visibleOptions.size)
+    }
+
+    @Test
+    fun customFieldsParserPartsPayload30DayFilterAndSmartTabsWork() {
+        val sampleJson = json.parseToJsonElement(
+            """
+            {
+              "Task": {
+                "Id": 723028,
+                "Field101": "RM1-8808; RM2-5555",
+                "Field102": "УТ0001; УТ0002",
+                "Field103": "1; 2",
+                "Data": "<Data><field id=\"105\">100</field></Data>"
+              },
+              "TaskType": {
+                "Id": 12,
+                "Name": "Выездной",
+                "TaskTypeFields": [
+                  {"Id": 100, "Name": "ОТС", "FieldTypeId": 5, "TaskTypeComboBoxes": []},
+                  {"Id": 101, "Name": "Парт-номер (артикул)", "FieldTypeId": 1},
+                  {"Id": 102, "Name": "УТ", "FieldTypeId": 1},
+                  {"Id": 103, "Name": "Количество", "FieldTypeId": 7},
+                  {"Id": 105, "Name": "Инженер ОТС", "FieldTypeId": 5, "TaskTypeComboBoxes": [
+                    {"Id": 100, "Name": "Качалов Иван (ОТС Сыктывкар) УТ0000245"},
+                    {"Id": 101, "Name": "Хакасия ОТС УТ0000170"}
+                  ]}
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+
+        val defs = IntraCustomFieldsLogic.parseTaskTypeFields(sampleJson)
+        val vals = IntraCustomFieldsLogic.extractCustomFieldValues(sampleJson)
+        val meta = IntraCustomFieldsLogic.resolveCustomFieldsMeta(12, 3, "Выездной", defs, vals)
+        assertEquals(105, meta.warehouseField?.id) // Must pick "Инженер ОТС", NOT "ОТС"!
+        assertEquals(101, meta.partNumberField?.id)
+        assertEquals(102, meta.utField?.id)
+        assertEquals(103, meta.quantityField?.id)
+
+        val rows = IntraCustomFieldsLogic.parsePartRowsFromFields(meta)
+        assertEquals(2, rows.size)
+        assertEquals("RM1-8808", rows[0].partNumber)
+        assertEquals("УТ0002", rows[1].ut)
+        assertEquals("2", rows[1].quantity)
+
+        val payload = IntraCustomFieldsLogic.buildCustomFieldsUpdatePayload(
+            meta = meta,
+            partRows = listOf(
+                TicketPartItemRow(partNumber = "CF217A", ut = "УТ0009", quantity = "3"),
+                TicketPartItemRow(partNumber = "RM1-0001", ut = "УТ0010", quantity = "1")
+            ),
+            warehouseOption = TaskTypeComboBoxOption(id = 100, name = "Качалов Иван (ОТС Сыктывкар) УТ0000245"),
+            includeWarehouse = true
+        )
+        assertEquals("CF217A; RM1-0001", payload.fieldValues["Field101"])
+        assertEquals("УТ0009; УТ0010", payload.fieldValues["Field102"])
+        assertEquals("3\n1", payload.fieldValues["Field103"])
+        assertEquals("100", payload.fieldValues["Field105"])
+        assertEquals("Качалов Иван (ОТС Сыктывкар) УТ0000245", payload.comboNameFallbacks["Field105"])
+
+        val nowMs = 1_796_307_200_000L // ~2026-12-03
+        assertTrue(IntraCustomFieldsLogic.isWithinLast30Days("2026-11-25T10:00:00", null, nowMs))
+        assertFalse(IntraCustomFieldsLogic.isWithinLast30Days("2026-10-01T10:00:00", null, nowMs))
+        assertEquals(3, IntraCustomFieldsLogic.thirtyDaysAgoIsoDate(nowMs).split("-").size)
+
+        assertTrue(IntraCustomFieldsLogic.resolveTabForFilter(TicketFilter.CLOSED, false))
+        assertFalse(IntraCustomFieldsLogic.resolveTabForFilter(TicketFilter.REQUIRES_DOCUMENT, true))
+        assertTrue(IntraCustomFieldsLogic.resolveTabForFilter(TicketFilter.OBSERVER, false, observerOpenCount = 0, observerDoneCount = 2))
     }
 }

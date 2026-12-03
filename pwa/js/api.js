@@ -8,6 +8,7 @@ import {
   encodeBasicAuth,
   enrichToStatuses,
   extractFileTokensFromRaw,
+  extractCustomFieldValues,
   extractRawTaskAddress,
   extractTicketAddress,
   findBestRepairedTarget,
@@ -19,6 +20,7 @@ import {
   isDirectRepairedEligibleStatus,
   isOverdueDate,
   isVpnBlockedHttpStatus,
+  isWithinLast30Days,
   mergeActiveWithAppCompletedRepaired,
   mergeStatusMaps,
   normalizeStatusName,
@@ -26,8 +28,11 @@ import {
   parseLifetimeEvent,
   parsePaginator,
   parseTaskStatusesFlexible,
+  parseTaskTypeFields,
   prioritizeStatusTransitions,
-  stripHtmlToText
+  resolveCustomFieldsMeta,
+  stripHtmlToText,
+  thirtyDaysAgoIsoDate
 } from './formatters.js';
 import { reverseGeocodeSnapshot } from './geo.js';
 import { StorageService } from './storage.js';
@@ -48,6 +53,7 @@ export class IntraRepository {
     this.statusesById = new Map();
     this.hasFullStatusCatalog = false;
     this.detailCache = new Map();
+    this.taskTypeFieldsCache = new Map();
     this._mergeStatuses(StorageService.loadStatusCatalog(), { persist: false });
     const hintedRepaired = StorageService.loadRepairedStatusHint();
     if (hintedRepaired) {
@@ -298,7 +304,7 @@ export class IntraRepository {
     return StorageService.loadRepairedStatusHint();
   }
 
-  async _fetchTasksPaged({ executorId = null, observerId = null, statusIds = [], archive = null, maxPages = 8 }) {
+  async _fetchTasksPaged({ executorId = null, observerId = null, statusIds = [], archive = null, changedMoreThan = null, maxPages = 8 }) {
     const params = [];
     if (executorId != null) params.push(`ExecutorIds=${encodeURIComponent(String(executorId))}`);
     if (observerId != null) params.push(`ObserverIds=${encodeURIComponent(String(observerId))}`);
@@ -307,6 +313,9 @@ export class IntraRepository {
     }
     if (archive === true || archive === false) {
       params.push(`archive=${archive ? 'true' : 'false'}`);
+    }
+    if (changedMoreThan) {
+      params.push(`ChangedMoreThan=${encodeURIComponent(String(changedMoreThan))}`);
     }
     params.push('include=status,priority,service');
     params.push(`sort=${encodeURIComponent('Changed desc')}`);
@@ -411,20 +420,54 @@ export class IntraRepository {
       .filter((s) => isAllowedListStatusName(s.Name))
       .map((s) => s.Id);
 
-    const allTasks = await this._fetchTasksPaged({
-      executorId: this.session.userId,
-      statusIds: targetIds,
-      maxPages: 8
-    });
+    const repairedIds = statuses
+      .filter((s) => normalizeStatusName(s.Name).includes(REPAIRED_STATUS_KEYWORD))
+      .map((s) => s.Id);
+    const closedIds = findClosedStatusIds(statuses);
+    const completedStatusIds = Array.from(new Set([...repairedIds, ...closedIds]));
+    const since30 = thirtyDaysAgoIsoDate();
+
+    const [allTasks, compLive, compArch] = await Promise.all([
+      this._fetchTasksPaged({
+        executorId: this.session.userId,
+        statusIds: targetIds,
+        maxPages: 8
+      }),
+      completedStatusIds.length > 0
+        ? this._fetchTasksPaged({
+            executorId: this.session.userId,
+            statusIds: completedStatusIds,
+            archive: false,
+            changedMoreThan: since30,
+            maxPages: 3
+          }).catch(() => [])
+        : Promise.resolve([]),
+      completedStatusIds.length > 0
+        ? this._fetchTasksPaged({
+            executorId: this.session.userId,
+            statusIds: completedStatusIds,
+            archive: true,
+            changedMoreThan: since30,
+            maxPages: 3
+          }).catch(() => [])
+        : Promise.resolve([])
+    ]);
 
     const activeItems = this._buildItemsFromTasks(allTasks, {
       applyAllowedStatusFilter: true,
       includeClosed: false
     });
+    const serverCompletedItems = this._buildItemsFromTasks([...compLive, ...compArch], {
+      applyAllowedStatusFilter: false,
+      includeClosed: true
+    })
+      .filter((t) => isWithinLast30Days(t.changedRaw, t.changedText))
+      .map((t) => ({ ...t, hasHadRepairedStatus: true, isLifetimeChecked: true }));
 
     StorageService.saveTicketCache(this.session.userId, activeItems);
-    const completed = StorageService.loadAppCompletedRepaired(this.session.userId);
-    return mergeActiveWithAppCompletedRepaired(activeItems, completed);
+    const localCompleted = StorageService.loadAppCompletedRepaired(this.session.userId)
+      .filter((t) => isWithinLast30Days(t.changedRaw, t.changedText));
+    return mergeActiveWithAppCompletedRepaired(activeItems, [...serverCompletedItems, ...localCompleted]);
   }
 
   async loadFilteredTickets(filter = 'ALL') {
@@ -458,24 +501,36 @@ export class IntraRepository {
       });
       return this._buildItemsFromTasks(tasks, {
         applyAllowedStatusFilter: false,
-        includeClosed: false,
+        includeClosed: true,
         isObserverFlag: true
-      });
+      }).map((item) => {
+        const k = normalizeStatusName(item.statusName);
+        const isDone = item.hasHadRepairedStatus || item.isClosed || k.includes('закрыт') || k.includes('отменен') || k.includes('отменён');
+        if (isDone) {
+          return isWithinLast30Days(item.changedRaw, item.changedText)
+            ? { ...item, hasHadRepairedStatus: true, isLifetimeChecked: true }
+            : null;
+        }
+        return item;
+      }).filter(Boolean);
     }
 
     if (filter === 'CLOSED') {
       const closedIds = findClosedStatusIds(statuses);
+      const since30 = thirtyDaysAgoIsoDate();
       const [archTasks, liveTasks] = await Promise.all([
         this._fetchTasksPaged({
           executorId: this.session.userId,
           statusIds: closedIds,
           archive: true,
+          changedMoreThan: since30,
           maxPages: 3
         }).catch(() => []),
         this._fetchTasksPaged({
           executorId: this.session.userId,
           statusIds: closedIds,
           archive: false,
+          changedMoreThan: since30,
           maxPages: 3
         }).catch(() => [])
       ]);
@@ -486,8 +541,9 @@ export class IntraRepository {
       });
       return built.filter((t) => {
         const k = normalizeStatusName(t.statusName);
-        return t.isClosed || k.includes('закрыт') || k.includes('отменен') || k.includes('отменён');
-      });
+        return (t.isClosed || k.includes('закрыт') || k.includes('отменен') || k.includes('отменён')) &&
+          isWithinLast30Days(t.changedRaw, t.changedText);
+      }).map((t) => ({ ...t, hasHadRepairedStatus: true, isClosed: true, isLifetimeChecked: true }));
     }
 
     return this.loadOpenTickets();
@@ -594,13 +650,16 @@ export class IntraRepository {
         item.categories || '',
         item.serviceName || '',
         item.typeName || ''
-      )
+      ),
+      typeId: null,
+      serviceId: null,
+      customFieldsMeta: resolveCustomFieldsMeta()
     };
   }
 
   async loadTicketDetailFast(taskId) {
     if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
-    const detailResp = await this._request(`api/task/${taskId}?include=status,priority,service,usertaskrights`);
+    const detailResp = await this._request(`api/task/${taskId}?include=status,priority,service,usertaskrights,tasktype`);
     if (!detailResp.ok) {
       throw new IntraApiError(`Ошибка загрузки заявки #${taskId} (HTTP ${detailResp.status})`, { status: detailResp.status });
     }
@@ -690,6 +749,33 @@ export class IntraRepository {
     const resolvedCategories = String(taskObj.Categories || '').trim() || cachedTicket?.categories || '';
     const resolvedTypeName = String(taskObj.TypeName || '').trim() || cachedTicket?.typeName || '';
     const resolvedServiceName = String(taskObj.ServiceName || '').trim();
+    const resolvedTypeId = taskObj.TypeId ?? taskObj.TaskTypeId ?? rawDetail?.TaskType?.Id ?? null;
+    const resolvedServiceId = taskObj.ServiceId ?? null;
+
+    let fieldDefs = parseTaskTypeFields(rawDetail);
+    if (fieldDefs.length === 0 && resolvedTypeId != null && resolvedServiceId != null) {
+      const ttKey = `${resolvedServiceId}:${resolvedTypeId}`;
+      fieldDefs = this.taskTypeFieldsCache.get(ttKey) || [];
+      if (fieldDefs.length === 0) {
+        try {
+          const ttResp = await this._request(`api/tasktype/${resolvedTypeId}?serviceid=${resolvedServiceId}`);
+          if (ttResp.ok) {
+            fieldDefs = parseTaskTypeFields(await ttResp.json());
+            if (fieldDefs.length > 0) this.taskTypeFieldsCache.set(ttKey, fieldDefs);
+          }
+        } catch {
+          // Optional fallback
+        }
+      }
+    }
+    const fieldValues = extractCustomFieldValues(rawDetail);
+    const customFieldsMeta = resolveCustomFieldsMeta({
+      typeId: resolvedTypeId,
+      serviceId: resolvedServiceId,
+      typeName: resolvedTypeName,
+      fieldDefs,
+      fieldValues
+    });
 
     const detail = {
       id: taskObj.Id || taskId,
@@ -701,6 +787,9 @@ export class IntraRepository {
       serviceName: resolvedServiceName,
       categories: resolvedCategories,
       typeName: resolvedTypeName,
+      typeId: resolvedTypeId,
+      serviceId: resolvedServiceId,
+      customFieldsMeta,
       isCartridgeCategory: TaskSaveValidator.isCartridgeCategory(
         resolvedCategories,
         resolvedServiceName,
@@ -835,7 +924,16 @@ export class IntraRepository {
     return URL.createObjectURL(blob);
   }
 
-  async _uploadFilesAndPutTask({ taskId, newStatusId, commentText, photos, availableTransitions = [], currentStatusId = null }) {
+  async _uploadFilesAndPutTask({
+    taskId,
+    newStatusId,
+    commentText,
+    photos,
+    availableTransitions = [],
+    currentStatusId = null,
+    customFields = {},
+    customFieldFallbackNames = {}
+  }) {
     let fileTokens = null;
     if (Array.isArray(photos) && photos.length > 0) {
       const formData = new FormData();
@@ -869,13 +967,37 @@ export class IntraRepository {
       FileTokens: fileTokens || null,
       Comment: commentText && String(commentText).trim() ? String(commentText).trim() : null
     };
+    for (const [fk, fv] of Object.entries(customFields || {})) {
+      if (fk && fv != null && String(fv).trim()) {
+        payload[fk] = String(fv).trim();
+      }
+    }
 
-    const putResp = await this._request(`api/task/${taskId}`, {
+    let putResp = await this._request(`api/task/${taskId}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       timeoutMs: 30000
     });
+
+    if (!putResp.ok && putResp.status === 400 && customFieldFallbackNames && Object.keys(customFieldFallbackNames).length > 0) {
+      let swapped = false;
+      const fallbackPayload = { ...payload };
+      for (const [fk, nameVal] of Object.entries(customFieldFallbackNames)) {
+        if (fk in fallbackPayload && nameVal && fallbackPayload[fk] !== nameVal) {
+          fallbackPayload[fk] = nameVal;
+          swapped = true;
+        }
+      }
+      if (swapped) {
+        putResp = await this._request(`api/task/${taskId}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(fallbackPayload),
+          timeoutMs: 30000
+        });
+      }
+    }
 
     if (!putResp.ok) {
       if (newStatusId != null && [400, 403].includes(putResp.status) && Array.isArray(availableTransitions) && availableTransitions.length > 0) {
@@ -957,7 +1079,9 @@ export class IntraRepository {
     serialMatchNote,
     pendingPhotos,
     geoSnapshot,
-    noAccess = false
+    noAccess = false,
+    customFields = {},
+    customFieldFallbackNames = {}
   }) {
     if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
 
@@ -989,7 +1113,9 @@ export class IntraRepository {
         commentText: fullComment,
         photos: preparedPhotos,
         availableTransitions: detail.availableTransitions || [],
-        currentStatusId: detail.statusId ?? null
+        currentStatusId: detail.statusId ?? null,
+        customFields,
+        customFieldFallbackNames
       });
       await StorageService.removeOutboxEntry(this.session.userId, detail.id);
       const moved = this._recordCompletedLocallyIfRepaired(detail, newStatusId);
@@ -1020,6 +1146,8 @@ export class IntraRepository {
         serialNumber: serialNumber || '',
         serialMatchNote: serialMatchNote || '',
         noAccess: Boolean(noAccess),
+        customFields: customFields || {},
+        customFieldFallbackNames: customFieldFallbackNames || {},
         photoCounts: counts,
         geoSnapshot: geoSnapshot || null,
         recordedAtEpochMs: nowEpoch,
@@ -1070,7 +1198,9 @@ export class IntraRepository {
             taskId: entry.taskId,
             newStatusId: entry.newStatusId,
             commentText: comment,
-            photos: entry.photos || []
+            photos: entry.photos || [],
+            customFields: entry.customFields || {},
+            customFieldFallbackNames: entry.customFieldFallbackNames || {}
           });
           await StorageService.removeOutboxEntry(this.session.userId, entry.taskId);
           if (entry.ticketSnapshot && entry.newStatusId) {

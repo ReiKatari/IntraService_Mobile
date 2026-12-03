@@ -7,6 +7,7 @@ import com.lantaservice.intra.data.geo.GeoAddressSnapshot
 import com.lantaservice.intra.data.geo.GeoLocationEngine
 import com.lantaservice.intra.data.geo.ReverseGeocoderService
 import com.lantaservice.intra.data.model.CurrentUserDto
+import com.lantaservice.intra.data.model.IntraCustomFieldsLogic
 import com.lantaservice.intra.data.model.IntraErrorDto
 import com.lantaservice.intra.data.model.PendingPhoto
 import com.lantaservice.intra.data.model.PhotoDocumentType
@@ -18,12 +19,13 @@ import com.lantaservice.intra.data.model.TaskSaveValidator
 import com.lantaservice.intra.data.model.TaskStatusDto
 import com.lantaservice.intra.data.model.TaskStatusSimpleViewDto
 import com.lantaservice.intra.data.model.TaskSummaryDto
+import com.lantaservice.intra.data.model.TaskTypeFieldDef
+import com.lantaservice.intra.data.model.TicketCustomFieldsMeta
 import com.lantaservice.intra.data.model.TicketDetail
 import com.lantaservice.intra.data.model.TicketFilter
 import com.lantaservice.intra.data.model.TicketItem
 import com.lantaservice.intra.data.model.TicketLifetimeEvent
 import com.lantaservice.intra.data.model.TicketSaveResult
-import com.lantaservice.intra.data.model.UpdateTaskRequestDto
 import com.lantaservice.intra.data.model.UserSession
 import com.lantaservice.intra.data.model.extractFileTokensFromRaw
 import com.lantaservice.intra.data.network.IntraApiService
@@ -72,7 +74,9 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.asRequestBody
@@ -174,6 +178,7 @@ class IntraRepository(
     private val appCompletedRepairedTickets = ConcurrentHashMap<Int, TicketItem>()
     private val ticketItemCache = ConcurrentHashMap<Int, TicketItem>()
     private val detailCache = ConcurrentHashMap<Int, TicketDetail>()
+    private val taskTypeFieldsCache = ConcurrentHashMap<String, List<TaskTypeFieldDef>>()
 
     fun prewarmDiskCachesAsync() {
         repoScope.launch {
@@ -193,6 +198,10 @@ class IntraRepository(
     fun serverDisplayHost(): String = SessionCredentialsProvider.FIXED_BASE_URL
         .removePrefix("https://")
         .removePrefix("http://")
+
+    fun currentUserDisplayName(): String =
+        (authState.value as? AuthState.Authenticated)?.session?.displayName
+            ?: credentialsProvider.currentSession()?.displayName.orEmpty()
 
     fun loadPrefilledCredentials(): SavedCredentials? = sessionStorage.load()
 
@@ -217,6 +226,7 @@ class IntraRepository(
         statusesById.clear()
         prioritiesById.clear()
         servicesById.clear()
+        taskTypeFieldsCache.clear()
         statusesLastLoadedAtMs = 0L
         hasFullStatusCatalog = false
         prewarmedUserId = -1
@@ -600,8 +610,10 @@ class IntraRepository(
         }
         if (appCompletedRepairedTickets.isEmpty()) {
             loadAppCompletedRepairedDiskCache(userId).forEach { item ->
-                appCompletedRepairedTickets[item.id] = item
-                locallyRepairedTaskIds.add(item.id)
+                if (IntraCustomFieldsLogic.isWithinLast30Days(item.changedRaw, item.changedText)) {
+                    appCompletedRepairedTickets[item.id] = item
+                    locallyRepairedTaskIds.add(item.id)
+                }
             }
         }
         if (ticketItemCache.isEmpty()) {
@@ -877,13 +889,75 @@ class IntraRepository(
             prioritiesById.putAll(mergedPriorities)
             servicesById.putAll(mergedServices)
             val allRepairedIds = findRepairedStatusIds(statusesById.values) + repairedIds
+            val since30Iso = IntraCustomFieldsLogic.thirtyDaysAgoIsoDate()
+            val serverCompletedIds = (allRepairedIds + findClosedStatusIds(statusesById.values))
+                .takeIf { it.isNotEmpty() }
+                ?.joinToString(",")
+            val serverCompletedTasks = if (!serverCompletedIds.isNullOrBlank()) {
+                coroutineScope {
+                    val liveD = async {
+                        runCatching {
+                            fetchPagedFilteredTasks(
+                                executorIds = session.userId.toString(),
+                                observerIds = null,
+                                statusIds = serverCompletedIds,
+                                archive = false,
+                                changedMoreThan = since30Iso,
+                                maxPages = 3,
+                                mergedStatuses = mergedStatuses,
+                                mergedPriorities = mergedPriorities,
+                                mergedServices = mergedServices
+                            )
+                        }.getOrDefault(emptyList())
+                    }
+                    val archD = async {
+                        runCatching {
+                            fetchPagedFilteredTasks(
+                                executorIds = session.userId.toString(),
+                                observerIds = null,
+                                statusIds = serverCompletedIds,
+                                archive = true,
+                                changedMoreThan = since30Iso,
+                                maxPages = 3,
+                                mergedStatuses = mergedStatuses,
+                                mergedPriorities = mergedPriorities,
+                                mergedServices = mergedServices
+                            )
+                        }.getOrDefault(emptyList())
+                    }
+                    liveD.await() + archD.await()
+                }
+            } else {
+                emptyList()
+            }
 
-            val initialItems = buildTicketItems(
+            val serverCompletedItems = buildTicketItems(
+                collectedTasks = serverCompletedTasks,
+                mergedStatuses = mergedStatuses,
+                mergedPriorities = mergedPriorities,
+                mergedServices = mergedServices,
+                allRepairedIds = allRepairedIds,
+                applyAllowedStatusFilter = false,
+                includeClosed = true,
+                mergeAppCompleted = false
+            ).filter { item ->
+                IntraCustomFieldsLogic.isWithinLast30Days(item.changedRaw, item.changedText)
+            }.map { item ->
+                item.copy(hasHadRepairedStatus = true, isLifetimeChecked = true)
+            }
+
+            val activeItems = buildTicketItems(
                 collectedTasks = collectedTasks,
                 mergedStatuses = mergedStatuses,
                 mergedPriorities = mergedPriorities,
                 mergedServices = mergedServices,
-                allRepairedIds = allRepairedIds
+                allRepairedIds = allRepairedIds,
+                mergeAppCompleted = false
+            )
+            val initialItems = mergeActiveWithAppCompletedRepaired(
+                activeItems = activeItems,
+                appCompletedItems = serverCompletedItems + appCompletedRepairedTickets.values
+                    .filter { IntraCustomFieldsLogic.isWithinLast30Days(it.changedRaw, it.changedText) }
             )
             saveTicketListCache(session.userId, initialItems)
 
@@ -1002,6 +1076,7 @@ class IntraRepository(
                         observerIds = session.userId.toString(),
                         statusIds = null,
                         archive = null,
+                        changedMoreThan = null,
                         maxPages = 5,
                         mergedStatuses = mergedStatuses,
                         mergedPriorities = mergedPriorities,
@@ -1014,10 +1089,23 @@ class IntraRepository(
                         mergedServices = mergedServices,
                         allRepairedIds = findRepairedStatusIds(mergedStatuses.values),
                         applyAllowedStatusFilter = false,
-                        includeClosed = false,
+                        includeClosed = true,
                         isObserverFlag = true,
                         mergeAppCompleted = false
-                    )
+                    ).mapNotNull { item ->
+                        val stKey = normalizeStatusKey(item.statusName)
+                        val isDone = item.hasHadRepairedStatus || item.isClosed ||
+                            stKey.contains("закрыт") || stKey.contains("отменен") || stKey.contains("отменён")
+                        if (isDone) {
+                            if (IntraCustomFieldsLogic.isWithinLast30Days(item.changedRaw, item.changedText)) {
+                                item.copy(hasHadRepairedStatus = true, isLifetimeChecked = true)
+                            } else {
+                                null
+                            }
+                        } else {
+                            item
+                        }
+                    }
                     return@withContext Result.success(TicketListSnapshot(items, isResolvingHistory = false))
                 }
 
@@ -1025,6 +1113,7 @@ class IntraRepository(
                     val closedIdsCsv = findClosedStatusIds(catalogValues)
                         .takeIf { it.isNotEmpty() }
                         ?.joinToString(",")
+                    val since30Iso = IntraCustomFieldsLogic.thirtyDaysAgoIsoDate()
                     val pair = coroutineScope {
                         val archDeferred = async {
                             runCatching {
@@ -1033,6 +1122,7 @@ class IntraRepository(
                                     observerIds = null,
                                     statusIds = closedIdsCsv,
                                     archive = true,
+                                    changedMoreThan = since30Iso,
                                     maxPages = 3,
                                     mergedStatuses = mergedStatuses,
                                     mergedPriorities = mergedPriorities,
@@ -1047,6 +1137,7 @@ class IntraRepository(
                                     observerIds = null,
                                     statusIds = closedIdsCsv,
                                     archive = false,
+                                    changedMoreThan = since30Iso,
                                     maxPages = 3,
                                     mergedStatuses = mergedStatuses,
                                     mergedPriorities = mergedPriorities,
@@ -1068,7 +1159,10 @@ class IntraRepository(
                         mergeAppCompleted = false
                     ).filter { t ->
                         val stKey = normalizeStatusKey(t.statusName)
-                        t.isClosed || stKey.contains("закрыт") || stKey.contains("отменен") || stKey.contains("отменён")
+                        (t.isClosed || stKey.contains("закрыт") || stKey.contains("отменен") || stKey.contains("отменён")) &&
+                            IntraCustomFieldsLogic.isWithinLast30Days(t.changedRaw, t.changedText)
+                    }.map { t ->
+                        t.copy(hasHadRepairedStatus = true, isClosed = true, isLifetimeChecked = true)
                     }
                     return@withContext Result.success(TicketListSnapshot(allItems, isResolvingHistory = false))
                 }
@@ -1085,6 +1179,7 @@ class IntraRepository(
         observerIds: String?,
         statusIds: String?,
         archive: Boolean?,
+        changedMoreThan: String? = null,
         maxPages: Int,
         mergedStatuses: LinkedHashMap<Int, TaskStatusDto>,
         mergedPriorities: LinkedHashMap<Int, TaskPriorityDto>,
@@ -1095,6 +1190,7 @@ class IntraRepository(
             observerIds = observerIds,
             statusIds = statusIds,
             archive = archive,
+            changedMoreThan = changedMoreThan,
             pageSize = 200,
             page = 1
         )
@@ -1116,6 +1212,7 @@ class IntraRepository(
                         observerIds = observerIds,
                         statusIds = statusIds,
                         archive = archive,
+                        changedMoreThan = changedMoreThan,
                         pageSize = 200,
                         page = p
                     )
@@ -1356,6 +1453,37 @@ class IntraRepository(
                 serviceName = serviceName,
                 typeName = resolvedTypeName
             )
+            val resolvedTypeId = task.typeId
+                ?: task.taskTypeId
+                ?: (rawJson as? JsonObject)?.let { root ->
+                    val tObj = (root["Task"] as? JsonObject) ?: root
+                    tObj.intField("TypeId") ?: tObj.intField("TaskTypeId")
+                }
+            val resolvedServiceId = task.serviceId
+            var resolvedFieldDefs = IntraCustomFieldsLogic.parseTaskTypeFields(rawJson)
+            if (resolvedFieldDefs.isEmpty() && resolvedTypeId != null && resolvedServiceId != null) {
+                val ttKey = "$resolvedServiceId:$resolvedTypeId"
+                resolvedFieldDefs = taskTypeFieldsCache[ttKey] ?: run {
+                    val fetchedDefs = runCatching {
+                        val ttResp = api.getTaskType(taskTypeId = resolvedTypeId, serviceId = resolvedServiceId)
+                        if (ttResp.isSuccessful) {
+                            ttResp.body()?.let(IntraCustomFieldsLogic::parseTaskTypeFields).orEmpty()
+                        } else emptyList()
+                    }.getOrDefault(emptyList())
+                    if (fetchedDefs.isNotEmpty()) {
+                        taskTypeFieldsCache[ttKey] = fetchedDefs
+                    }
+                    fetchedDefs
+                }
+            }
+            val customFieldValues = IntraCustomFieldsLogic.extractCustomFieldValues(rawJson)
+            val customFieldsMeta = IntraCustomFieldsLogic.resolveCustomFieldsMeta(
+                typeId = resolvedTypeId,
+                serviceId = resolvedServiceId,
+                typeName = resolvedTypeName,
+                fieldDefs = resolvedFieldDefs,
+                fieldValues = customFieldValues
+            )
 
             val detail = TicketDetail(
                 id = task.id,
@@ -1387,7 +1515,10 @@ class IntraRepository(
                 availableTransitions = availableTransitions,
                 categories = resolvedCategories,
                 typeName = resolvedTypeName,
-                isCartridgeCategory = isCartridgeCat
+                isCartridgeCategory = isCartridgeCat,
+                typeId = resolvedTypeId,
+                serviceId = resolvedServiceId,
+                customFieldsMeta = customFieldsMeta
             )
             detailCache[task.id] = detail
             ticketItemCache[task.id]?.let { existingItem ->
@@ -1562,7 +1693,7 @@ class IntraRepository(
                 ?: if (needComment) "Перевод статуса инженером" else null
             val putResp = api.updateTask(
                 taskId = taskId,
-                body = UpdateTaskRequestDto(
+                body = buildTaskUpdateJsonObject(
                     statusId = targetStatusId,
                     fileTokens = null,
                     comment = effectiveComment
@@ -1607,6 +1738,8 @@ class IntraRepository(
         geoSnapshot: GeoAddressSnapshot? = null,
         equipmentScan: EquipmentScanResult? = null,
         noAccess: Boolean = false,
+        customFields: Map<String, String> = emptyMap(),
+        customFieldFallbackNames: Map<String, String> = emptyMap(),
         allowOfflineQueue: Boolean = true,
         forcedRecordedAtText: String? = null,
         onStageChange: (String) -> Unit
@@ -1621,7 +1754,7 @@ class IntraRepository(
         val recordedAtText = DateAndTextFormatter.formatLocalDateTime(LocalDateTime.now())
         val trimmedComment = comment.trim()
         val cleanCounter = counterValue.trim()
-        if (newStatusId == null && pendingPhotos.isEmpty() && trimmedComment.isEmpty() && cleanCounter.isEmpty() && equipmentScan == null && !noAccess) {
+        if (newStatusId == null && pendingPhotos.isEmpty() && trimmedComment.isEmpty() && cleanCounter.isEmpty() && equipmentScan == null && !noAccess && customFields.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Нет изменений для сохранения"))
         }
 
@@ -1664,6 +1797,8 @@ class IntraRepository(
                 newStatusId = newStatusId,
                 photos = effectivePhotos,
                 comment = effectiveComment,
+                customFields = customFields,
+                customFieldFallbackNames = customFieldFallbackNames,
                 onStageChange = onStageChange
             )
 
@@ -1712,7 +1847,9 @@ class IntraRepository(
                     recordedAtText = recordedAtText,
                     lastError = toIntraException(t).message,
                     attemptCount = (getOutboxEntry(taskId)?.attemptCount ?: 0) + 1,
-                    noAccess = noAccess
+                    noAccess = noAccess,
+                    customFields = customFields,
+                    customFieldFallbackNames = customFieldFallbackNames
                 )
                 val allUpdated = PendingOutboxLogic.upsert(outboxStorage.loadAll(), entry)
                 outboxStorage.saveAll(allUpdated)
@@ -1812,6 +1949,8 @@ class IntraRepository(
                             newStatusId = entry.newStatusId,
                             photos = livePhotos,
                             comment = deferredComment,
+                            customFields = entry.customFields,
+                            customFieldFallbackNames = entry.customFieldFallbackNames,
                             onStageChange = {}
                         )
 
@@ -1869,6 +2008,8 @@ class IntraRepository(
         newStatusId: Int?,
         photos: List<PendingPhoto>,
         comment: String,
+        customFields: Map<String, String> = emptyMap(),
+        customFieldFallbackNames: Map<String, String> = emptyMap(),
         onStageChange: (String) -> Unit
     ) {
         var fileTokens: String? = null
@@ -1907,18 +2048,38 @@ class IntraRepository(
         }
 
         val trimmedComment = comment.trim().takeIf { it.isNotEmpty() }
-        if (newStatusId == null && fileTokens == null && trimmedComment == null) {
+        if (newStatusId == null && fileTokens == null && trimmedComment == null && customFields.isEmpty()) {
             throw IllegalArgumentException("Нет изменений для сохранения")
         }
 
         onStageChange("Сохранение заявки...")
-        val updateDto = UpdateTaskRequestDto(
+        var updatePayload = buildTaskUpdateJsonObject(
             statusId = newStatusId,
             fileTokens = fileTokens,
-            comment = trimmedComment
+            comment = trimmedComment,
+            customFields = customFields
         )
 
-        val putResp = api.updateTask(taskId = taskId, body = updateDto)
+        var putResp = api.updateTask(taskId = taskId, body = updatePayload)
+        if (!putResp.isSuccessful && putResp.code() == 400 && customFieldFallbackNames.isNotEmpty()) {
+            val fallbackFields = LinkedHashMap(customFields).apply {
+                customFieldFallbackNames.forEach { (k, nameVal) ->
+                    if (containsKey(k) && nameVal.isNotBlank()) {
+                        put(k, nameVal)
+                    }
+                }
+            }
+            if (fallbackFields != customFields) {
+                putResp.body()?.close()
+                updatePayload = buildTaskUpdateJsonObject(
+                    statusId = newStatusId,
+                    fileTokens = fileTokens,
+                    comment = trimmedComment,
+                    customFields = fallbackFields
+                )
+                putResp = api.updateTask(taskId = taskId, body = updatePayload)
+            }
+        }
         if (!putResp.isSuccessful) {
             val failCode = putResp.code()
             val failMsg = parseErrorMessage(putResp)
@@ -1946,7 +2107,7 @@ class IntraRepository(
                     if (stepRes.isFailure) break
 
                     onStageChange("Перевод в «Починил»...")
-                    val retryResp = api.updateTask(taskId = taskId, body = updateDto)
+                    val retryResp = api.updateTask(taskId = taskId, body = updatePayload)
                     if (retryResp.isSuccessful) {
                         retryResp.body()?.close()
                         return
@@ -1975,6 +2136,22 @@ class IntraRepository(
             throw IntraHttpException(failCode, failMsg)
         }
         putResp.body()?.close()
+    }
+
+    private fun buildTaskUpdateJsonObject(
+        statusId: Int?,
+        fileTokens: String?,
+        comment: String?,
+        customFields: Map<String, String> = emptyMap()
+    ): JsonObject = buildJsonObject {
+        if (statusId != null) put("StatusId", statusId)
+        if (!fileTokens.isNullOrBlank()) put("FileTokens", fileTokens)
+        if (!comment.isNullOrBlank()) put("Comment", comment)
+        customFields.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) {
+                put(k, v)
+            }
+        }
     }
 
     private fun markLocalRepairedIfNeeded(

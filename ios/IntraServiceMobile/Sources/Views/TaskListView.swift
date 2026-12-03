@@ -33,20 +33,18 @@ struct TaskListView: View {
                 t.descriptionPreview.lowercased().contains(q)
         }
 
-        if repository.selectedFilter != .all {
-            let list = repository.filteredListTickets.filter(matches)
-            return (list.count, 0, list)
-        }
+        let sourceList = repository.selectedFilter == .all ? repository.tickets : repository.filteredListTickets
 
         var openCount = 0
         var doneCount = 0
         var openList: [TicketItem] = []
         var doneList: [TicketItem] = []
 
-        for t in repository.tickets {
-            if t.hasHadRepairedStatus { doneCount += 1 } else { openCount += 1 }
+        for t in sourceList {
+            let isDone = t.hasHadRepairedStatus || t.isClosed
+            if isDone { doneCount += 1 } else { openCount += 1 }
             if matches(t) {
-                if t.hasHadRepairedStatus { doneList.append(t) } else { openList.append(t) }
+                if isDone { doneList.append(t) } else { openList.append(t) }
             }
         }
         return (openCount, doneCount, selectedTab == .hadRepaired ? doneList : openList)
@@ -182,15 +180,13 @@ struct TaskListView: View {
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
 
-            if repository.selectedFilter == .all {
-                HStack(spacing: 8) {
-                    tabButton(title: "В работе", count: stats.totalOpen, tab: .withoutRepaired, activeColor: IntraColors.brandPrimary)
-                    tabButton(title: "Выполнено", count: stats.totalDone, tab: .hadRepaired, activeColor: IntraColors.emeraldSuccess)
-                }
-                .padding(4)
-                .background(IntraColors.backgroundIce)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+            HStack(spacing: 8) {
+                tabButton(title: "В работе", count: stats.totalOpen, tab: .withoutRepaired, activeColor: IntraColors.brandPrimary)
+                tabButton(title: "Выполнено", count: stats.totalDone, tab: .hadRepaired, activeColor: IntraColors.emeraldSuccess)
             }
+            .padding(4)
+            .background(IntraColors.backgroundIce)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -217,6 +213,11 @@ struct TaskListView: View {
         let active = repository.selectedFilter == filter
         return Button {
             guard repository.selectedFilter != filter || !isLoading else { return }
+            let targetDone = IntraCustomFieldsLogic.resolveTabForFilter(
+                filter: filter,
+                currentTabIsDone: selectedTab == .hadRepaired
+            )
+            selectedTab = targetDone ? .hadRepaired : .withoutRepaired
             repository.selectFilter(filter)
             refresh()
         } label: {
@@ -243,6 +244,13 @@ struct TaskListView: View {
         let active = selectedTab == tab
         return Button {
             selectedTab = tab
+            if tab == .withoutRepaired && repository.selectedFilter == .closed {
+                repository.selectFilter(.all)
+                refresh()
+            } else if tab == .hadRepaired && repository.selectedFilter == .requiresDocument && filteredTickets.totalDone == 0 {
+                repository.selectFilter(.all)
+                refresh()
+            }
         } label: {
             HStack(spacing: 6) {
                 Text(title).font(.subheadline.weight(.semibold))
@@ -433,6 +441,17 @@ struct TaskListView: View {
         }
         do {
             try await repository.loadFilteredTickets(repository.selectedFilter)
+            if repository.selectedFilter == .observer {
+                let openObs = repository.filteredListTickets.filter { !$0.hasHadRepairedStatus && !$0.isClosed }.count
+                let doneObs = repository.filteredListTickets.filter { $0.hasHadRepairedStatus || $0.isClosed }.count
+                let resolvedDone = IntraCustomFieldsLogic.resolveTabForFilter(
+                    filter: .observer,
+                    currentTabIsDone: selectedTab == .hadRepaired,
+                    observerOpenCount: openObs,
+                    observerDoneCount: doneObs
+                )
+                selectedTab = resolvedDone ? .hadRepaired : .withoutRepaired
+            }
         } catch {
             errorMessage = error.localizedDescription
             showVpnHint = (error as? IntraApiError)?.isVpnBlocked == true

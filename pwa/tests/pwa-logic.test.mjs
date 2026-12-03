@@ -7,10 +7,13 @@ import {
   DeadlineUrgencyDetector,
   PhotoDocumentTypeLock,
   TaskSaveValidator,
+  WarehouseSelectorLogic,
+  buildCustomFieldsUpdatePayload,
   buildSubmissionComment,
   compareSerialWithTicket,
   encodeBasicAuth,
   enrichToStatuses,
+  extractCustomFieldValues,
   extractFileTokensFromRaw,
   extractTicketAddress,
   findBestRepairedTarget,
@@ -19,12 +22,18 @@ import {
   isAllowedListStatusName,
   isDirectRepairedEligibleStatus,
   isVpnBlockedHttpStatus,
+  isWithinLast30Days,
   mergeActiveWithAppCompletedRepaired,
   mergeStatusMaps,
   parsePaginator,
+  parsePartRowsFromFields,
   parseTaskStatusesFlexible,
+  parseTaskTypeFields,
   prioritizeStatusTransitions,
-  statusPillVariant
+  resolveCustomFieldsMeta,
+  resolveTabForFilter,
+  statusPillVariant,
+  thirtyDaysAgoIsoDate
 } from '../js/formatters.js';
 import {
   clusterBoxesIntoRows,
@@ -222,8 +231,8 @@ test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW 
   const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
-  assert.ok(indexHtml.includes('?v=2.5.0'));
-  assert.ok(swJs.includes("'intra-pwa-2.5.0'"));
+  assert.ok(indexHtml.includes('?v=2.6.0'));
+  assert.ok(swJs.includes("'intra-pwa-2.6.0'"));
   assert.ok(swJs.includes("cache: 'no-cache'"));
   assert.ok(swJs.includes('notificationclick'));
 });
@@ -291,4 +300,123 @@ test('2.5.0 cartridge/noAccess validator, comment, deadline alerts, and filters'
   assert.deepEqual(findDocumentRequiredStatusIds(statuses), [18]);
   assert.deepEqual(findClosedStatusIds(statuses), [40]);
   assert.equal(isDirectRepairedEligibleStatus('Требуется документ'), true);
+});
+
+test('2.6.0 warehouse auto-filtering, parts rows, 30-day retention, and smart filter tabs', () => {
+  const names = [
+    'Даулеткалиев Ерлан Сагидулаевич (Оренбург) УТ0000114',
+    'Самара СЦ оборудование для сдачи в аренду УТ0000151',
+    'Согаз (СЦ МСК, Москва, Академика Сахарова, д. 10) УТ0000086',
+    'Склад УСИ РусГидро Власова 51 УТ0000250',
+    'Согаз Мед (СЦ МСК, Москва, 2й Южнопортовый проезд УТ0000087',
+    'Промсвязьбанк (Москва ,Балчуг 3/2 /Садовническая) УТ0000228',
+    'Согаз (г.Москва,Доброслободская 19) УТ0000243',
+    'Промсвязьбанк (Москва, Нижегородская, д. 70) УТ0000326',
+    'Р-Климат (СЦ МСК, Киржач, ул. Первомайская, д.1) УТ0000092',
+    'Промсвязьбанк (СЦ МСК, Славянская пл 2/5) УТ0000213',
+    'Коденко Сергей Евгеньевич - Ростов-на-Дону (УСИ) УТ0000321',
+    'Шарапов Павел Алексеевич (УСИ) УТ0000288',
+    'Качалов Иван (ОТС Сыктывкар) УТ0000245',
+    'Хакасия ОТС УТ0000170',
+    'Аврамович Эдуард Валерьевич (ОТС) УТ0000229',
+    'Заблоцкий Андрей Николаевич (УСИ) УТ0000301',
+    'Белоусов Анатолий Алексеевич (ОТС) УТ0000227',
+    'Мельников Анатолий Викторович (Екатеринбург) УТ0000100',
+    'Краснодар оборудование для сдачи в аренду УТ0000056',
+    'Низамутдинов Ренат Сагетдинович (СЦ Краснодар ) УТ0000255',
+    'Максименко Владислав Иванович (УСИ) УТ0000265',
+    'Р-Климат (СЦ МСК, Москва, ул.Нарвская, д.21) УТ0000091'
+  ];
+  const wField = {
+    id: 105,
+    name: 'Инженер ОТС',
+    fieldTypeId: 5,
+    options: names.map((n, idx) => ({ id: 100 + idx, name: n }))
+  };
+
+  const single = WarehouseSelectorLogic.resolveSelection({
+    warehouseField: wField,
+    engineerDisplayName: 'Даулеткалиев Ерлан',
+    otherWarehouse: false
+  });
+  assert.equal(single.autoSelected, true);
+  assert.equal(single.visibleOptions.length, 1);
+  assert.ok(single.selectedOption.name.startsWith('Даулеткалиев'));
+
+  const multiField = {
+    ...wField,
+    options: [...wField.options, { id: 999, name: 'Даулеткалиев Ерлан (Резерв) УТ0000999' }]
+  };
+  const multi = WarehouseSelectorLogic.resolveSelection({
+    warehouseField: multiField,
+    engineerDisplayName: 'Даулеткалиев Ерлан Сагидулаевич',
+    otherWarehouse: false
+  });
+  assert.equal(multi.autoSelected, false);
+  assert.equal(multi.selectedOption, null);
+  assert.equal(multi.visibleOptions.length, 2);
+
+  const generalOnly = WarehouseSelectorLogic.resolveSelection({
+    warehouseField: wField,
+    engineerDisplayName: 'Воробьёва Ксения',
+    otherWarehouse: false
+  });
+  assert.equal(generalOnly.usingGeneralFallback, true);
+  assert.equal(generalOnly.visibleOptions.length, 12);
+
+  const unlocked = WarehouseSelectorLogic.resolveSelection({
+    warehouseField: wField,
+    engineerDisplayName: 'Воробьёва Ксения',
+    otherWarehouse: true
+  });
+  assert.equal(unlocked.visibleOptions.length, 22);
+
+  const rawJson = {
+    Task: {
+      Id: 723028,
+      Field101: 'CF217A; RM1-0001',
+      Field102: 'УТ01; УТ02',
+      Field103: '2; 1',
+      Data: '<Data><field id="105">100</field></Data>'
+    },
+    TaskType: {
+      Id: 12,
+      TaskTypeFields: [
+        { Id: 100, Name: 'ОТС', FieldTypeId: 5, TaskTypeComboBoxes: [] },
+        { Id: 101, Name: 'Парт-номер (артикул)', FieldTypeId: 1 },
+        { Id: 102, Name: 'УТ', FieldTypeId: 1 },
+        { Id: 103, Name: 'Количество', FieldTypeId: 7 },
+        { Id: 105, Name: 'Инженер ОТС', FieldTypeId: 5, TaskTypeComboBoxes: wField.options.map((o) => ({ Id: o.id, Name: o.name })) }
+      ]
+    }
+  };
+  const meta = resolveCustomFieldsMeta({
+    typeId: 12,
+    serviceId: 3,
+    fieldDefs: parseTaskTypeFields(rawJson),
+    fieldValues: extractCustomFieldValues(rawJson)
+  });
+  assert.equal(meta.warehouseField.id, 105);
+  const parsedRows = parsePartRowsFromFields(meta);
+  assert.equal(parsedRows.length, 2);
+  assert.equal(parsedRows[1].partNumber, 'RM1-0001');
+
+  const payload = buildCustomFieldsUpdatePayload({
+    meta,
+    partRows: parsedRows,
+    warehouseOption: wField.options[0],
+    includeWarehouse: true
+  });
+  assert.equal(payload.fieldValues.Field101, 'CF217A; RM1-0001');
+  assert.equal(payload.fieldValues.Field103, '2\n1');
+  assert.equal(payload.fieldValues.Field105, '100');
+
+  const nowMs = new Date(2026, 11, 3, 12, 0, 0).getTime();
+  assert.equal(isWithinLast30Days('2026-11-25T10:00:00', '', nowMs), true);
+  assert.equal(isWithinLast30Days('2026-10-01T10:00:00', '', nowMs), false);
+  assert.equal(thirtyDaysAgoIsoDate(nowMs).split('-').length, 3);
+
+  assert.equal(resolveTabForFilter('CLOSED', 'WITHOUT_REPAIRED'), 'HAD_REPAIRED');
+  assert.equal(resolveTabForFilter('REQUIRES_DOCUMENT', 'HAD_REPAIRED'), 'WITHOUT_REPAIRED');
+  assert.equal(resolveTabForFilter('OBSERVER', 'WITHOUT_REPAIRED', 0, 3), 'HAD_REPAIRED');
 });
