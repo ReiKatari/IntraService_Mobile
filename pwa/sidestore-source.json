@@ -26,7 +26,7 @@
           "date": "2026-12-04",
           "localizedDescription": "IntraService Mobile 2.9.2: активные заявки больше не пропадают из В работе если сервер оставил их в текущем статусе (добавлена проверка GET после PUT и дожим статуса), а добавление товаров в блок Товары заявки требует заполнения всех 3 полей (Парт-номер, УТ, Количество > 0).",
           "downloadURL": "https://github.com/ReiKatari/IntraService_Mobile/releases/download/v2.9.2/IntraService-Mobile-iOS-2.9.2.ipa",
-          "size": 3067671,
+          "size": 3099153,
           "minOSVersion": "16.0"
         },
         {
