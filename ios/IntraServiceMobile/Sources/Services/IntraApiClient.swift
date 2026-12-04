@@ -29,7 +29,7 @@ enum IntraApiError: LocalizedError {
     var isRecoverableOffline: Bool {
         switch self {
         case .network, .vpnBlocked: return true
-        case .http(let code, _): return code == 408 || code == 429 || code >= 500
+        case .http(let code, _): return code == 408 || code == 429 || code == 502 || code == 503 || code == 504
         default: return false
         }
     }
@@ -478,7 +478,11 @@ final class IntraApiClient {
         )
         let (respData, http) = try await perform(req)
         guard (200..<300).contains(http.statusCode) else {
-            throw IntraApiError.http(http.statusCode, "Ошибка загрузки фото (HTTP \(http.statusCode))")
+            let errRaw = String(data: respData, encoding: .utf8) ?? ""
+            throw IntraApiError.http(
+                http.statusCode,
+                IntraDomainLogic.formatDetailedApiError(status: http.statusCode, rawBody: errRaw, stage: "загрузка фото")
+            )
         }
         let rawText = String(data: respData, encoding: .utf8) ?? ""
         let tokens = IntraDomainLogic.extractFileTokensFromRaw(rawText)
@@ -494,22 +498,32 @@ final class IntraApiClient {
         fileTokens: String?,
         comment: String?,
         customFields: [String: String] = [:],
-        customFieldFallbackNames: [String: String] = [:]
+        customFieldFallbackNames: [String: String] = [:],
+        numericFieldKeys: [String] = [],
+        stageLabel: String = "основное сохранение"
     ) async throws {
-        func serializeBody(_ fields: [String: String]) throws -> Data {
+        let numericSet = Set(numericFieldKeys)
+        func serializeBody(_ fields: [String: String]) throws -> (Data, [String]) {
             var dict: [String: Any] = [:]
             if let statusId { dict["StatusId"] = statusId }
             if let fileTokens, !fileTokens.isEmpty { dict["FileTokens"] = fileTokens }
             if let cmt = comment?.trimmingCharacters(in: .whitespacesAndNewlines), !cmt.isEmpty {
                 dict["Comment"] = cmt
             }
-            for (k, v) in fields where !k.isEmpty && !v.isEmpty {
-                dict[k] = v
+            for (k, v) in fields {
+                let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !k.isEmpty, !trimmed.isEmpty else { continue }
+                if numericSet.contains(k), let intVal = Int(trimmed) {
+                    dict[k] = intVal
+                } else {
+                    dict[k] = trimmed
+                }
             }
-            return try JSONSerialization.data(withJSONObject: dict)
+            let sentKeys = Array(dict.keys).sorted()
+            return (try JSONSerialization.data(withJSONObject: dict), sentKeys)
         }
 
-        let body = try serializeBody(customFields)
+        let (body, firstSentKeys) = try serializeBody(customFields)
         let req = try buildRequest(
             path: "api/task/\(taskId)",
             method: "PUT",
@@ -518,6 +532,8 @@ final class IntraApiClient {
             timeout: 30
         )
         var (data, http) = try await perform(req)
+        var usedKeys = firstSentKeys
+        var effectiveStage = stageLabel
         if http.statusCode == 400 && !customFieldFallbackNames.isEmpty {
             var swapped = customFields
             var changed = false
@@ -526,7 +542,7 @@ final class IntraApiClient {
                 changed = true
             }
             if changed {
-                let fbBody = try serializeBody(swapped)
+                let (fbBody, fbKeys) = try serializeBody(swapped)
                 let fbReq = try buildRequest(
                     path: "api/task/\(taskId)",
                     method: "PUT",
@@ -535,15 +551,21 @@ final class IntraApiClient {
                     timeout: 30
                 )
                 (data, http) = try await perform(fbReq)
+                usedKeys = fbKeys
+                effectiveStage = "замена ID склада на название"
             }
         }
         guard (200..<300).contains(http.statusCode) else {
-            var msg = "Ошибка сохранения заявки (HTTP \(http.statusCode))"
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let serverMsg = obj["Message"] as? String, !serverMsg.isEmpty {
-                msg = serverMsg
-            }
-            throw IntraApiError.http(http.statusCode, msg)
+            let errRaw = String(data: data, encoding: .utf8) ?? ""
+            throw IntraApiError.http(
+                http.statusCode,
+                IntraDomainLogic.formatDetailedApiError(
+                    status: http.statusCode,
+                    rawBody: errRaw,
+                    stage: effectiveStage,
+                    sentKeys: usedKeys
+                )
+            )
         }
     }
 }

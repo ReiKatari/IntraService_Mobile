@@ -47,7 +47,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -356,6 +358,20 @@ fun TaskDetailScreen(
         )
     }
 
+    if (state.showManualColorCounterPrompt) {
+        CounterInputDialog(
+            initialValue = state.colorCounterValue,
+            reasonMessage = state.colorCounterPromptReason,
+            hasAvrPhoto = false,
+            title = "Цветной счётчик копий",
+            inputLabel = "Цветной счётчик",
+            placeholderText = "Например: 42150",
+            defaultSubtitle = "Укажите значение цветного счётчика аппарата для цветных МФУ (будет передано в заявку).",
+            onDismiss = viewModel::dismissManualColorCounterDialog,
+            onConfirm = viewModel::submitManualColorCounter
+        )
+    }
+
     avrCropTargetPhoto?.let { targetPhoto ->
         val savedTemplate = remember(targetPhoto.id) {
             AvrCounterRecognizer.loadAvrTemplateRoi(context)
@@ -656,6 +672,8 @@ fun TaskDetailScreen(
                                 counterValue = state.counterValue,
                                 counterAutoDetected = state.counterAutoDetected,
                                 isRecognizingCounter = state.isRecognizingCounter,
+                                colorCounterValue = state.colorCounterValue,
+                                showColorCounter = state.showColorCounter,
                                 equipmentScan = state.equipmentScan,
                                 expectedSerial = expectedEquipment?.serialNumber.orEmpty(),
                                 noAccess = state.noAccess,
@@ -682,6 +700,9 @@ fun TaskDetailScreen(
                                 onSelectCounterRegion = {
                                     latestPendingAvr?.let { avrCropTargetPhoto = it }
                                 },
+                                onAddColorCounter = viewModel::enableColorCounterAndOpenDialog,
+                                onEditColorCounter = viewModel::openManualColorCounterDialog,
+                                onRemoveColorCounter = viewModel::removeColorCounter,
                                 onEditSerial = { showSerialInputDialog = true },
                                 onRemovePending = viewModel::removePendingPhoto,
                                 onPreviewPending = { pending ->
@@ -1342,6 +1363,10 @@ private fun CounterInputDialog(
     initialValue: String,
     reasonMessage: String?,
     hasAvrPhoto: Boolean = false,
+    title: String = "Счётчик копий (АВР)",
+    inputLabel: String = "Количество копий",
+    placeholderText: String = "Например: 145230",
+    defaultSubtitle: String = "Укажите или скорректируйте количество копий, вписанное в Акт выполненных работ (обязательно для сохранения).",
     onOpenCropDialog: () -> Unit = {},
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
@@ -1370,7 +1395,7 @@ private fun CounterInputDialog(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = "Счётчик копий (АВР)",
+                        text = title,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = IntraColors.TextPrimary
@@ -1378,8 +1403,7 @@ private fun CounterInputDialog(
                 }
 
                 Text(
-                    text = reasonMessage
-                        ?: "Укажите или скорректируйте количество копий, вписанное в Акт выполненных работ (обязательно для сохранения).",
+                    text = reasonMessage ?: defaultSubtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = if (reasonMessage != null) IntraColors.WarningAmber else IntraColors.TextSecondary
                 )
@@ -1391,8 +1415,8 @@ private fun CounterInputDialog(
                     },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text("Количество копий") },
-                    placeholder = { Text("Например: 145230") },
+                    label = { Text(inputLabel) },
+                    placeholder = { Text(placeholderText) },
                     shape = RoundedCornerShape(14.dp),
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Number,
@@ -1932,6 +1956,8 @@ private fun AttachmentsCard(
     counterValue: String,
     counterAutoDetected: Boolean,
     isRecognizingCounter: Boolean,
+    colorCounterValue: String = "",
+    showColorCounter: Boolean = false,
     equipmentScan: EquipmentScanResult? = null,
     expectedSerial: String = "",
     noAccess: Boolean = false,
@@ -1944,6 +1970,9 @@ private fun AttachmentsCard(
     onChangePhotoType: (PendingPhoto) -> Unit,
     onEditCounter: () -> Unit,
     onSelectCounterRegion: () -> Unit = {},
+    onAddColorCounter: () -> Unit = {},
+    onEditColorCounter: () -> Unit = {},
+    onRemoveColorCounter: () -> Unit = {},
     onEditSerial: () -> Unit = {},
     onRemovePending: (String) -> Unit,
     onPreviewPending: (PendingPhoto) -> Unit,
@@ -2144,9 +2173,43 @@ private fun AttachmentsCard(
                                 isRecognizing = isRecognizingCounter,
                                 isSaving = isSaving,
                                 hasAvrPhoto = catPending.isNotEmpty(),
+                                titleLabel = if (showColorCounter) "Чёрно-белый счётчик" else "Счётчик копий",
                                 onEditCounter = onEditCounter,
                                 onSelectRegion = onSelectCounterRegion
                             )
+                            if (showColorCounter) {
+                                AvrColorCounterBanner(
+                                    colorCounterValue = colorCounterValue,
+                                    isSaving = isSaving,
+                                    onEditColorCounter = onEditColorCounter,
+                                    onRemoveColorCounter = onRemoveColorCounter
+                                )
+                            } else {
+                                OutlinedButton(
+                                    onClick = onAddColorCounter,
+                                    enabled = !isSaving,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, IntraColors.BrandPrimary.copy(alpha = 0.35f)),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AddCircleOutline,
+                                        contentDescription = null,
+                                        tint = IntraColors.BrandPrimary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Добавить цветной счётчик",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = IntraColors.BrandPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
                             AvrSerialBanner(
                                 equipmentScan = equipmentScan,
                                 expectedSerial = expectedSerial,
@@ -2557,6 +2620,7 @@ private fun AvrCounterBanner(
     isRecognizing: Boolean,
     isSaving: Boolean,
     hasAvrPhoto: Boolean = false,
+    titleLabel: String = "Счётчик копий",
     onEditCounter: () -> Unit,
     onSelectRegion: () -> Unit = {}
 ) {
@@ -2607,52 +2671,63 @@ private fun AvrCounterBanner(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Top
                 ) {
-                    Text(
-                        text = "Счётчик копий",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (hasCounter) IntraColors.EmeraldDeep.copy(alpha = 0.9f) else IntraColors.WarningAmber
-                    )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        if (hasAvrPhoto) {
-                            Surface(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable(enabled = !isSaving, onClick = onSelectRegion),
-                                shape = RoundedCornerShape(10.dp),
-                                color = IntraColors.BrandPrimary.copy(alpha = 0.12f)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CropFree,
-                                        contentDescription = null,
-                                        tint = IntraColors.BrandPrimary,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = "Область",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = IntraColors.BrandPrimary,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
+                        Text(
+                            text = titleLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (hasCounter) IntraColors.EmeraldDeep.copy(alpha = 0.9f) else IntraColors.WarningAmber
+                        )
+                        if (hasCounter) {
+                            Text(
+                                text = AvrCounterParser.formatCounterDisplay(counterValue),
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                color = IntraColors.EmeraldDeep
+                            )
+                            Text(
+                                text = if (counterAutoDetected) {
+                                    "Автоматически распознан на фото АВР"
+                                } else {
+                                    "Указано инженером вручную"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = IntraColors.EmeraldDeep.copy(alpha = 0.85f)
+                            )
+                        } else {
+                            Text(
+                                text = "Не указан",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = IntraColors.WarningAmber
+                            )
+                            Text(
+                                text = "Определится после фото АВР или нажмите для ввода",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = IntraColors.TextSecondary
+                            )
                         }
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = IntraColors.SurfaceWhite
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
@@ -2666,16 +2741,91 @@ private fun AvrCounterBanner(
                                     text = if (hasCounter) "Изменить" else "Ввести",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (hasCounter) IntraColors.EmeraldDeep else IntraColors.WarningAmber,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
+                            }
+                        }
+                        if (hasAvrPhoto) {
+                            Surface(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = !isSaving, onClick = onSelectRegion),
+                                shape = RoundedCornerShape(10.dp),
+                                color = IntraColors.BrandPrimary.copy(alpha = 0.12f)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CropFree,
+                                        contentDescription = null,
+                                        tint = IntraColors.BrandPrimary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Область",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = IntraColors.BrandPrimary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+}
 
+@Composable
+private fun AvrColorCounterBanner(
+    colorCounterValue: String,
+    isSaving: Boolean,
+    onEditColorCounter: () -> Unit,
+    onRemoveColorCounter: () -> Unit
+) {
+    val hasCounter = TaskSaveValidator.isValidCounter(colorCounterValue)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = !isSaving, onClick = onEditColorCounter),
+        shape = RoundedCornerShape(12.dp),
+        color = if (hasCounter) IntraColors.EmeraldTint else IntraColors.SurfaceWhite,
+        border = BorderStroke(
+            1.dp,
+            if (hasCounter) IntraColors.EmeraldSuccess.copy(alpha = 0.45f) else IntraColors.BrandPrimary.copy(alpha = 0.35f)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Top
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "Цветной счётчик",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (hasCounter) IntraColors.EmeraldDeep.copy(alpha = 0.9f) else IntraColors.BrandPrimary
+                )
                 if (hasCounter) {
                     Text(
-                        text = AvrCounterParser.formatCounterDisplay(counterValue),
+                        text = AvrCounterParser.formatCounterDisplay(colorCounterValue),
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -2684,11 +2834,7 @@ private fun AvrCounterBanner(
                         color = IntraColors.EmeraldDeep
                     )
                     Text(
-                        text = if (counterAutoDetected) {
-                            "Автоматически распознан на фото АВР"
-                        } else {
-                            "Указано инженером вручную"
-                        },
+                        text = "Для цветного аппарата",
                         style = MaterialTheme.typography.labelSmall,
                         color = IntraColors.EmeraldDeep.copy(alpha = 0.85f)
                     )
@@ -2697,13 +2843,72 @@ private fun AvrCounterBanner(
                         text = "Не указан",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                        color = IntraColors.WarningAmber
+                        color = IntraColors.BrandPrimary
                     )
                     Text(
-                        text = "Определится после фото АВР или нажмите для ввода",
+                        text = "Нажмите для ввода цветного счётчика",
                         style = MaterialTheme.typography.labelSmall,
                         color = IntraColors.TextSecondary
                     )
+                }
+            }
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = IntraColors.SurfaceWhite,
+                    border = if (hasCounter) null else BorderStroke(1.dp, IntraColors.BrandPrimary.copy(alpha = 0.25f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = null,
+                            tint = if (hasCounter) IntraColors.EmeraldDeep else IntraColors.BrandPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (hasCounter) "Изменить" else "Ввести",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (hasCounter) IntraColors.EmeraldDeep else IntraColors.BrandPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                Surface(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = !isSaving, onClick = onRemoveColorCounter),
+                    shape = RoundedCornerShape(10.dp),
+                    color = IntraColors.ErrorTint
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = null,
+                            tint = IntraColors.ErrorRed,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Убрать",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = IntraColors.ErrorRed,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
         }
@@ -3129,13 +3334,17 @@ private fun SaveStickyBottomBar(
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = IntraColors.ErrorTint,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 150.dp)
                 ) {
                     Text(
                         text = state.actionMessage.orEmpty(),
                         color = IntraColors.ErrorRed,
                         style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
                     )
                 }
             }
@@ -3149,12 +3358,15 @@ private fun SaveStickyBottomBar(
                     RequirementCheckPill(label = "АВР", satisfied = readiness.hasAvr)
                     if (!readiness.skipTestListAndCounter) {
                         RequirementCheckPill(label = "Тест-лист", satisfied = readiness.hasTestList)
-                        RequirementCheckPill(
-                            label = if (readiness.hasValidCounter) {
+                        val counterPillText = when {
+                            readiness.hasValidCounter && TaskSaveValidator.isValidCounter(state.colorCounterValue) ->
+                                "Счётчик: ${AvrCounterParser.formatCounterDisplay(state.counterValue)} / ${AvrCounterParser.formatCounterDisplay(state.colorCounterValue)}"
+                            readiness.hasValidCounter ->
                                 "Счётчик: ${AvrCounterParser.formatCounterDisplay(state.counterValue)}"
-                            } else {
-                                "Счётчик"
-                            },
+                            else -> "Счётчик"
+                        }
+                        RequirementCheckPill(
+                            label = counterPillText,
                             satisfied = readiness.hasValidCounter
                         )
                     }

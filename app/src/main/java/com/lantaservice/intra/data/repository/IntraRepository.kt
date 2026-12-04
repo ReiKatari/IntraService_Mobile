@@ -2114,11 +2114,14 @@ class IntraRepository(
         pendingPhotos: List<PendingPhoto>,
         comment: String,
         counterValue: String = "",
+        colorCounterValue: String = "",
         geoSnapshot: GeoAddressSnapshot? = null,
         equipmentScan: EquipmentScanResult? = null,
         noAccess: Boolean = false,
         customFields: Map<String, String> = emptyMap(),
         customFieldFallbackNames: Map<String, String> = emptyMap(),
+        numericCustomFieldKeys: Set<String> = emptySet(),
+        extraCustomFieldsCommentLines: List<String> = emptyList(),
         allowOfflineQueue: Boolean = true,
         forcedRecordedAtText: String? = null,
         onStageChange: (String) -> Unit
@@ -2133,7 +2136,8 @@ class IntraRepository(
         val recordedAtText = DateAndTextFormatter.formatLocalDateTime(LocalDateTime.now())
         val trimmedComment = comment.trim()
         val cleanCounter = counterValue.trim()
-        if (newStatusId == null && pendingPhotos.isEmpty() && trimmedComment.isEmpty() && cleanCounter.isEmpty() && equipmentScan == null && !noAccess && customFields.isEmpty()) {
+        val cleanColorCounter = colorCounterValue.trim()
+        if (newStatusId == null && pendingPhotos.isEmpty() && trimmedComment.isEmpty() && cleanCounter.isEmpty() && cleanColorCounter.isEmpty() && equipmentScan == null && !noAccess && customFields.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Нет изменений для сохранения"))
         }
 
@@ -2163,6 +2167,7 @@ class IntraRepository(
         val effectiveComment = buildSubmissionComment(
             userComment = trimmedComment,
             counterValue = cleanCounter,
+            colorCounterValue = cleanColorCounter,
             photos = effectivePhotos,
             geoSnapshot = effectiveGeo,
             equipmentScan = equipmentScan,
@@ -2178,6 +2183,8 @@ class IntraRepository(
                 comment = effectiveComment,
                 customFields = customFields,
                 customFieldFallbackNames = customFieldFallbackNames,
+                numericCustomFieldKeys = numericCustomFieldKeys,
+                extraCustomFieldsCommentLines = extraCustomFieldsCommentLines,
                 onStageChange = onStageChange
             )
 
@@ -2219,6 +2226,7 @@ class IntraRepository(
                     newStatusName = newStatusName ?: newStatusId?.let { statusesById[it]?.name },
                     comment = trimmedComment,
                     counterValue = cleanCounter,
+                    colorCounterValue = cleanColorCounter,
                     geoSnapshot = effectiveGeo,
                     equipmentScan = equipmentScan,
                     photos = stagedPhotos,
@@ -2228,7 +2236,9 @@ class IntraRepository(
                     attemptCount = (getOutboxEntry(taskId)?.attemptCount ?: 0) + 1,
                     noAccess = noAccess,
                     customFields = customFields,
-                    customFieldFallbackNames = customFieldFallbackNames
+                    customFieldFallbackNames = customFieldFallbackNames,
+                    numericCustomFieldKeys = numericCustomFieldKeys,
+                    extraCustomFieldsCommentLines = extraCustomFieldsCommentLines
                 )
                 val allUpdated = PendingOutboxLogic.upsert(outboxStorage.loadAll(), entry)
                 outboxStorage.saveAll(allUpdated)
@@ -2315,6 +2325,7 @@ class IntraRepository(
                     val deferredComment = buildSubmissionComment(
                         userComment = entry.comment,
                         counterValue = entry.counterValue,
+                        colorCounterValue = entry.colorCounterValue,
                         photos = livePhotos,
                         geoSnapshot = resolvedGeo,
                         equipmentScan = entry.equipmentScan,
@@ -2330,6 +2341,8 @@ class IntraRepository(
                             comment = deferredComment,
                             customFields = entry.customFields,
                             customFieldFallbackNames = entry.customFieldFallbackNames,
+                            numericCustomFieldKeys = entry.numericCustomFieldKeys,
+                            extraCustomFieldsCommentLines = entry.extraCustomFieldsCommentLines,
                             onStageChange = {}
                         )
 
@@ -2389,6 +2402,8 @@ class IntraRepository(
         comment: String,
         customFields: Map<String, String> = emptyMap(),
         customFieldFallbackNames: Map<String, String> = emptyMap(),
+        numericCustomFieldKeys: Set<String> = emptySet(),
+        extraCustomFieldsCommentLines: List<String> = emptyList(),
         onStageChange: (String) -> Unit
     ) {
         var fileTokens: String? = null
@@ -2415,13 +2430,13 @@ class IntraRepository(
             if (!uploadResp.isSuccessful) {
                 throw IntraHttpException(
                     uploadResp.code(),
-                    "Ошибка загрузки фото: ${parseErrorMessage(uploadResp)}"
+                    "Ошибка загрузки фото: ${parseErrorMessage(uploadResp, stage = "POST api/TaskFile")}"
                 )
             }
             val rawUpload = uploadResp.body()?.string().orEmpty()
             val tokens = extractFileTokensFromRaw(rawUpload, json)
             if (tokens.isBlank()) {
-                throw IllegalStateException("Сервер не вернул токены загруженных файлов")
+                throw IllegalStateException("Сервер не вернул токены загруженных файлов (POST api/TaskFile)")
             }
             fileTokens = tokens
         }
@@ -2431,104 +2446,247 @@ class IntraRepository(
             throw IllegalArgumentException("Нет изменений для сохранения")
         }
 
-        onStageChange("Сохранение заявки...")
-        var updatePayload = buildTaskUpdateJsonObject(
-            statusId = newStatusId,
-            fileTokens = fileTokens,
-            comment = trimmedComment,
-            customFields = customFields
-        )
-
-        var putResp = api.updateTask(taskId = taskId, body = updatePayload)
-        if (!putResp.isSuccessful && putResp.code() == 400 && customFieldFallbackNames.isNotEmpty()) {
-            val fallbackFields = LinkedHashMap(customFields).apply {
-                customFieldFallbackNames.forEach { (k, nameVal) ->
-                    if (containsKey(k) && nameVal.isNotBlank()) {
-                        put(k, nameVal)
-                    }
+        val retryableServerCodes = setOf(400, 403, 500)
+        val fallbackCommentWithCf = buildList {
+            if (!trimmedComment.isNullOrBlank()) add(trimmedComment)
+            extraCustomFieldsCommentLines.forEach { line ->
+                val clean = line.trim()
+                if (clean.isNotEmpty() && (trimmedComment == null || !trimmedComment.contains(clean))) {
+                    add(clean)
                 }
             }
-            if (fallbackFields != customFields) {
-                putResp.body()?.close()
-                updatePayload = buildTaskUpdateJsonObject(
-                    statusId = newStatusId,
-                    fileTokens = fileTokens,
-                    comment = trimmedComment,
-                    customFields = fallbackFields
+        }.joinToString("\n\n").takeIf { it.isNotEmpty() }
+
+        suspend fun bestEffortPutCustomFieldsOnly() {
+            if (customFields.isEmpty()) return
+            val cfBodyTyped = buildTaskUpdateJsonObject(
+                statusId = null,
+                fileTokens = null,
+                comment = null,
+                customFields = customFields,
+                numericFieldKeys = numericCustomFieldKeys
+            )
+            val r1 = runCatching { api.updateTask(taskId = taskId, body = cfBodyTyped) }.getOrNull()
+            if (r1?.isSuccessful == true) {
+                r1.body()?.close()
+                return
+            }
+            r1?.body()?.close()
+            if (customFieldFallbackNames.isNotEmpty()) {
+                val swapped = LinkedHashMap(customFields).apply {
+                    customFieldFallbackNames.forEach { (k, nameVal) ->
+                        if (containsKey(k) && nameVal.isNotBlank()) put(k, nameVal)
+                    }
+                }
+                val cfBodyNames = buildTaskUpdateJsonObject(
+                    statusId = null,
+                    fileTokens = null,
+                    comment = null,
+                    customFields = swapped
                 )
-                putResp = api.updateTask(taskId = taskId, body = updatePayload)
+                runCatching { api.updateTask(taskId = taskId, body = cfBodyNames) }.getOrNull()?.body()?.close()
             }
         }
-        if (!putResp.isSuccessful) {
-            val failCode = putResp.code()
-            val failMsg = parseErrorMessage(putResp)
-            // If direct PUT to "Починил" hits workflow restriction (400/403), automatically transit
-            // through an allowed intermediate stage ("В работе" / "Направлен СИ") and retry.
+
+        suspend fun fetchFreshTransitions(excludeStatusId: Int?): List<TaskStatusSimpleViewDto> {
+            return runCatching {
+                val freshResp = api.getTaskDetail(taskId)
+                val body = if (freshResp.isSuccessful) freshResp.body() else null
+                if (body != null) {
+                    val form = parseTaskForm(body, json)
+                    statusesById.putAll(mergeStatusCatalog(statusesById, form.statuses))
+                    prioritizeTransitions(
+                        enrichToStatuses(form.userTaskRights?.toStatuses.orEmpty(), statusesById)
+                            .filter { it.id != excludeStatusId && it.name.isNotBlank() }
+                    )
+                } else emptyList()
+            }.getOrDefault(emptyList())
+        }
+
+        suspend fun tryWithWorkflowHops(
+            payload: JsonObject,
+            stageLabel: String
+        ): Triple<Boolean, Int?, String?> {
             val targetIsRepaired = newStatusId != null && isRepairedStatus(
                 statusId = newStatusId,
                 statusName = statusesById[newStatusId]?.name,
                 repairedIds = findRepairedStatusIds(statusesById.values)
             )
-            if (targetIsRepaired && failCode in setOf(400, 403)) {
-                val triedTransitionIds = mutableSetOf<Int>()
-                var currentStatusId = detailCache[taskId]?.statusId
-                var transitions = detailCache[taskId]?.availableTransitions.orEmpty()
+            if (!targetIsRepaired) return Triple(false, null, null)
 
-                for (hop in 0 until 2) {
-                    val intermediate = transitions.firstOrNull {
-                        it.id != currentStatusId && it.id !in triedTransitionIds && isDirectRepairedEligibleStatus(it.name)
-                    } ?: transitions.firstOrNull {
-                        it.id != currentStatusId && it.id !in triedTransitionIds
-                    } ?: break
-                    triedTransitionIds += intermediate.id
-                    onStageChange("Перевод в «${intermediate.name}»...")
-                    val stepRes = transitionTicketStatus(taskId = taskId, targetStatusId = intermediate.id)
-                    if (stepRes.isFailure) break
+            val triedTransitionIds = mutableSetOf<Int>()
+            var currentStatusId = detailCache[taskId]?.statusId
+            var transitions = detailCache[taskId]?.availableTransitions.orEmpty()
+            if (transitions.isEmpty()) {
+                transitions = fetchFreshTransitions(currentStatusId)
+            }
+            var lastErrCode: Int? = null
+            var lastErrMsg: String? = null
+            for (hop in 0 until 2) {
+                val intermediate = transitions.firstOrNull {
+                    it.id != currentStatusId && it.id !in triedTransitionIds && isDirectRepairedEligibleStatus(it.name)
+                } ?: transitions.firstOrNull {
+                    it.id != currentStatusId && it.id !in triedTransitionIds
+                } ?: break
+                triedTransitionIds += intermediate.id
+                onStageChange("Перевод в «${intermediate.name}»...")
+                val stepRes = transitionTicketStatus(taskId = taskId, targetStatusId = intermediate.id)
+                if (stepRes.isFailure) break
 
-                    onStageChange("Перевод в «Починил»...")
-                    val retryResp = api.updateTask(taskId = taskId, body = updatePayload)
-                    if (retryResp.isSuccessful) {
-                        retryResp.body()?.close()
-                        return
-                    }
-                    val retryCode = retryResp.code()
-                    val retryMsg = parseErrorMessage(retryResp)
-                    if (retryCode !in setOf(400, 403) || hop == 1) {
-                        throw IntraHttpException(retryCode, retryMsg)
-                    }
-                    currentStatusId = intermediate.id
-                    // Refresh allowed ToStatuses after advancing intermediate workflow step
-                    transitions = runCatching {
-                        val freshResp = api.getTaskDetail(taskId)
-                        val body = if (freshResp.isSuccessful) freshResp.body() else null
-                        if (body != null) {
-                            val form = parseTaskForm(body, json)
-                            statusesById.putAll(mergeStatusCatalog(statusesById, form.statuses))
-                            prioritizeTransitions(
-                                enrichToStatuses(form.userTaskRights?.toStatuses.orEmpty(), statusesById)
-                                    .filter { it.id != intermediate.id && it.name.isNotBlank() }
-                            )
-                        } else emptyList()
-                    }.getOrDefault(emptyList())
+                onStageChange("Перевод в «Починил»...")
+                val retryResp = api.updateTask(taskId = taskId, body = payload)
+                if (retryResp.isSuccessful) {
+                    retryResp.body()?.close()
+                    return Triple(true, null, null)
+                }
+                val retryCode = retryResp.code()
+                val retryMsg = parseErrorMessage(retryResp, stage = stageLabel, sentKeys = payload.keys)
+                lastErrCode = retryCode
+                lastErrMsg = retryMsg
+                if (retryCode !in retryableServerCodes || hop == 1) {
+                    return Triple(false, lastErrCode, lastErrMsg)
+                }
+                currentStatusId = intermediate.id
+                transitions = fetchFreshTransitions(intermediate.id)
+            }
+            return Triple(false, lastErrCode, lastErrMsg)
+        }
+
+        onStageChange("Сохранение заявки...")
+        // Stage 1: Full PUT (typed numeric JSON for int/combo custom fields)
+        val stage1Payload = buildTaskUpdateJsonObject(
+            statusId = newStatusId,
+            fileTokens = fileTokens,
+            comment = trimmedComment,
+            customFields = customFields,
+            numericFieldKeys = numericCustomFieldKeys
+        )
+        var putResp = api.updateTask(taskId = taskId, body = stage1Payload)
+        if (putResp.isSuccessful) {
+            putResp.body()?.close()
+            return
+        }
+        var lastCode = putResp.code()
+        var lastMsg = parseErrorMessage(putResp, stage = "PUT api/task/$taskId", sentKeys = stage1Payload.keys)
+
+        // Stage 2: String / combo-name fallback for custom fields on 400/403/500
+        if (lastCode in retryableServerCodes && customFields.isNotEmpty()) {
+            val fallbackFields = LinkedHashMap(customFields).apply {
+                customFieldFallbackNames.forEach { (k, nameVal) ->
+                    if (containsKey(k) && nameVal.isNotBlank()) put(k, nameVal)
                 }
             }
-            throw IntraHttpException(failCode, failMsg)
+            val stage2Payload = buildTaskUpdateJsonObject(
+                statusId = newStatusId,
+                fileTokens = fileTokens,
+                comment = trimmedComment,
+                customFields = fallbackFields
+            )
+            if (stage2Payload != stage1Payload) {
+                putResp = api.updateTask(taskId = taskId, body = stage2Payload)
+                if (putResp.isSuccessful) {
+                    putResp.body()?.close()
+                    return
+                }
+                lastCode = putResp.code()
+                lastMsg = parseErrorMessage(putResp, stage = "PUT api/task/$taskId (имена полей)", sentKeys = stage2Payload.keys)
+            }
         }
-        putResp.body()?.close()
+
+        // Stage 3: Decouple custom fields from core save (preserve warehouse/parts in Comment, then best-effort PUT customFields separately)
+        val corePayload = buildTaskUpdateJsonObject(
+            statusId = newStatusId,
+            fileTokens = fileTokens,
+            comment = fallbackCommentWithCf
+        )
+        if (lastCode in retryableServerCodes && customFields.isNotEmpty() && corePayload.isNotEmpty()) {
+            onStageChange("Сохранение основных данных...")
+            val coreResp = api.updateTask(taskId = taskId, body = corePayload)
+            if (coreResp.isSuccessful) {
+                coreResp.body()?.close()
+                bestEffortPutCustomFieldsOnly()
+                return
+            }
+            lastCode = coreResp.code()
+            lastMsg = parseErrorMessage(coreResp, stage = "PUT api/task/$taskId (без доп. полей)", sentKeys = corePayload.keys)
+        }
+
+        // Stage 4: Automatic intermediate workflow transition (e.g. Направлен СИ -> В работе -> Починил)
+        if (lastCode in retryableServerCodes && newStatusId != null && corePayload.isNotEmpty()) {
+            val (hopOk, hopCode, hopMsg) = tryWithWorkflowHops(corePayload, "PUT api/task/$taskId (переход статуса)")
+            if (hopOk) {
+                bestEffortPutCustomFieldsOnly()
+                return
+            }
+            if (hopCode != null && hopMsg != null) {
+                lastCode = hopCode
+                lastMsg = hopMsg
+            }
+        }
+
+        // Stage 5: Split FileTokens+Comment from StatusId (avoids .NET AggregateException when attaching files + changing status together)
+        if (lastCode in retryableServerCodes && fileTokens != null && newStatusId != null) {
+            onStageChange("Прикрепление документов...")
+            val attachPayload = buildTaskUpdateJsonObject(
+                statusId = null,
+                fileTokens = fileTokens,
+                comment = fallbackCommentWithCf
+            )
+            val attachResp = api.updateTask(taskId = taskId, body = attachPayload)
+            if (attachResp.isSuccessful) {
+                attachResp.body()?.close()
+                onStageChange("Обновление статуса...")
+                val statusPayload = buildTaskUpdateJsonObject(
+                    statusId = newStatusId,
+                    fileTokens = null,
+                    comment = null
+                )
+                val statusResp = api.updateTask(taskId = taskId, body = statusPayload)
+                if (statusResp.isSuccessful) {
+                    statusResp.body()?.close()
+                    bestEffortPutCustomFieldsOnly()
+                    return
+                }
+                lastCode = statusResp.code()
+                lastMsg = parseErrorMessage(statusResp, stage = "PUT api/task/$taskId (смена статуса)", sentKeys = statusPayload.keys)
+                if (lastCode in retryableServerCodes) {
+                    val (hopOk2, hopCode2, hopMsg2) = tryWithWorkflowHops(statusPayload, "PUT api/task/$taskId (переход + статус)")
+                    if (hopOk2) {
+                        bestEffortPutCustomFieldsOnly()
+                        return
+                    }
+                    if (hopCode2 != null && hopMsg2 != null) {
+                        lastCode = hopCode2
+                        lastMsg = hopMsg2
+                    }
+                }
+            } else {
+                lastCode = attachResp.code()
+                lastMsg = parseErrorMessage(attachResp, stage = "PUT api/task/$taskId (вложения)", sentKeys = attachPayload.keys)
+            }
+        }
+
+        throw IntraHttpException(lastCode, lastMsg)
     }
 
     private fun buildTaskUpdateJsonObject(
         statusId: Int?,
         fileTokens: String?,
         comment: String?,
-        customFields: Map<String, String> = emptyMap()
+        customFields: Map<String, String> = emptyMap(),
+        numericFieldKeys: Set<String> = emptySet()
     ): JsonObject = buildJsonObject {
         if (statusId != null) put("StatusId", statusId)
         if (!fileTokens.isNullOrBlank()) put("FileTokens", fileTokens)
         if (!comment.isNullOrBlank()) put("Comment", comment)
         customFields.forEach { (k, v) ->
             if (k.isNotBlank() && v.isNotBlank()) {
-                put(k, v)
+                val asLong = if (k in numericFieldKeys) v.trim().toLongOrNull() else null
+                if (asLong != null) {
+                    put(k, asLong)
+                } else {
+                    put(k, v)
+                }
             }
         }
     }
@@ -2974,23 +3132,20 @@ class IntraRepository(
         return IntraNetworkException(message = msg, isVpnBlocked = false, cause = t)
     }
 
-    private fun parseErrorMessage(response: Response<*>): String {
+    private fun parseErrorMessage(
+        response: Response<*>,
+        stage: String? = null,
+        sentKeys: Collection<String> = emptyList()
+    ): String {
         val code = response.code()
         val errorText = runCatching { response.errorBody()?.string() }.getOrNull().orEmpty()
-        if (errorText.isNotBlank()) {
-            val dto = runCatching { json.decodeFromString(IntraErrorDto.serializer(), errorText) }.getOrNull()
-            val msg = listOfNotNull(dto?.message, dto?.messageDetail)
-                .map { it.trim() }
-                .firstOrNull { it.isNotEmpty() }
-            if (!msg.isNullOrBlank()) return msg
-        }
-        return when (code) {
-            401 -> "Сессия истекла. Выполните вход повторно"
-            403 -> "Недостаточно прав для выполнения операции"
-            404 -> "Объект не найден на сервере"
-            409 -> "Заявка была изменена другим пользователем"
-            else -> "Ошибка сервера (HTTP $code)"
-        }
+        return formatDetailedApiError(
+            code = code,
+            rawBody = errorText,
+            stage = stage,
+            sentKeys = sentKeys,
+            json = json
+        )
     }
 
     companion object {
@@ -3163,9 +3318,118 @@ class IntraRepository(
             return merged.values.toList()
         }
 
+        fun formatDetailedApiError(
+            code: Int,
+            rawBody: String?,
+            stage: String? = null,
+            sentKeys: Collection<String> = emptyList(),
+            json: Json = Json { ignoreUnknownKeys = true; isLenient = true }
+        ): String {
+            val parts = LinkedHashSet<String>()
+            val bodyTrimmed = rawBody?.trim().orEmpty()
+
+            fun collectFromJson(el: JsonElement?, depth: Int) {
+                if (el == null || depth > 5) return
+                when (el) {
+                    is JsonPrimitive -> {
+                        if (el !is JsonNull) {
+                            val s = el.content.trim()
+                            if (s.isNotEmpty() && !s.equals("null", ignoreCase = true)) {
+                                parts += s
+                            }
+                        }
+                    }
+                    is JsonArray -> {
+                        el.forEach { collectFromJson(it, depth + 1) }
+                    }
+                    is JsonObject -> {
+                        val priorityKeys = listOf(
+                            "Message", "message",
+                            "MessageDetail", "messageDetail",
+                            "ExceptionMessage", "exceptionMessage",
+                            "Detail", "detail",
+                            "Title", "title",
+                            "Error", "error",
+                            "ErrorDescription", "error_description"
+                        )
+                        for (k in priorityKeys) {
+                            val v = el[k]
+                            if (v is JsonPrimitive && v !is JsonNull) {
+                                val s = v.content.trim()
+                                if (s.isNotEmpty() && !s.equals("null", ignoreCase = true)) {
+                                    parts += s
+                                }
+                            }
+                        }
+                        val msObj = (el["ModelState"] ?: el["modelState"]) as? JsonObject
+                        msObj?.entries?.forEach { (field, fieldVal) ->
+                            val fieldMsgs = mutableListOf<String>()
+                            when (fieldVal) {
+                                is JsonArray -> fieldVal.forEach { item ->
+                                    (item as? JsonPrimitive)?.takeIf { it !is JsonNull }?.content?.trim()
+                                        ?.takeIf { it.isNotEmpty() }?.let { fieldMsgs += it }
+                                }
+                                is JsonPrimitive -> if (fieldVal !is JsonNull) {
+                                    fieldVal.content.trim().takeIf { it.isNotEmpty() }?.let { fieldMsgs += it }
+                                }
+                                else -> {}
+                            }
+                            if (fieldMsgs.isNotEmpty()) {
+                                val cleanField = field.removePrefix("model.").trim()
+                                parts += if (cleanField.isNotEmpty()) {
+                                    "$cleanField: ${fieldMsgs.joinToString("; ")}"
+                                } else {
+                                    fieldMsgs.joinToString("; ")
+                                }
+                            }
+                        }
+                        val errsEl = el["Errors"] ?: el["errors"]
+                        if (errsEl != null) collectFromJson(errsEl, depth + 1)
+
+                        val innerArr = (el["InnerExceptions"] ?: el["innerExceptions"]) as? JsonArray
+                        innerArr?.forEach { collectFromJson(it, depth + 1) }
+
+                        val innerObj = el["InnerException"] ?: el["innerException"]
+                        if (innerObj != null) collectFromJson(innerObj, depth + 1)
+                    }
+                }
+            }
+
+            if (bodyTrimmed.isNotEmpty()) {
+                val parsed = runCatching { json.parseToJsonElement(bodyTrimmed) }.getOrNull()
+                if (parsed != null) {
+                    collectFromJson(parsed, 0)
+                } else {
+                    val plain = DateAndTextFormatter.cleanHtmlText(bodyTrimmed).take(280).trim()
+                    if (plain.isNotEmpty()) parts += plain
+                }
+            }
+
+            val baseFallback = when (code) {
+                401 -> "Сессия истекла. Выполните вход повторно"
+                403 -> "Недостаточно прав для выполнения операции"
+                404 -> "Объект не найден на сервере"
+                409 -> "Заявка была изменена другим пользователем"
+                else -> "Ошибка сервера"
+            }
+
+            val bodySummary = if (parts.isNotEmpty()) {
+                parts.joinToString(" | ")
+            } else {
+                baseFallback
+            }
+
+            val contextBits = buildList {
+                if (!stage.isNullOrBlank()) add(stage.trim())
+                if (sentKeys.isNotEmpty()) add("поля: ${sentKeys.joinToString(", ")}")
+            }
+            val ctxSuffix = if (contextBits.isNotEmpty()) " [${contextBits.joinToString(" | ")}]" else ""
+            return "HTTP $code: $bodySummary$ctxSuffix"
+        }
+
         fun isRecoverableOutboxFailure(t: Throwable, httpCode: Int? = (t as? IntraHttpException)?.httpCode): Boolean {
             if (httpCode != null) {
-                return httpCode == 408 || httpCode == 429 || httpCode >= 500
+                return httpCode in setOf(408, 429, 502, 503, 504)
             }
             return t is IOException ||
                 t is IntraNetworkException ||
@@ -3182,6 +3446,7 @@ class IntraRepository(
         fun buildSubmissionComment(
             userComment: String,
             counterValue: String = "",
+            colorCounterValue: String = "",
             photos: List<PendingPhoto> = emptyList(),
             geoSnapshot: GeoAddressSnapshot? = null,
             equipmentScan: EquipmentScanResult? = null,
@@ -3198,9 +3463,22 @@ class IntraRepository(
                 sections += "Примечание: Нет доступа к оборудованию (тест-лист и счётчик не приложены)"
             }
 
-            val cleanCounter = counterValue.trim()
-            if (cleanCounter.isNotEmpty() && !cleanUser.contains("Счётчик копий (АВР):")) {
+            val cleanCounter = TaskSaveValidator.normalizeCounterDigits(counterValue)
+            val cleanColorCounter = TaskSaveValidator.normalizeCounterDigits(colorCounterValue)
+            if (cleanCounter.isNotEmpty() && cleanColorCounter.isNotEmpty()) {
+                val lines = buildList {
+                    if (!cleanUser.contains("Счётчик копий (чёрно-белый):") && !cleanUser.contains("Счётчик копий (АВР):")) {
+                        add("Счётчик копий (чёрно-белый): ${AvrCounterParser.formatCounterDisplay(cleanCounter)}")
+                    }
+                    if (!cleanUser.contains("Счётчик копий (цветной):")) {
+                        add("Счётчик копий (цветной): ${AvrCounterParser.formatCounterDisplay(cleanColorCounter)}")
+                    }
+                }
+                if (lines.isNotEmpty()) sections += lines.joinToString("\n")
+            } else if (cleanCounter.isNotEmpty() && !cleanUser.contains("Счётчик копий (АВР):")) {
                 sections += "Счётчик копий (АВР): ${AvrCounterParser.formatCounterDisplay(cleanCounter)}"
+            } else if (cleanColorCounter.isNotEmpty() && !cleanUser.contains("Счётчик копий (цветной):")) {
+                sections += "Счётчик копий (цветной): ${AvrCounterParser.formatCounterDisplay(cleanColorCounter)}"
             }
 
             if (equipmentScan != null &&

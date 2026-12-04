@@ -483,4 +483,83 @@ final class IntraLogicTests: XCTestCase {
         )
         XCTAssertEqual(scoped.visible.map(\.id), [60])
     }
+
+    func testDetailedApiErrorAndDualCounters() {
+        let rawErr = """
+        {
+          "Message": "Произошла одна или несколько ошибок.",
+          "InnerException": {
+            "ExceptionMessage": "Не указан Инженер ОТС"
+          },
+          "ModelState": {
+            "Field105": ["Неверный формат числа"]
+          }
+        }
+        """
+        let formatted = IntraDomainLogic.formatDetailedApiError(
+            status: 500,
+            rawBody: rawErr,
+            stage: "основное сохранение",
+            sentKeys: ["StatusId", "Field105"]
+        )
+        XCTAssertTrue(formatted.contains("HTTP 500"))
+        XCTAssertTrue(formatted.contains("Не указан Инженер ОТС"))
+        XCTAssertTrue(formatted.contains("Field105: Неверный формат числа"))
+        XCTAssertFalse(formatted.contains("Произошла одна или несколько ошибок."))
+
+        let single = IntraDomainLogic.buildSubmissionComment(
+            userComment: "Готово",
+            counterValue: "358",
+            serialNumber: "",
+            photoCounts: [:],
+            geo: nil
+        ) ?? ""
+        XCTAssertTrue(single.contains("Счётчик копий (АВР): 358"))
+
+        let dual = IntraDomainLogic.buildSubmissionComment(
+            userComment: "Цветное МФУ",
+            counterValue: "14250",
+            colorCounterValue: "6300",
+            serialNumber: "",
+            photoCounts: [:],
+            geo: nil
+        ) ?? ""
+        XCTAssertTrue(dual.contains("Счётчик копий (чёрно-белый): 14 250"))
+        XCTAssertTrue(dual.contains("Счётчик копий (цветной): 6 300"))
+
+        let defs = [
+            TaskTypeFieldDef(id: 201, name: "Счётчик ч/б", fieldTypeId: 2, comboOptions: []),
+            TaskTypeFieldDef(id: 202, name: "Цветной счётчик", fieldTypeId: 2, comboOptions: []),
+            TaskTypeFieldDef(
+                id: 105,
+                name: "Инженер ОТС",
+                fieldTypeId: 5,
+                comboOptions: [TaskTypeComboBoxOption(id: 100, name: "Склад 1")]
+            )
+        ]
+        let meta = IntraCustomFieldsLogic.resolveCustomFieldsMeta(
+            typeId: 1,
+            serviceId: 2,
+            typeName: "МФУ",
+            fieldDefs: defs,
+            fieldValues: [:]
+        )
+        XCTAssertEqual(meta.bwCounterField?.id, 201)
+        XCTAssertEqual(meta.colorCounterField?.id, 202)
+
+        let payload = IntraCustomFieldsLogic.buildCustomFieldsUpdatePayload(
+            meta: meta,
+            partRows: [],
+            warehouseOption: TaskTypeComboBoxOption(id: 100, name: "Склад 1"),
+            includeWarehouse: true,
+            counterValue: "14 250",
+            colorCounterValue: "6300"
+        )
+        XCTAssertEqual(payload.fieldValues["Field201"], "14250")
+        XCTAssertEqual(payload.fieldValues["Field202"], "6300")
+        XCTAssertTrue(payload.numericFieldKeys.contains("Field201"))
+        XCTAssertTrue(payload.numericFieldKeys.contains("Field202"))
+        XCTAssertTrue(payload.numericFieldKeys.contains("Field105"))
+        XCTAssertTrue(payload.humanFallbackLines.contains(where: { $0.contains("Склад (Инженер ОТС): Склад 1") }))
+    }
 }

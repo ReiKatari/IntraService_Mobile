@@ -4,7 +4,7 @@
 
 Построено на современном стеке (**Kotlin + Jetpack Compose + Material 3 + CameraX + ML Kit**) с акцентом на минимальный вес APK, плавные анимации, защищённое хранение учётных данных и надёжную работу на мобильных и Wi-Fi сетях.
 
-- **Релизы (Android APK и iOS IPA)**: [Releases (`IntraService Mobile 2.8.0`)](https://github.com/ReiKatari/IntraService_Mobile/releases/latest)
+- **Релизы (Android APK и iOS IPA)**: [Releases (`IntraService Mobile 2.9.0`)](https://github.com/ReiKatari/IntraService_Mobile/releases/latest)
 - **Веб-версия PWA для iPhone (бесплатно, без слета каждые 7 дней)**: [Открыть PWA на LantaService GitHub Pages](https://lantaservice.github.io/IntraService_Mobile/)
 
 ---
@@ -26,14 +26,17 @@
 ### 2. Нативное iOS-приложение `.ipa` (SwiftUI + Apple Vision + облачная сборка macOS-15)
 Исходники на **SwiftUI / VisionKit / Apple Vision** находятся в каталоге [`ios/`](ios/) и автоматически компилируются на облачном Mac (`macos-15`) через workflow [`.github/workflows/build-ios.yml`](.github/workflows/build-ios.yml):
 - **Бесплатная установка без Mac (SideStore / AltStore / Sideloadly)**:
-  - Скачайте `IntraService-Mobile-iOS-2.8.0.ipa` из [Releases](https://github.com/ReiKatari/IntraService_Mobile/releases/latest) (или добавьте источник SideStore `https://lantaservice.github.io/IntraService_Mobile/sidestore-source.json`).
+  - Скачайте `IntraService-Mobile-iOS-2.9.0.ipa` из [Releases](https://github.com/ReiKatari/IntraService_Mobile/releases/latest) (или добавьте источник SideStore `https://lantaservice.github.io/IntraService_Mobile/sidestore-source.json`).
   - При установке с бесплатным Apple ID переподпись выполняется раз в 7 дней прямо на iPhone по Wi-Fi через SideStore.
 - **Корпоративная подпись Ad Hoc / TestFlight ($99/год Apple Developer)**:
   - Добавьте секреты репозитория `APPLE_P12_BASE64`, `APPLE_P12_PASSWORD`, `APPLE_PROVISIONING_PROFILE_BASE64`, `APPLE_TEAM_ID` и запустите workflow `Build IntraService Mobile iOS (.ipa)` с параметром `signing_mode = adhoc` или `appstore`.
 
 ---
 
-## Возможности (версия 2.8.0)
+## Возможности (версия 2.9.0)
+
+- **Надёжное сохранение и закрытие заявок + подробные серверные ошибки (Android, iOS, PWA)**: исправлена ошибка закрытия заявки (в т.ч. из статуса «Направлен СИ») за счёт типизированных числовых полей JSON, отвязки дополнительных полей с резервным сохранением в комментарий, промежуточных переходов и разделения отправки файлов и статуса; везде выводятся полные подробности ошибки от сервера (`HTTP`, `MessageDetail`, `ExceptionMessage`, `InnerException`, `ModelState`, этап).
+- **Удобные кнопки счётчика и двойной счётчик Чёрно-белый и Цветной (Android, iOS, PWA)**: кнопка «Область» перенесена под кнопку «Изменить» без переноса букв на новую строку; по умолчанию показывается один счётчик, а кнопка **«Добавить цветной счётчик»** открывает второе поле «Цветной счётчик» для цветных МФУ с передачей обоих значений в комментарий и поля IntraService.
 
 - **Мгновенная загрузка заявок и счётчиков вкладок + оптимизация плавности (Android, iOS, PWA)**: полный дисковый кэш всех 6 вкладок при входе (`0 мс`), неблокирующий справочник статусов, двухволновая прогрессивная загрузка (3 быстрых активных запроса сразу отображают список и счётчики вкладок без ожидания архива), параллельная подгрузка страниц, ранний префетч сразу при авторизации и точечное обновление DOM в PWA при поиске и переключении разделов.
 - **Тест-лист и счётчик по умолчанию для всех заявок, включая «Картриджи» (Android, iOS, PWA)**: убрана автоматическая поблажка и плашка для категории «Картриджи» - теперь тест-лист и счётчик обязательны по умолчанию, а необязательными их делает только явная отметка **«Нет доступа»**.

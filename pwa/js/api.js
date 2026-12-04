@@ -16,6 +16,7 @@ import {
   findDocumentRequiredStatusIds,
   findRejectedStatusIds,
   formatApiDateTime,
+  formatDetailedApiError,
   formatLocalDateTime,
   isAllowedListStatusName,
   isDirectRepairedEligibleStatus,
@@ -1240,12 +1241,11 @@ export class IntraRepository {
       timeoutMs: 25000
     });
     if (!putResp.ok) {
-      let errMsg = `Не удалось сменить статус (HTTP ${putResp.status})`;
-      try {
-        const errJson = await putResp.json();
-        if (errJson?.Message) errMsg = errJson.Message;
-      } catch {}
-      throw new IntraApiError(errMsg, { status: putResp.status });
+      const rawText = await putResp.text().catch(() => '');
+      throw new IntraApiError(
+        formatDetailedApiError(putResp.status, rawText, { stage: 'перевод статуса', sentKeys: ['StatusId'] }),
+        { status: putResp.status }
+      );
     }
   }
 
@@ -1260,6 +1260,85 @@ export class IntraRepository {
     return URL.createObjectURL(blob);
   }
 
+  _buildTaskUpdateBody({
+    newStatusId = null,
+    fileTokens = null,
+    commentText = null,
+    customFields = {},
+    numericFieldKeys = []
+  }) {
+    const body = {
+      StatusId: newStatusId ?? null,
+      FileTokens: fileTokens || null,
+      Comment: commentText && String(commentText).trim() ? String(commentText).trim() : null
+    };
+    const numericSet = new Set(Array.isArray(numericFieldKeys) ? numericFieldKeys : []);
+    for (const [fk, fv] of Object.entries(customFields || {})) {
+      if (!fk || fv == null) continue;
+      const trimmed = String(fv).trim();
+      if (!trimmed) continue;
+      if (numericSet.has(fk) && /^\d+$/.test(trimmed)) {
+        const parsed = Number.parseInt(trimmed, 10);
+        body[fk] = Number.isSafeInteger(parsed) ? parsed : trimmed;
+      } else {
+        body[fk] = trimmed;
+      }
+    }
+    return body;
+  }
+
+  _mergeFallbackLinesIntoComment(commentText, extraLines = []) {
+    const base = String(commentText || '').trim();
+    const additions = (extraLines || [])
+      .map((line) => String(line || '').trim())
+      .filter((line) => line && !base.includes(line));
+    if (additions.length === 0) return base || null;
+    return [base, ...additions].filter(Boolean).join('\n\n') || null;
+  }
+
+  async _sendTaskPutStage(taskId, stage, bodyObj) {
+    const sentKeys = Object.keys(bodyObj || {}).filter((k) => bodyObj[k] != null);
+    const resp = await this._request(`api/task/${taskId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyObj),
+      timeoutMs: 30000
+    });
+    const rawText = resp.ok ? '' : await resp.text().catch(() => '');
+    return { ok: resp.ok, status: resp.status, rawText, stage, sentKeys };
+  }
+
+  async _tryPutCustomFieldsBestEffort(taskId, customFields, comboNameFallbacks, numericFieldKeys) {
+    const entries = Object.entries(customFields || {}).filter(([k, v]) => k && v != null && String(v).trim());
+    if (entries.length === 0) return;
+    const typedBody = this._buildTaskUpdateBody({
+      newStatusId: null,
+      fileTokens: null,
+      commentText: null,
+      customFields,
+      numericFieldKeys
+    });
+    const res1 = await this._sendTaskPutStage(taskId, 'customFields', typedBody).catch(() => null);
+    if (res1?.ok) return;
+    if (comboNameFallbacks && Object.keys(comboNameFallbacks).length > 0) {
+      const fallbackFields = { ...customFields };
+      let changed = false;
+      for (const [fk, nameVal] of Object.entries(comboNameFallbacks)) {
+        if (fk in fallbackFields && nameVal && fallbackFields[fk] !== nameVal) {
+          fallbackFields[fk] = nameVal;
+          changed = true;
+        }
+      }
+      if (changed) {
+        await this._sendTaskPutStage(
+          taskId,
+          'customFieldsFallback',
+          this._buildTaskUpdateBody({ customFields: fallbackFields, numericFieldKeys })
+        ).catch(() => null);
+      }
+    }
+  }
+
   async _uploadFilesAndPutTask({
     taskId,
     newStatusId,
@@ -1268,7 +1347,9 @@ export class IntraRepository {
     availableTransitions = [],
     currentStatusId = null,
     customFields = {},
-    customFieldFallbackNames = {}
+    customFieldFallbackNames = {},
+    numericFieldKeys = [],
+    extraCustomFieldsCommentLines = []
   }) {
     let fileTokens = null;
     if (Array.isArray(photos) && photos.length > 0) {
@@ -1285,11 +1366,12 @@ export class IntraRepository {
         timeoutMs: 45000
       });
       if (!uploadResp.ok) {
-        const isRecoverable = [408, 429].includes(uploadResp.status) || uploadResp.status >= 500;
-        throw new IntraApiError(`Ошибка загрузки фото (HTTP ${uploadResp.status})`, {
-          status: uploadResp.status,
-          isNetwork: isRecoverable
-        });
+        const rawErr = await uploadResp.text().catch(() => '');
+        const isRecoverable = [408, 429, 502, 503, 504].includes(uploadResp.status);
+        throw new IntraApiError(
+          formatDetailedApiError(uploadResp.status, rawErr, { stage: 'загрузка фото' }),
+          { status: uploadResp.status, isNetwork: isRecoverable }
+        );
       }
       const rawBody = await uploadResp.text();
       fileTokens = extractFileTokensFromRaw(rawBody);
@@ -1298,48 +1380,73 @@ export class IntraRepository {
       }
     }
 
-    const payload = {
-      StatusId: newStatusId ?? null,
-      FileTokens: fileTokens || null,
-      Comment: commentText && String(commentText).trim() ? String(commentText).trim() : null
-    };
-    for (const [fk, fv] of Object.entries(customFields || {})) {
-      if (fk && fv != null && String(fv).trim()) {
-        payload[fk] = String(fv).trim();
-      }
-    }
+    const customEntries = Object.entries(customFields || {}).filter(([k, v]) => k && v != null && String(v).trim());
+    const hasCustomFields = customEntries.length > 0;
+    const retryableHttp = new Set([400, 403, 500]);
 
-    let putResp = await this._request(`api/task/${taskId}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      timeoutMs: 30000
+    const fullBody = this._buildTaskUpdateBody({
+      newStatusId,
+      fileTokens,
+      commentText,
+      customFields,
+      numericFieldKeys
     });
+    let lastAttempt = await this._sendTaskPutStage(taskId, 'основное сохранение', fullBody);
+    if (lastAttempt.ok) return;
 
-    if (!putResp.ok && putResp.status === 400 && customFieldFallbackNames && Object.keys(customFieldFallbackNames).length > 0) {
+    // Stage 1: combo display name fallback on HTTP 400
+    if (lastAttempt.status === 400 && customFieldFallbackNames && Object.keys(customFieldFallbackNames).length > 0) {
+      const altCustom = { ...customFields };
       let swapped = false;
-      const fallbackPayload = { ...payload };
       for (const [fk, nameVal] of Object.entries(customFieldFallbackNames)) {
-        if (fk in fallbackPayload && nameVal && fallbackPayload[fk] !== nameVal) {
-          fallbackPayload[fk] = nameVal;
+        if (fk in altCustom && nameVal && altCustom[fk] !== nameVal) {
+          altCustom[fk] = nameVal;
           swapped = true;
         }
       }
       if (swapped) {
-        putResp = await this._request(`api/task/${taskId}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(fallbackPayload),
-          timeoutMs: 30000
-        });
+        const altAttempt = await this._sendTaskPutStage(
+          taskId,
+          'замена ID склада на название',
+          this._buildTaskUpdateBody({
+            newStatusId,
+            fileTokens,
+            commentText,
+            customFields: altCustom,
+            numericFieldKeys
+          })
+        );
+        if (altAttempt.ok) return;
+        lastAttempt = altAttempt;
       }
     }
 
-    if (!putResp.ok) {
-      if (newStatusId != null && [400, 403].includes(putResp.status) && Array.isArray(availableTransitions) && availableTransitions.length > 0) {
+    // Stage 2: decouple custom fields from core task PUT
+    const coreComment = this._mergeFallbackLinesIntoComment(commentText, extraCustomFieldsCommentLines);
+    if (retryableHttp.has(lastAttempt.status) && hasCustomFields) {
+      const coreAttempt = await this._sendTaskPutStage(
+        taskId,
+        'сохранение без доп. полей',
+        this._buildTaskUpdateBody({ newStatusId, fileTokens, commentText: coreComment })
+      );
+      if (coreAttempt.ok) {
+        await this._tryPutCustomFieldsBestEffort(taskId, customFields, customFieldFallbackNames, numericFieldKeys);
+        return;
+      }
+      lastAttempt = coreAttempt;
+    }
+
+    // Stage 3: intermediate workflow transitions when server rejects direct status change
+    if (newStatusId != null && retryableHttp.has(lastAttempt.status)) {
+      let curStatusId = currentStatusId;
+      let transitions = Array.isArray(availableTransitions) ? availableTransitions : [];
+      if (transitions.length === 0) {
+        const freshDetail = await this.loadTicketDetailFast(taskId).catch(() => null);
+        transitions = freshDetail?.availableTransitions || [];
+        if (curStatusId == null) curStatusId = freshDetail?.statusId ?? null;
+      }
+      if (transitions.length > 0) {
         const triedIds = new Set();
-        let curStatusId = currentStatusId;
-        let transitions = availableTransitions;
         for (let hop = 0; hop < 2; hop += 1) {
           const prioritized = prioritizeStatusTransitions(transitions);
           const step = prioritized.find((s) => s.Id !== curStatusId && !triedIds.has(s.Id) && isDirectRepairedEligibleStatus(s.Name)) ||
@@ -1348,14 +1455,27 @@ export class IntraRepository {
           triedIds.add(step.Id);
           try {
             await this.transitionTicketStatus(taskId, step.Id);
-            const retryResp = await this._request(`api/task/${taskId}`, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload),
-              timeoutMs: 30000
-            });
-            if (retryResp.ok) return;
-            if (![400, 403].includes(retryResp.status) || hop === 1) break;
+            const hopFull = await this._sendTaskPutStage(
+              taskId,
+              `после промежуточного статуса (${step.Name || step.Id})`,
+              fullBody
+            );
+            if (hopFull.ok) return;
+            lastAttempt = hopFull;
+
+            if (hasCustomFields && retryableHttp.has(hopFull.status)) {
+              const hopCore = await this._sendTaskPutStage(
+                taskId,
+                `без доп. полей после статуса (${step.Name || step.Id})`,
+                this._buildTaskUpdateBody({ newStatusId, fileTokens, commentText: coreComment })
+              );
+              if (hopCore.ok) {
+                await this._tryPutCustomFieldsBestEffort(taskId, customFields, customFieldFallbackNames, numericFieldKeys);
+                return;
+              }
+              lastAttempt = hopCore;
+            }
+            if (!retryableHttp.has(lastAttempt.status) || hop === 1) break;
             curStatusId = step.Id;
             const freshDetail = await this.loadTicketDetailFast(taskId).catch(() => null);
             transitions = freshDetail?.availableTransitions || [];
@@ -1364,16 +1484,45 @@ export class IntraRepository {
           }
         }
       }
-      const isRecoverable = [408, 429].includes(putResp.status) || putResp.status >= 500;
-      let errMsg = `Ошибка обновления заявки (HTTP ${putResp.status})`;
-      try {
-        const errJson = await putResp.json();
-        if (errJson?.Message) errMsg = errJson.Message;
-      } catch {
-        // Ignore
-      }
-      throw new IntraApiError(errMsg, { status: putResp.status, isNetwork: isRecoverable });
     }
+
+    // Stage 4: split files+comment PUT from StatusId PUT
+    if (retryableHttp.has(lastAttempt.status) && fileTokens && (coreComment || commentText) && newStatusId != null) {
+      const filesAttempt = await this._sendTaskPutStage(
+        taskId,
+        'отдельная отправка файлов и комментария',
+        this._buildTaskUpdateBody({ newStatusId: null, fileTokens, commentText: coreComment || commentText })
+      );
+      if (filesAttempt.ok) {
+        const statusAttempt = await this._sendTaskPutStage(
+          taskId,
+          'отдельная смена статуса',
+          this._buildTaskUpdateBody({
+            newStatusId,
+            fileTokens: null,
+            commentText: 'Статус обновлён после прикрепления документов'
+          })
+        );
+        if (statusAttempt.ok) {
+          if (hasCustomFields) {
+            await this._tryPutCustomFieldsBestEffort(taskId, customFields, customFieldFallbackNames, numericFieldKeys);
+          }
+          return;
+        }
+        lastAttempt = statusAttempt;
+      } else {
+        lastAttempt = filesAttempt;
+      }
+    }
+
+    const isRecoverable = [408, 429, 502, 503, 504].includes(lastAttempt.status);
+    throw new IntraApiError(
+      formatDetailedApiError(lastAttempt.status, lastAttempt.rawText, {
+        stage: lastAttempt.stage,
+        sentKeys: lastAttempt.sentKeys
+      }),
+      { status: lastAttempt.status, isNetwork: isRecoverable }
+    );
   }
 
   _recordCompletedLocallyIfRepaired(detail, newStatusId) {
@@ -1411,13 +1560,16 @@ export class IntraRepository {
     newStatusId,
     userComment,
     counterValue,
+    colorCounterValue = '',
     serialNumber,
     serialMatchNote,
     pendingPhotos,
     geoSnapshot,
     noAccess = false,
     customFields = {},
-    customFieldFallbackNames = {}
+    customFieldFallbackNames = {},
+    numericCustomFieldKeys = [],
+    extraCustomFieldsCommentLines = []
   }) {
     if (!this.session) throw new IntraApiError('Требуется авторизация', { status: 401 });
 
@@ -1430,6 +1582,7 @@ export class IntraRepository {
     const fullComment = buildSubmissionComment({
       userComment,
       counterValue,
+      colorCounterValue,
       serialNumber,
       serialMatchNote,
       photoCounts: counts,
@@ -1451,7 +1604,9 @@ export class IntraRepository {
         availableTransitions: detail.availableTransitions || [],
         currentStatusId: detail.statusId ?? null,
         customFields,
-        customFieldFallbackNames
+        customFieldFallbackNames,
+        numericFieldKeys: numericCustomFieldKeys,
+        extraCustomFieldsCommentLines
       });
       await StorageService.removeOutboxEntry(this.session.userId, detail.id);
       const moved = this._recordCompletedLocallyIfRepaired(detail, newStatusId);
@@ -1463,7 +1618,7 @@ export class IntraRepository {
       };
     } catch (err) {
       const isRecoverable = err instanceof IntraApiError &&
-        (err.isNetwork || [408, 429].includes(err.status) || err.status >= 500);
+        (err.isNetwork || [408, 429, 502, 503, 504].includes(err.status));
       if (!isRecoverable) throw err;
 
       // Save to IndexedDB offline outbox
@@ -1479,11 +1634,14 @@ export class IntraRepository {
         ticketSnapshot: detail,
         userComment: userComment || '',
         counterValue: counterValue || '',
+        colorCounterValue: colorCounterValue || '',
         serialNumber: serialNumber || '',
         serialMatchNote: serialMatchNote || '',
         noAccess: Boolean(noAccess),
         customFields: customFields || {},
         customFieldFallbackNames: customFieldFallbackNames || {},
+        numericCustomFieldKeys: Array.isArray(numericCustomFieldKeys) ? numericCustomFieldKeys : [],
+        extraCustomFieldsCommentLines: Array.isArray(extraCustomFieldsCommentLines) ? extraCustomFieldsCommentLines : [],
         photoCounts: counts,
         geoSnapshot: geoSnapshot || null,
         recordedAtEpochMs: nowEpoch,
@@ -1523,6 +1681,7 @@ export class IntraRepository {
           const comment = buildSubmissionComment({
             userComment: entry.userComment,
             counterValue: entry.counterValue,
+            colorCounterValue: entry.colorCounterValue || '',
             serialNumber: entry.serialNumber,
             serialMatchNote: entry.serialMatchNote,
             photoCounts: entry.photoCounts,
@@ -1536,7 +1695,9 @@ export class IntraRepository {
             commentText: comment,
             photos: entry.photos || [],
             customFields: entry.customFields || {},
-            customFieldFallbackNames: entry.customFieldFallbackNames || {}
+            customFieldFallbackNames: entry.customFieldFallbackNames || {},
+            numericFieldKeys: entry.numericCustomFieldKeys || [],
+            extraCustomFieldsCommentLines: entry.extraCustomFieldsCommentLines || []
           });
           await StorageService.removeOutboxEntry(this.session.userId, entry.taskId);
           if (entry.ticketSnapshot && entry.newStatusId) {

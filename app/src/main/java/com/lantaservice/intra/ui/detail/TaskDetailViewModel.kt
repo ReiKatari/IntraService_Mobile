@@ -51,12 +51,16 @@ data class TaskDetailUiState(
     val geoSnapshot: GeoAddressSnapshot? = null,
     val isLoadingGeo: Boolean = false,
     val counterValue: String = "",
+    val colorCounterValue: String = "",
+    val showColorCounter: Boolean = false,
     val counterAutoDetected: Boolean = false,
     val detectedCounterRoi: NormalizedRect? = null,
     val isRecognizingCounter: Boolean = false,
     val isRecognizingRoiCrop: Boolean = false,
     val showManualCounterPrompt: Boolean = false,
     val counterPromptReason: String? = null,
+    val showManualColorCounterPrompt: Boolean = false,
+    val colorCounterPromptReason: String? = null,
     val equipmentScan: EquipmentScanResult? = null,
     val noAccess: Boolean = false,
     val isProcessingPhoto: Boolean = false,
@@ -94,6 +98,7 @@ data class TaskDetailUiState(
             pendingPhotos.isNotEmpty() ||
             commentText.isNotBlank() ||
             counterValue.isNotBlank() ||
+            colorCounterValue.isNotBlank() ||
             equipmentScan != null ||
             noAccess ||
             partsEdited ||
@@ -137,6 +142,8 @@ class TaskDetailViewModel(
             queuedOutbox = initialOutbox,
             geoSnapshot = initialOutbox?.geoSnapshot ?: repository.getCachedGeoSnapshot(),
             counterValue = initialOutbox?.counterValue.orEmpty(),
+            colorCounterValue = initialOutbox?.colorCounterValue.orEmpty(),
+            showColorCounter = !initialOutbox?.colorCounterValue.isNullOrBlank(),
             counterAutoDetected = false,
             equipmentScan = initialOutbox?.equipmentScan,
             noAccess = initialOutbox?.noAccess ?: false
@@ -159,6 +166,8 @@ class TaskDetailViewModel(
                             markAsRepaired = false,
                             commentText = "",
                             counterValue = "",
+                            colorCounterValue = "",
+                            showColorCounter = false,
                             counterAutoDetected = false,
                             detectedCounterRoi = null,
                             equipmentScan = null,
@@ -519,6 +528,71 @@ class TaskDetailViewModel(
         }
     }
 
+    fun enableColorCounterAndOpenDialog() {
+        _uiState.update {
+            it.copy(
+                showColorCounter = true,
+                showManualColorCounterPrompt = true,
+                colorCounterPromptReason = null,
+                actionMessage = null
+            )
+        }
+    }
+
+    fun openManualColorCounterDialog() {
+        _uiState.update {
+            it.copy(
+                showColorCounter = true,
+                showManualColorCounterPrompt = true,
+                colorCounterPromptReason = null,
+                actionMessage = null
+            )
+        }
+    }
+
+    fun dismissManualColorCounterDialog() {
+        _uiState.update { state ->
+            state.copy(
+                showManualColorCounterPrompt = false,
+                colorCounterPromptReason = null,
+                showColorCounter = state.colorCounterValue.isNotBlank()
+            )
+        }
+    }
+
+    fun removeColorCounter() {
+        _uiState.update {
+            it.copy(
+                colorCounterValue = "",
+                showColorCounter = false,
+                showManualColorCounterPrompt = false,
+                colorCounterPromptReason = null,
+                actionMessage = null
+            )
+        }
+    }
+
+    fun submitManualColorCounter(rawInput: String) {
+        val normalized = TaskSaveValidator.normalizeCounterDigits(rawInput)
+        if (!TaskSaveValidator.isValidCounter(normalized)) {
+            _uiState.update {
+                it.copy(
+                    colorCounterPromptReason = "Введите корректное целое число цветного счётчика (от 1 до 9 цифр)"
+                )
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                colorCounterValue = normalized,
+                showColorCounter = true,
+                showManualColorCounterPrompt = false,
+                colorCounterPromptReason = null,
+                actionMessage = null
+            )
+        }
+    }
+
     fun onEquipmentScanned(result: EquipmentScanResult) {
         val detail = _uiState.value.detail
         val ticketText = if (detail != null) "${detail.name}\n${detail.description}" else ""
@@ -828,6 +902,8 @@ class TaskDetailViewModel(
                 markAsRepaired = false,
                 commentText = "",
                 counterValue = "",
+                colorCounterValue = "",
+                showColorCounter = false,
                 counterAutoDetected = false,
                 detectedCounterRoi = null,
                 equipmentScan = null,
@@ -919,7 +995,9 @@ class TaskDetailViewModel(
                 meta = detail.customFieldsMeta,
                 partRows = state.partItems,
                 warehouseOption = state.selectedWarehouseOption,
-                includeWarehouse = state.selectedWarehouseOption != null
+                includeWarehouse = state.selectedWarehouseOption != null,
+                counterValue = state.counterValue,
+                colorCounterValue = state.colorCounterValue
             )
             val combinedComment = buildList {
                 if (state.commentText.isNotBlank()) add(state.commentText.trim())
@@ -934,11 +1012,14 @@ class TaskDetailViewModel(
                 pendingPhotos = state.pendingPhotos,
                 comment = combinedComment,
                 counterValue = state.counterValue,
+                colorCounterValue = state.colorCounterValue,
                 geoSnapshot = state.geoSnapshot,
                 equipmentScan = state.equipmentScan,
                 noAccess = state.noAccess,
                 customFields = cfPayload.fieldValues,
                 customFieldFallbackNames = cfPayload.comboNameFallbacks,
+                numericCustomFieldKeys = cfPayload.numericFieldKeys,
+                extraCustomFieldsCommentLines = cfPayload.humanFallbackLines,
                 allowOfflineQueue = true,
                 forcedRecordedAtText = forcedRecordedAtText,
                 onStageChange = { stage ->
@@ -950,12 +1031,15 @@ class TaskDetailViewModel(
                     val freshOutbox = repository.getOutboxEntry(taskId)
                     val refreshedPhotos = freshOutbox?.let(::outboxEntryToPendingPhotos).orEmpty()
                     _uiState.update {
+                        val queuedColor = freshOutbox?.colorCounterValue ?: it.colorCounterValue
                         it.copy(
                             isSaving = false,
                             savingStage = "",
                             queuedOutbox = freshOutbox,
                             pendingPhotos = refreshedPhotos,
                             counterValue = freshOutbox?.counterValue ?: it.counterValue,
+                            colorCounterValue = queuedColor,
+                            showColorCounter = queuedColor.isNotBlank(),
                             geoSnapshot = freshOutbox?.geoSnapshot ?: it.geoSnapshot,
                             equipmentScan = freshOutbox?.equipmentScan ?: it.equipmentScan
                         )
@@ -970,6 +1054,8 @@ class TaskDetailViewModel(
                             markAsRepaired = false,
                             commentText = "",
                             counterValue = "",
+                            colorCounterValue = "",
+                            showColorCounter = false,
                             counterAutoDetected = false,
                             detectedCounterRoi = null,
                             equipmentScan = null,

@@ -20,6 +20,8 @@ struct TaskDetailView: View {
     @State private var pendingPhotos: [PendingPhoto] = []
     @State private var counterValue = ""
     @State private var counterSourceLabel = ""
+    @State private var colorCounterValue = ""
+    @State private var showColorCounter = false
     @State private var detectedCounterRoi: NormalizedCounterRect?
     @State private var serialNumber = ""
     @State private var noAccess = false
@@ -58,6 +60,8 @@ struct TaskDetailView: View {
 
     @State private var showManualCounterAlert = false
     @State private var manualCounterDraft = ""
+    @State private var showManualColorCounterAlert = false
+    @State private var manualColorCounterDraft = ""
     @State private var showCropSheet = false
     @State private var showSerialScanner = false
     @State private var showManualSerialAlert = false
@@ -81,6 +85,7 @@ struct TaskDetailView: View {
             partsEdited ||
             whChanged ||
             TaskSaveValidator.isValidCounter(counterValue) ||
+            TaskSaveValidator.isValidCounter(colorCounterValue) ||
             !serialNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -211,6 +216,15 @@ struct TaskDetailView: View {
             Button("Сохранить") {
                 counterValue = TaskSaveValidator.normalizeCounterDigits(manualCounterDraft)
                 counterSourceLabel = counterValue.isEmpty ? "" : "MANUAL"
+            }
+            Button("Отмена", role: .cancel) {}
+        }
+        .alert("Цветной счётчик копий", isPresented: $showManualColorCounterAlert) {
+            TextField("Например: 42150", text: $manualColorCounterDraft)
+                .keyboardType(.numberPad)
+            Button("Сохранить") {
+                colorCounterValue = TaskSaveValidator.normalizeCounterDigits(manualColorCounterDraft)
+                if !colorCounterValue.isEmpty { showColorCounter = true }
             }
             Button("Отмена", role: .cancel) {}
         }
@@ -975,6 +989,23 @@ struct TaskDetailView: View {
 
             if dt == .avr {
                 avrCounterBanner(hasAvrPhoto: !ofType.isEmpty, isOptional: skipTestListAndCounter)
+                if showColorCounter {
+                    avrColorCounterBanner()
+                } else {
+                    Button {
+                        showColorCounter = true
+                        manualColorCounterDraft = ""
+                        showManualColorCounterAlert = true
+                    } label: {
+                        Label("Добавить цветной счётчик", systemImage: "plus.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(IntraColors.brandPrimary)
+                    .disabled(isSaving)
+                }
                 avrSerialBanner()
             }
         }
@@ -990,31 +1021,84 @@ struct TaskDetailView: View {
         let subtitle = valid
             ? (counterSourceLabel == "AUTO" ? "Автоматически распознан на фото АВР" : "Указано инженером")
             : (isOptional ? "Необязательно (нет доступа)" : "Обязательно перед сохранением")
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Счётчик копий").font(.caption.bold()).foregroundColor(IntraColors.textSecondary)
-                Spacer()
-                if hasAvrPhoto {
-                    Button("Область") { showCropSheet = true }.font(.caption.bold()).buttonStyle(.bordered)
-                }
+        return HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(showColorCounter ? "Чёрно-белый счётчик" : "Счётчик копий")
+                    .font(.caption.bold())
+                    .foregroundColor(IntraColors.textSecondary)
+                Text(valid ? IntraDomainLogic.groupThousands(counterValue) : (isOptional ? "Не требуется" : "Не распознан"))
+                    .font(.title3.bold())
+                    .lineLimit(1)
+                    .foregroundColor(IntraColors.textPrimary)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundColor(IntraColors.textSecondary)
+            }
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 6) {
                 Button(valid ? "Изменить" : "Ввести") {
                     manualCounterDraft = counterValue
                     showManualCounterAlert = true
                 }
                 .font(.caption.bold())
                 .buttonStyle(.bordered)
+                .fixedSize(horizontal: true, vertical: false)
+
+                if hasAvrPhoto {
+                    Button("Область") { showCropSheet = true }
+                        .font(.caption.bold())
+                        .buttonStyle(.bordered)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
-            Text(valid ? IntraDomainLogic.groupThousands(counterValue) : (isOptional ? "Не требуется" : "Не распознан"))
-                .font(.title3.bold())
-                .lineLimit(1)
-                .foregroundColor(IntraColors.textPrimary)
-            Text(subtitle)
-                .font(.caption)
-                .foregroundColor(IntraColors.textSecondary)
         }
         .padding(10)
         .background(neutralBg)
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func avrColorCounterBanner() -> some View {
+        let valid = TaskSaveValidator.isValidCounter(colorCounterValue)
+        let neutralBg = valid ? IntraColors.emeraldTint : Color.white
+        return HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Цветной счётчик")
+                    .font(.caption.bold())
+                    .foregroundColor(valid ? IntraColors.emeraldDeep : IntraColors.brandPrimary)
+                Text(valid ? IntraDomainLogic.groupThousands(colorCounterValue) : "Не указан")
+                    .font(.title3.bold())
+                    .lineLimit(1)
+                    .foregroundColor(valid ? IntraColors.textPrimary : IntraColors.brandPrimary)
+                Text(valid ? "Для цветного аппарата" : "Нажмите «Ввести» для указания")
+                    .font(.caption)
+                    .foregroundColor(IntraColors.textSecondary)
+            }
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 6) {
+                Button(valid ? "Изменить" : "Ввести") {
+                    manualColorCounterDraft = colorCounterValue
+                    showManualColorCounterAlert = true
+                }
+                .font(.caption.bold())
+                .buttonStyle(.bordered)
+                .fixedSize(horizontal: true, vertical: false)
+
+                Button("Убрать", role: .destructive) {
+                    showColorCounter = false
+                    colorCounterValue = ""
+                }
+                .font(.caption.bold())
+                .buttonStyle(.bordered)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .padding(10)
+        .background(neutralBg)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(valid ? IntraColors.emeraldSuccess.opacity(0.45) : IntraColors.brandPrimary.opacity(0.35), lineWidth: 1)
+        )
     }
 
     private func avrSerialBanner() -> some View {
@@ -1162,14 +1246,36 @@ struct TaskDetailView: View {
         )
         return VStack(spacing: 8) {
             if let actionError {
-                Text(actionError).font(.caption.bold()).foregroundColor(IntraColors.errorRed)
+                let errContent = Text(actionError)
+                    .font(.caption.bold())
+                    .foregroundColor(IntraColors.errorRed)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                ViewThatFits(in: .vertical) {
+                    errContent
+                    ScrollView(.vertical) {
+                        errContent
+                    }
+                    .frame(maxHeight: 120)
+                }
+                .padding(8)
+                .background(IntraColors.errorTint)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
             HStack(spacing: 8) {
                 IntraPill(text: (readiness.hasAvr ? "✓ " : "! ") + "АВР", fg: readiness.hasAvr ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasAvr ? IntraColors.emeraldTint : IntraColors.warningTint)
                 if !readiness.skipTestListAndCounter {
                     IntraPill(text: (readiness.hasTestList ? "✓ " : "! ") + "Тест-лист", fg: readiness.hasTestList ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasTestList ? IntraColors.emeraldTint : IntraColors.warningTint)
+                    let counterPillText: String = {
+                        guard readiness.hasValidCounter else { return "! Счётчик" }
+                        if TaskSaveValidator.isValidCounter(colorCounterValue) {
+                            return "✓ Счётчик: \(IntraDomainLogic.groupThousands(counterValue)) / \(IntraDomainLogic.groupThousands(colorCounterValue))"
+                        }
+                        return "✓ Счётчик: \(IntraDomainLogic.groupThousands(counterValue))"
+                    }()
                     IntraPill(
-                        text: readiness.hasValidCounter ? "✓ Счётчик: \(IntraDomainLogic.groupThousands(counterValue))" : "! Счётчик",
+                        text: counterPillText,
                         fg: readiness.hasValidCounter ? IntraColors.emeraldDeep : IntraColors.warningAmber,
                         bg: readiness.hasValidCounter ? IntraColors.emeraldTint : IntraColors.warningTint
                     )
@@ -1216,6 +1322,8 @@ struct TaskDetailView: View {
                 commentText = queued.userComment
                 counterValue = queued.counterValue
                 counterSourceLabel = queued.counterValue.isEmpty ? "" : "MANUAL"
+                colorCounterValue = queued.colorCounterValue
+                showColorCounter = !queued.colorCounterValue.isEmpty
                 serialNumber = queued.serialNumber
                 markAsRepaired = queued.newStatusId != nil
                 noAccess = queued.noAccess
@@ -1346,7 +1454,9 @@ struct TaskDetailView: View {
                     meta: d.customFieldsMeta,
                     partRows: partItems,
                     warehouseOption: selectedWarehouseOption,
-                    includeWarehouse: includeWarehouse
+                    includeWarehouse: includeWarehouse,
+                    counterValue: counterValue,
+                    colorCounterValue: colorCounterValue
                 )
                 let baseComment = commentText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let extraFallback = cfPayload.fallbackCommentLines.joined(separator: "\n\n")
@@ -1360,12 +1470,15 @@ struct TaskDetailView: View {
                     newStatusId: targetId,
                     userComment: effectiveComment,
                     counterValue: counterValue,
+                    colorCounterValue: colorCounterValue,
                     serialNumber: serialNumber,
                     pendingPhotos: pendingPhotos,
                     geoSnapshot: geoSnapshot,
                     noAccess: noAccess,
                     customFields: cfPayload.fieldValues,
-                    customFieldFallbackNames: cfPayload.comboNameFallbacks
+                    customFieldFallbackNames: cfPayload.comboNameFallbacks,
+                    numericCustomFieldKeys: cfPayload.numericFieldKeys,
+                    extraCustomFieldsCommentLines: cfPayload.humanFallbackLines
                 )
                 await MainActor.run {
                     isSaving = false

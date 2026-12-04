@@ -1134,10 +1134,9 @@ button:disabled {
 
 .avr-metric-top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
 }
 
 .avr-metric-label {
@@ -1152,17 +1151,22 @@ button:disabled {
 
 .avr-metric-actions {
   display: flex;
+  flex-direction: column;
+  align-items: flex-end;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .avr-metric-pill-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 5px 8px;
+  padding: 5px 10px;
   border-radius: 10px;
   font-size: 12px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: #fff;
   color: var(--text-primary);
 }

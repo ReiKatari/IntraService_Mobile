@@ -123,6 +123,8 @@ const state = {
   pendingPhotos: [],
   counterValue: '',
   counterSourceLabel: '',
+  colorCounterValue: '',
+  showColorCounter: false,
   serialNumber: '',
   serialSourceLabel: '',
   serialMatchesTicket: null,
@@ -545,6 +547,8 @@ async function openTicketDetail(taskId) {
   state.pendingPhotos = [];
   state.counterValue = '';
   state.counterSourceLabel = '';
+  state.colorCounterValue = '';
+  state.showColorCounter = false;
   state.serialNumber = '';
   state.serialSourceLabel = '';
   state.serialMatchesTicket = null;
@@ -573,6 +577,8 @@ async function openTicketDetail(taskId) {
     state.commentText = queued.userComment || '';
     state.counterValue = queued.counterValue || '';
     state.counterSourceLabel = queued.counterValue ? 'MANUAL' : '';
+    state.colorCounterValue = queued.colorCounterValue || '';
+    state.showColorCounter = Boolean(queued.colorCounterValue);
     updateSerialWithTicketCheck(queued.serialNumber || '', queued.serialNumber ? 'MANUAL' : '');
     state.markAsRepaired = Boolean(queued.newStatusId);
     state.noAccess = Boolean(queued.noAccess);
@@ -622,6 +628,8 @@ async function reloadDetailPreservingEdits() {
       state.commentText = queued.userComment || '';
       state.counterValue = queued.counterValue || '';
       state.counterSourceLabel = queued.counterValue ? 'MANUAL' : '';
+      state.colorCounterValue = queued.colorCounterValue || '';
+      state.showColorCounter = Boolean(queued.colorCounterValue);
       updateSerialWithTicketCheck(queued.serialNumber || '', queued.serialNumber ? 'MANUAL' : '');
       state.markAsRepaired = Boolean(queued.newStatusId);
       state.pendingPhotos = (queued.photos || []).map((p) => {
@@ -853,10 +861,11 @@ async function runOcrForAvrPhoto(photoId) {
   }
 }
 
-function openManualCounterModal(hint = '') {
+function openManualCounterModal(hint = '', isColor = false) {
   state.modal = {
     kind: 'COUNTER_MANUAL',
-    value: state.counterValue || '',
+    isColor: Boolean(isColor),
+    value: isColor ? (state.colorCounterValue || '') : (state.counterValue || ''),
     hint
   };
   renderModal();
@@ -1071,7 +1080,9 @@ async function handleSaveTicket() {
       meta: detail.customFieldsMeta,
       partRows: state.partItems,
       warehouseOption: state.selectedWarehouseOption,
-      includeWarehouse: Boolean(state.selectedWarehouseOption)
+      includeWarehouse: Boolean(state.selectedWarehouseOption),
+      counterValue: state.counterValue,
+      colorCounterValue: state.colorCounterValue
     });
     const combinedUserComment = [
       state.commentText.trim(),
@@ -1083,13 +1094,16 @@ async function handleSaveTicket() {
       newStatusId,
       userComment: combinedUserComment,
       counterValue: state.counterValue,
+      colorCounterValue: state.colorCounterValue,
       serialNumber: state.serialNumber,
       serialMatchNote: state.serialMatchNote,
       pendingPhotos: state.pendingPhotos,
       geoSnapshot: state.geoSnapshot,
       noAccess: state.noAccess,
       customFields: cfPayload.fieldValues,
-      customFieldFallbackNames: cfPayload.comboNameFallbacks
+      customFieldFallbackNames: cfPayload.comboNameFallbacks,
+      numericCustomFieldKeys: cfPayload.numericFieldKeys,
+      extraCustomFieldsCommentLines: cfPayload.humanFallbackLines
     });
 
     await refreshOutboxState();
@@ -1126,6 +1140,7 @@ function computeHasChanges() {
     state.commentText.trim() ||
     state.markAsRepaired ||
     TaskSaveValidator.isValidCounter(state.counterValue) ||
+    TaskSaveValidator.isValidCounter(state.colorCounterValue) ||
     state.serialNumber.trim() ||
     state.noAccess ||
     state.partsEdited ||
@@ -1586,38 +1601,70 @@ function renderPhotoCategoryBlock(docKey, d) {
               : 'Считан с шильдика / штрихкода')
       : (expectedSn ? `В заявке указан S/N: ${expectedSn}` : 'Определится после фото АВР или нажмите для ввода');
 
+    const hasColorCounter = TaskSaveValidator.isValidCounter(state.colorCounterValue);
     extrasHtml = `
       <div class="avr-metric-banner ${hasCounter ? 'ok' : 'warn'}" id="avr-counter-banner" role="button" tabindex="0">
         <div class="avr-metric-top">
-          <span class="avr-metric-label">Счётчик копий</span>
+          <div>
+            <span class="avr-metric-label">${state.showColorCounter ? 'Чёрно-белый счётчик' : 'Счётчик копий'}</span>
+            <div class="avr-metric-value">${hasCounter ? esc(groupThousands(state.counterValue)) : 'Не указан'}</div>
+            <div class="avr-metric-sub">
+              ${hasCounter
+                ? (state.counterSourceLabel === 'AUTO' ? 'Автоматически распознан на фото АВР' : 'Указано инженером вручную')
+                : 'Определится после фото АВР или нажмите для ввода'}
+            </div>
+          </div>
           <div class="avr-metric-actions">
-            ${pendingOfType.length > 0 ? `<button type="button" class="avr-metric-pill-btn region" id="avr-crop-btn">${svgIcon('crop', 14)} Область</button>` : ''}
             <button type="button" class="avr-metric-pill-btn" id="avr-counter-edit-btn" style="color:${hasCounter ? 'var(--emerald-deep)' : 'var(--amber)'};">
               ${svgIcon('edit', 14)} ${hasCounter ? 'Изменить' : 'Ввести'}
             </button>
+            ${pendingOfType.length > 0 ? `<button type="button" class="avr-metric-pill-btn region" id="avr-crop-btn">${svgIcon('crop', 14)} Область</button>` : ''}
           </div>
-        </div>
-        <div class="avr-metric-value">${hasCounter ? esc(groupThousands(state.counterValue)) : 'Не указан'}</div>
-        <div class="avr-metric-sub">
-          ${hasCounter
-            ? (state.counterSourceLabel === 'AUTO' ? 'Автоматически распознан на фото АВР' : 'Указано инженером вручную')
-            : 'Определится после фото АВР или нажмите для ввода'}
         </div>
       </div>
 
+      ${state.showColorCounter ? `
+        <div class="avr-metric-banner ${hasColorCounter ? 'ok' : ''}" id="avr-color-counter-banner" role="button" tabindex="0"
+          style="${hasColorCounter ? '' : 'border-color:rgba(30,126,200,0.35);'}">
+          <div class="avr-metric-top">
+            <div>
+              <span class="avr-metric-label" style="${hasColorCounter ? '' : 'color:var(--brand-primary);'}">Цветной счётчик</span>
+              <div class="avr-metric-value" style="${hasColorCounter ? '' : 'color:var(--brand-primary);font-size:17px;'}">${hasColorCounter ? esc(groupThousands(state.colorCounterValue)) : 'Не указан'}</div>
+              <div class="avr-metric-sub">
+                ${hasColorCounter ? 'Для цветного аппарата' : 'Нажмите для ввода цветного счётчика'}
+              </div>
+            </div>
+            <div class="avr-metric-actions">
+              <button type="button" class="avr-metric-pill-btn" id="avr-color-edit-btn" style="color:${hasColorCounter ? 'var(--emerald-deep)' : 'var(--brand-primary)'};">
+                ${svgIcon('edit', 14)} ${hasColorCounter ? 'Изменить' : 'Ввести'}
+              </button>
+              <button type="button" class="avr-metric-pill-btn" id="avr-color-remove-btn" style="background:var(--red-tint);color:var(--red);">
+                ${svgIcon('close', 14)} Убрать
+              </button>
+            </div>
+          </div>
+        </div>
+      ` : `
+        <button type="button" class="btn btn-outline btn-sm btn-full" id="add-color-counter-btn" style="border-radius:12px;">
+          + Добавить цветной счётчик
+        </button>
+      `}
+
       <div class="avr-metric-banner ${serialBannerClass}" id="avr-serial-banner" role="button" tabindex="0">
         <div class="avr-metric-top">
-          <span class="avr-metric-label">Серийный номер (S/N)</span>
+          <div>
+            <span class="avr-metric-label">Серийный номер (S/N)</span>
+            <div class="avr-metric-value">${hasSerial ? esc(state.serialNumber) : 'Не указан'}</div>
+            <div class="avr-metric-sub">${esc(serialSub)}</div>
+          </div>
           <div class="avr-metric-actions">
-            <button type="button" class="avr-metric-pill-btn region" id="serial-scan-btn">${svgIcon('qrScanner', 14)} Сканер</button>
             <button type="button" class="avr-metric-pill-btn" id="serial-edit-btn"
               style="color:${serialMismatch ? 'var(--red)' : (hasSerial ? 'var(--emerald-deep)' : 'var(--amber)')};">
               ${svgIcon('edit', 14)} ${hasSerial ? 'Изменить' : 'Ввести'}
             </button>
+            <button type="button" class="avr-metric-pill-btn region" id="serial-scan-btn">${svgIcon('qrScanner', 14)} Сканер</button>
           </div>
         </div>
-        <div class="avr-metric-value">${hasSerial ? esc(state.serialNumber) : 'Не указан'}</div>
-        <div class="avr-metric-sub">${esc(serialSub)}</div>
       </div>
     `;
   }
@@ -2133,14 +2180,14 @@ function renderDetailBody(d, queued) {
     <!-- Centered Bottom Sticky Readiness & Save Bar -->
     <div class="sticky-save-bar">
       <div class="sticky-save-inner">
-        ${state.saveActionMessage ? `<div style="font-size:12px;color:var(--red);font-weight:600;text-align:center;">${esc(state.saveActionMessage)}</div>` : ''}
+        ${state.saveActionMessage ? `<div style="font-size:12px;color:var(--red);font-weight:600;text-align:left;background:var(--red-tint);border-radius:10px;padding:8px 10px;white-space:pre-wrap;word-break:break-word;max-height:140px;overflow-y:auto;line-height:1.35;">${esc(state.saveActionMessage)}</div>` : ''}
         ${!state.isSaving ? `
           <div class="readiness-row">
             <span class="req-pill ${readiness.hasAvr ? 'ok' : 'miss'}">${svgIcon(readiness.hasAvr ? 'checkCircle' : 'warning', 14)} АВР</span>
             ${!readiness.skipTestListAndCounter ? `
               <span class="req-pill ${readiness.hasTestList ? 'ok' : 'miss'}">${svgIcon(readiness.hasTestList ? 'checkCircle' : 'warning', 14)} Тест-лист</span>
               <span class="req-pill ${readiness.hasValidCounter ? 'ok' : 'miss'}">
-                ${svgIcon(readiness.hasValidCounter ? 'checkCircle' : 'warning', 14)} ${readiness.hasValidCounter ? `Счётчик: ${esc(groupThousands(state.counterValue))}` : 'Счётчик'}
+                ${svgIcon(readiness.hasValidCounter ? 'checkCircle' : 'warning', 14)} ${readiness.hasValidCounter ? (TaskSaveValidator.isValidCounter(state.colorCounterValue) ? `Счётчик: ${esc(groupThousands(state.counterValue))} / ${esc(groupThousands(state.colorCounterValue))}` : `Счётчик: ${esc(groupThousands(state.counterValue))}`) : 'Счётчик'}
               </span>
             ` : ''}
           </div>
@@ -2300,16 +2347,17 @@ function renderModal() {
   }
 
   if (m.kind === 'COUNTER_MANUAL') {
+    const isColor = Boolean(m.isColor);
     modalRoot.innerHTML = `
       <div class="modal-backdrop">
         <div class="modal-sheet">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <strong style="font-size:17px;">Счётчик копий (АВР)</strong>
+            <strong style="font-size:17px;">${isColor ? 'Цветной счётчик копий' : 'Счётчик копий (АВР)'}</strong>
             <button type="button" id="close-counter-modal">${svgIcon('close', 20)}</button>
           </div>
           ${m.hint ? `<div class="banner banner-warn">${esc(m.hint)}</div>` : ''}
           <div class="input-box">
-            <input id="manual-counter-input" type="text" inputmode="numeric" placeholder="Например: 2320" value="${esc(m.value)}">
+            <input id="manual-counter-input" type="text" inputmode="numeric" placeholder="${isColor ? 'Например: 42150' : 'Например: 2320'}" value="${esc(m.value)}">
           </div>
           <div style="display:flex;gap:8px;justify-content:flex-end;">
             <button type="button" class="btn btn-outline-neutral" id="cancel-counter-btn">Отмена</button>
@@ -2324,8 +2372,13 @@ function renderModal() {
       modalRoot.querySelector('#cancel-counter-btn').onclick = () => { state.modal = null; renderModal(); };
     modalRoot.querySelector('#save-counter-btn').onclick = () => {
       const clean = TaskSaveValidator.normalizeCounterDigits(inputEl.value);
-      state.counterValue = clean;
-      state.counterSourceLabel = clean ? 'MANUAL' : '';
+      if (isColor) {
+        state.colorCounterValue = clean;
+        if (clean) state.showColorCounter = true;
+      } else {
+        state.counterValue = clean;
+        state.counterSourceLabel = clean ? 'MANUAL' : '';
+      }
       state.modal = null;
       renderModal();
       render();
@@ -2940,7 +2993,22 @@ function bindEvents() {
     });
 
     document.getElementById('avr-crop-btn')?.addEventListener('click', openCropCounterModal);
-    document.getElementById('avr-counter-edit-btn')?.addEventListener('click', () => openManualCounterModal());
+    document.getElementById('avr-counter-edit-btn')?.addEventListener('click', () => openManualCounterModal('', false));
+    document.getElementById('add-color-counter-btn')?.addEventListener('click', () => {
+      state.showColorCounter = true;
+      render();
+      openManualCounterModal('', true);
+    });
+    document.getElementById('avr-color-counter-banner')?.addEventListener('click', (ev) => {
+      if (ev.target.closest('button')) return;
+      openManualCounterModal('', true);
+    });
+    document.getElementById('avr-color-edit-btn')?.addEventListener('click', () => openManualCounterModal('', true));
+    document.getElementById('avr-color-remove-btn')?.addEventListener('click', () => {
+      state.showColorCounter = false;
+      state.colorCounterValue = '';
+      render();
+    });
     document.getElementById('serial-scan-btn')?.addEventListener('click', openSerialCameraScanner);
     document.getElementById('serial-edit-btn')?.addEventListener('click', openManualSerialModal);
 

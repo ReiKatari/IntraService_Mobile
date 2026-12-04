@@ -229,6 +229,28 @@ enum IntraCustomFieldsLogic {
             normalizeName($0.name).contains("товары")
         }
 
+        func isCounterCandidate(_ f: TaskTypeFieldDef) -> Bool {
+            let n = normalizeName(f.name)
+            if n.contains("дата") || n.contains("время") || n.contains("фото") || n.contains("комментар") {
+                return false
+            }
+            return n.contains("счётчик") || n.contains("счетчик") || n.contains("counter") ||
+                n.contains("пробег") || n.contains("отпечат") || n.contains("копий")
+        }
+        let colorCounterField = fieldDefs.first { f in
+            guard isCounterCandidate(f) else { return false }
+            let n = normalizeName(f.name)
+            return n.contains("цвет") || n.contains("color")
+        }
+        let bwCounterField = fieldDefs.first { f in
+            guard isCounterCandidate(f) else { return false }
+            if let cc = colorCounterField, f.id == cc.id { return false }
+            let n = normalizeName(f.name)
+            return n.contains("ч/б") || n.contains("чб") || n.contains("черно") || n.contains("чёрно") || n.contains("моно")
+        } ?? fieldDefs.first { f in
+            isCounterCandidate(f) && f.id != colorCounterField?.id
+        }
+
         return TicketCustomFieldsMeta(
             typeId: typeId,
             serviceId: serviceId,
@@ -238,6 +260,8 @@ enum IntraCustomFieldsLogic {
             quantityField: qtyField,
             combinedItemsField: combinedField,
             warehouseField: warehouseField,
+            bwCounterField: bwCounterField,
+            colorCounterField: colorCounterField,
             initialFieldValues: fieldValues
         )
     }
@@ -368,11 +392,15 @@ enum IntraCustomFieldsLogic {
         meta: TicketCustomFieldsMeta,
         partRows: [TicketPartItemRow],
         warehouseOption: TaskTypeComboBoxOption?,
-        includeWarehouse: Bool
+        includeWarehouse: Bool,
+        counterValue: String = "",
+        colorCounterValue: String = ""
     ) -> CustomFieldsPayloadResult {
         var fieldMap: [String: String] = [:]
         var nameFallbacks: [String: String] = [:]
+        var numericKeys: Set<String> = []
         var commentLines: [String] = []
+        var humanLines: [String] = []
 
         let nonEmptyRows = partRows.filter { !$0.isBlankRow }
         if !nonEmptyRows.isEmpty {
@@ -395,7 +423,9 @@ enum IntraCustomFieldsLogic {
                 fieldMap["Field\(uf.id)"] = join(uf, uVals)
             }
             if !qVals.isEmpty, let qf = meta.quantityField {
-                fieldMap["Field\(qf.id)"] = join(qf, qVals, sumIfNum: true)
+                let qKey = "Field\(qf.id)"
+                fieldMap[qKey] = join(qf, qVals, sumIfNum: true)
+                if qf.fieldTypeId == 2 { numericKeys.insert(qKey) }
             }
             if let cf = meta.combinedItemsField {
                 let text = nonEmptyRows.compactMap { row -> String? in
@@ -411,35 +441,55 @@ enum IntraCustomFieldsLogic {
                 if !text.isEmpty { fieldMap["Field\(cf.id)"] = text }
             }
 
+            let lines = nonEmptyRows.enumerated().map { idx, row in
+                var segs: [String] = []
+                let p = row.partNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+                let u = row.ut.trimmingCharacters(in: .whitespacesAndNewlines)
+                let q = row.quantity.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !p.isEmpty { segs.append("Парт-номер: \(p)") }
+                if !u.isEmpty { segs.append("УТ: \(u)") }
+                if !q.isEmpty { segs.append("Кол-во: \(q)") }
+                return "\(idx + 1). \(segs.joined(separator: ", "))"
+            }
+            let itemsBlock = "Товары заявки:\n\(lines.joined(separator: "\n"))"
+            humanLines.append(itemsBlock)
             if meta.partNumberField == nil || meta.utField == nil || meta.quantityField == nil {
-                let lines = nonEmptyRows.enumerated().map { idx, row in
-                    var segs: [String] = []
-                    let p = row.partNumber.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let u = row.ut.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let q = row.quantity.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !p.isEmpty { segs.append("Парт-номер: \(p)") }
-                    if !u.isEmpty { segs.append("УТ: \(u)") }
-                    if !q.isEmpty { segs.append("Кол-во: \(q)") }
-                    return "\(idx + 1). \(segs.joined(separator: ", "))"
-                }
-                commentLines.append("Товары заявки:\n\(lines.joined(separator: "\n"))")
+                commentLines.append(itemsBlock)
             }
         }
 
+        let cleanBw = TaskSaveValidator.normalizeCounterDigits(counterValue)
+        let cleanColor = TaskSaveValidator.normalizeCounterDigits(colorCounterValue)
+        if !cleanBw.isEmpty, let bf = meta.bwCounterField {
+            let key = "Field\(bf.id)"
+            fieldMap[key] = cleanBw
+            if bf.fieldTypeId == 2 { numericKeys.insert(key) }
+        }
+        if !cleanColor.isEmpty, let cf = meta.colorCounterField {
+            let key = "Field\(cf.id)"
+            fieldMap[key] = cleanColor
+            if cf.fieldTypeId == 2 { numericKeys.insert(key) }
+        }
+
         if includeWarehouse, let opt = warehouseOption {
+            let whLine = "Склад (Инженер ОТС): \(opt.name)"
+            humanLines.append(whLine)
             if let wf = meta.warehouseField {
                 let key = "Field\(wf.id)"
                 fieldMap[key] = opt.id > 0 ? String(opt.id) : opt.name
+                if opt.id > 0 { numericKeys.insert(key) }
                 nameFallbacks[key] = opt.name
             } else {
-                commentLines.append("Склад (Инженер ОТС): \(opt.name)")
+                commentLines.append(whLine)
             }
         }
 
         return CustomFieldsPayloadResult(
             fieldValues: fieldMap,
             comboNameFallbacks: nameFallbacks,
-            fallbackCommentLines: commentLines
+            numericFieldKeys: Array(numericKeys).sorted(),
+            fallbackCommentLines: commentLines,
+            humanFallbackLines: humanLines
         )
     }
 

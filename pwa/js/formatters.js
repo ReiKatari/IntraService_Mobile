@@ -534,6 +534,7 @@ export function formatGeoSummaryForComment(geo) {
 export function buildSubmissionComment({
   userComment = '',
   counterValue = '',
+  colorCounterValue = '',
   serialNumber = '',
   serialMatchNote = '',
   photoCounts = { AVR: 0, TEST_LIST: 0, CONFIG_LIST: 0 },
@@ -552,8 +553,22 @@ export function buildSubmissionComment({
   }
 
   const cleanCounter = TaskSaveValidator.normalizeCounterDigits(counterValue);
-  if (cleanCounter && !trimmedComment.includes('Счётчик копий (АВР):')) {
-    sections.push(`Счётчик копий (АВР): ${groupThousands(cleanCounter)}`);
+  const cleanColorCounter = TaskSaveValidator.normalizeCounterDigits(colorCounterValue);
+  if (cleanCounter && cleanColorCounter) {
+    if (!trimmedComment.includes('Счётчик копий (чёрно-белый):')) {
+      sections.push(`Счётчик копий (чёрно-белый): ${groupThousands(cleanCounter)}`);
+    }
+    if (!trimmedComment.includes('Счётчик копий (цветной):')) {
+      sections.push(`Счётчик копий (цветной): ${groupThousands(cleanColorCounter)}`);
+    }
+  } else if (cleanCounter) {
+    if (!trimmedComment.includes('Счётчик копий (АВР):')) {
+      sections.push(`Счётчик копий (АВР): ${groupThousands(cleanCounter)}`);
+    }
+  } else if (cleanColorCounter) {
+    if (!trimmedComment.includes('Счётчик копий (цветной):')) {
+      sections.push(`Счётчик копий (цветной): ${groupThousands(cleanColorCounter)}`);
+    }
   }
 
   const cleanSerial = String(serialNumber || '').trim();
@@ -908,6 +923,24 @@ export function resolveCustomFieldsMeta({
 
   const combinedItemsField = defs.find((f) => normalizeCustomFieldName(f.name).includes('товары')) || null;
 
+  const isCounterCandidate = (f) => {
+    const n = normalizeCustomFieldName(f.name);
+    if (n.includes('дата') || n.includes('время') || n.includes('фото') || n.includes('комментар')) return false;
+    return n.includes('счётчик') || n.includes('счетчик') || n.includes('counter') ||
+      n.includes('пробег') || n.includes('отпечат') || n.includes('копий');
+  };
+  const colorCounterField = defs.find((f) => {
+    if (!isCounterCandidate(f)) return false;
+    const n = normalizeCustomFieldName(f.name);
+    return n.includes('цвет') || n.includes('color');
+  }) || null;
+  const bwCounterField = defs.find((f) => {
+    if (!isCounterCandidate(f)) return false;
+    if (colorCounterField && f.id === colorCounterField.id) return false;
+    const n = normalizeCustomFieldName(f.name);
+    return n.includes('ч/б') || n.includes('чб') || n.includes('черно') || n.includes('чёрно') || n.includes('моно');
+  }) || defs.find((f) => isCounterCandidate(f) && (!colorCounterField || f.id !== colorCounterField.id)) || null;
+
   return {
     typeId,
     serviceId,
@@ -917,6 +950,8 @@ export function resolveCustomFieldsMeta({
     quantityField,
     combinedItemsField,
     warehouseField,
+    bwCounterField,
+    colorCounterField,
     initialFieldValues: fieldValues || {}
   };
 }
@@ -1056,15 +1091,108 @@ export const WarehouseSelectorLogic = {
   }
 };
 
+export function formatDetailedApiError(status, rawBody, { stage = '', sentKeys = [] } = {}) {
+  const genericBoilerplate = new Set([
+    'произошла одна или несколько ошибок.',
+    'произошла одна или несколько ошибок',
+    'an error has occurred.',
+    'an error has occurred',
+    'one or more errors occurred.'
+  ]);
+  const specificMessages = [];
+  const fallbackGeneric = [];
+  const pushMsg = (raw) => {
+    const clean = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    if (genericBoilerplate.has(clean.toLowerCase())) {
+      if (!fallbackGeneric.includes(clean)) fallbackGeneric.push(clean);
+      return;
+    }
+    if (!specificMessages.includes(clean)) specificMessages.push(clean);
+  };
+
+  const walkExceptionNode = (node, depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 5) return;
+    if (node.Message) pushMsg(node.Message);
+    if (node.MessageDetail) pushMsg(node.MessageDetail);
+    if (node.ExceptionMessage) pushMsg(node.ExceptionMessage);
+    if (node.error_description) pushMsg(node.error_description);
+    if (node.detail) pushMsg(node.detail);
+    if (node.title && node.title !== node.Message) pushMsg(node.title);
+    if (node.ModelState && typeof node.ModelState === 'object') {
+      for (const [k, v] of Object.entries(node.ModelState)) {
+        const list = Array.isArray(v) ? v : [v];
+        for (const item of list) {
+          if (item != null && String(item).trim()) {
+            pushMsg(k ? `${k}: ${String(item).trim()}` : String(item).trim());
+          }
+        }
+      }
+    }
+    if (Array.isArray(node.Errors)) {
+      for (const item of node.Errors) {
+        if (typeof item === 'string') pushMsg(item);
+        else if (item && typeof item === 'object') walkExceptionNode(item, depth + 1);
+      }
+    } else if (node.Errors && typeof node.Errors === 'object') {
+      for (const [k, v] of Object.entries(node.Errors)) {
+        if (v != null && String(v).trim()) pushMsg(`${k}: ${String(v).trim()}`);
+      }
+    }
+    if (node.InnerException) walkExceptionNode(node.InnerException, depth + 1);
+    if (Array.isArray(node.InnerExceptions)) {
+      for (const inner of node.InnerExceptions) walkExceptionNode(inner, depth + 1);
+    }
+  };
+
+  const trimmedRaw = String(rawBody || '').trim();
+  if (trimmedRaw) {
+    try {
+      const parsed = JSON.parse(trimmedRaw);
+      if (parsed && typeof parsed === 'object') {
+        walkExceptionNode(parsed, 0);
+      } else if (typeof parsed === 'string') {
+        pushMsg(parsed);
+      }
+    } catch {
+      const stripped = stripHtmlToText(trimmedRaw);
+      if (stripped) pushMsg(stripped.slice(0, 400));
+    }
+  }
+
+  const lines = [];
+  const header = status > 0 ? `Ошибка сервера (HTTP ${status})` : 'Ошибка запроса';
+  const chosen = specificMessages.length > 0 ? specificMessages : fallbackGeneric;
+  if (chosen.length > 0) {
+    lines.push(`${header}: ${chosen[0]}`);
+    for (let i = 1; i < Math.min(chosen.length, 5); i += 1) {
+      lines.push(`Детали: ${chosen[i]}`);
+    }
+  } else {
+    lines.push(header);
+  }
+  const metaParts = [];
+  if (stage) metaParts.push(`этап: ${stage}`);
+  if (Array.isArray(sentKeys) && sentKeys.length > 0) metaParts.push(`поля: ${sentKeys.join(', ')}`);
+  if (metaParts.length > 0) {
+    lines.push(`[${metaParts.join(' | ')}]`);
+  }
+  return lines.join('\n');
+}
+
 export function buildCustomFieldsUpdatePayload({
   meta,
   partRows = [],
   warehouseOption = null,
-  includeWarehouse = true
+  includeWarehouse = true,
+  counterValue = '',
+  colorCounterValue = ''
 }) {
   const fieldValues = {};
   const comboNameFallbacks = {};
+  const numericFieldKeys = [];
   const fallbackCommentLines = [];
+  const humanFallbackLines = [];
 
   const nonEmptyRows = (partRows || []).filter(
     (r) => String(r?.partNumber || '').trim() || String(r?.ut || '').trim() || String(r?.quantity || '').trim()
@@ -1087,7 +1215,9 @@ export function buildCustomFieldsUpdatePayload({
       fieldValues[`Field${meta.utField.id}`] = joinForField(meta.utField, uVals);
     }
     if (qVals.length > 0 && meta?.quantityField) {
-      fieldValues[`Field${meta.quantityField.id}`] = joinForField(meta.quantityField, qVals, true);
+      const qKey = `Field${meta.quantityField.id}`;
+      fieldValues[qKey] = joinForField(meta.quantityField, qVals, true);
+      if (meta.quantityField.fieldTypeId === 2) numericFieldKeys.push(qKey);
     }
     if (meta?.combinedItemsField) {
       const combined = nonEmptyRows.map((row) => [
@@ -1097,28 +1227,52 @@ export function buildCustomFieldsUpdatePayload({
       ].filter(Boolean).join(' | ')).filter(Boolean).join('\n');
       if (combined) fieldValues[`Field${meta.combinedItemsField.id}`] = combined;
     }
+    const itemsLines = nonEmptyRows.map((row, idx) => {
+      const segs = [
+        String(row.partNumber || '').trim() ? `Парт-номер: ${String(row.partNumber).trim()}` : '',
+        String(row.ut || '').trim() ? `УТ: ${String(row.ut).trim()}` : '',
+        String(row.quantity || '').trim() ? `Кол-во: ${String(row.quantity).trim()}` : ''
+      ].filter(Boolean);
+      return `${idx + 1}. ${segs.join(', ')}`;
+    });
+    const itemsBlock = `Товары заявки:\n${itemsLines.join('\n')}`;
+    humanFallbackLines.push(itemsBlock);
     if (!meta?.partNumberField || !meta?.utField || !meta?.quantityField) {
-      const lines = nonEmptyRows.map((row, idx) => {
-        const segs = [
-          String(row.partNumber || '').trim() ? `Парт-номер: ${String(row.partNumber).trim()}` : '',
-          String(row.ut || '').trim() ? `УТ: ${String(row.ut).trim()}` : '',
-          String(row.quantity || '').trim() ? `Кол-во: ${String(row.quantity).trim()}` : ''
-        ].filter(Boolean);
-        return `${idx + 1}. ${segs.join(', ')}`;
-      });
-      fallbackCommentLines.push(`Товары заявки:\n${lines.join('\n')}`);
+      fallbackCommentLines.push(itemsBlock);
     }
+  }
+
+  const cleanBw = TaskSaveValidator.normalizeCounterDigits(counterValue);
+  const cleanColor = TaskSaveValidator.normalizeCounterDigits(colorCounterValue);
+  if (cleanBw && meta?.bwCounterField) {
+    const key = `Field${meta.bwCounterField.id}`;
+    fieldValues[key] = cleanBw;
+    if (meta.bwCounterField.fieldTypeId === 2) numericFieldKeys.push(key);
+  }
+  if (cleanColor && meta?.colorCounterField) {
+    const key = `Field${meta.colorCounterField.id}`;
+    fieldValues[key] = cleanColor;
+    if (meta.colorCounterField.fieldTypeId === 2) numericFieldKeys.push(key);
   }
 
   if (includeWarehouse && warehouseOption) {
+    const whLine = `Склад (Инженер ОТС): ${warehouseOption.name}`;
+    humanFallbackLines.push(whLine);
     if (meta?.warehouseField) {
       const key = `Field${meta.warehouseField.id}`;
       fieldValues[key] = warehouseOption.id > 0 ? String(warehouseOption.id) : warehouseOption.name;
+      if (warehouseOption.id > 0) numericFieldKeys.push(key);
       comboNameFallbacks[key] = warehouseOption.name;
     } else {
-      fallbackCommentLines.push(`Склад (Инженер ОТС): ${warehouseOption.name}`);
+      fallbackCommentLines.push(whLine);
     }
   }
 
-  return { fieldValues, comboNameFallbacks, fallbackCommentLines };
+  return {
+    fieldValues,
+    comboNameFallbacks,
+    numericFieldKeys: [...new Set(numericFieldKeys)],
+    fallbackCommentLines,
+    humanFallbackLines
+  };
 }

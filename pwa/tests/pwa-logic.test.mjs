@@ -21,6 +21,7 @@ import {
   findClosedStatusIds,
   findDocumentRequiredStatusIds,
   findRejectedStatusIds,
+  formatDetailedApiError,
   isAllowedListStatusName,
   isDirectRepairedEligibleStatus,
   isRejectedStatusName,
@@ -235,8 +236,8 @@ test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW 
   const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
-  assert.ok(indexHtml.includes('?v=2.8.0'));
-  assert.ok(swJs.includes("'intra-pwa-2.8.0"));
+  assert.ok(indexHtml.includes('?v=2.9.0'));
+  assert.ok(swJs.includes("'intra-pwa-2.9.0"));
   assert.ok(swJs.includes("cache: 'no-cache'"));
   assert.ok(swJs.includes('notificationclick'));
 });
@@ -475,6 +476,64 @@ test('2.7.0 rejected status separation, 6 switcher counts, and global search acr
     searchScopedToTab: true
   });
   assert.deepEqual(scopedSearch.visibleTickets.map((t) => t.id), [60]);
+});
+
+test('2.9.0 detailed API error formatting and dual B/W + color counters', () => {
+  const errText = formatDetailedApiError(
+    500,
+    JSON.stringify({
+      Message: 'Произошла одна или несколько ошибок.',
+      InnerException: { ExceptionMessage: 'Не заполнен обязательный параметр Инженер ОТС' },
+      ModelState: { Field105: ['Ожидалось целое число'] }
+    }),
+    { stage: 'основное сохранение', sentKeys: ['StatusId', 'Field105'] }
+  );
+  assert.ok(errText.includes('HTTP 500'));
+  assert.ok(errText.includes('Не заполнен обязательный параметр Инженер ОТС'));
+  assert.ok(errText.includes('Field105: Ожидалось целое число'));
+  assert.ok(!errText.includes('Произошла одна или несколько ошибок.'));
+
+  const singleComment = buildSubmissionComment({ userComment: 'Готово', counterValue: '358' });
+  assert.ok(singleComment.includes('Счётчик копий (АВР): 358'));
+
+  const dualComment = buildSubmissionComment({
+    userComment: 'Цветное МФУ',
+    counterValue: '14250',
+    colorCounterValue: '6300'
+  });
+  assert.ok(dualComment.includes('Счётчик копий (чёрно-белый): 14 250'));
+  assert.ok(dualComment.includes('Счётчик копий (цветной): 6 300'));
+
+  const meta = resolveCustomFieldsMeta({
+    typeId: 12,
+    serviceId: 3,
+    fieldDefs: parseTaskTypeFields({
+      TaskType: {
+        TaskTypeFields: [
+          { Id: 201, Name: 'Счётчик ч/б', FieldTypeId: 2 },
+          { Id: 202, Name: 'Цветной счётчик', FieldTypeId: 2 },
+          { Id: 105, Name: 'Инженер ОТС', FieldTypeId: 5, TaskTypeComboBoxes: [{ Id: 100, Name: 'Склад 1' }] }
+        ]
+      }
+    }),
+    fieldValues: {}
+  });
+  assert.equal(meta.bwCounterField?.id, 201);
+  assert.equal(meta.colorCounterField?.id, 202);
+
+  const payload = buildCustomFieldsUpdatePayload({
+    meta,
+    warehouseOption: { id: 100, name: 'Склад 1' },
+    includeWarehouse: true,
+    counterValue: '14 250',
+    colorCounterValue: '6300'
+  });
+  assert.equal(payload.fieldValues.Field201, '14250');
+  assert.equal(payload.fieldValues.Field202, '6300');
+  assert.ok(payload.numericFieldKeys.includes('Field201'));
+  assert.ok(payload.numericFieldKeys.includes('Field202'));
+  assert.ok(payload.numericFieldKeys.includes('Field105'));
+  assert.ok(payload.humanFallbackLines.some((l) => l.includes('Склад (Инженер ОТС): Склад 1')));
 });
 
 test('all PWA JS modules and service worker pass node --check syntax validation', () => {

@@ -59,6 +59,8 @@ data class TicketCustomFieldsMeta(
     val quantityField: TaskTypeFieldDef? = null,
     val combinedItemsField: TaskTypeFieldDef? = null,
     val warehouseField: TaskTypeFieldDef? = null,
+    val bwCounterField: TaskTypeFieldDef? = null,
+    val colorCounterField: TaskTypeFieldDef? = null,
     val initialFieldValues: Map<Int, String> = emptyMap()
 ) {
     val hasPartsFields: Boolean
@@ -78,7 +80,9 @@ data class WarehouseSelectionState(
 data class CustomFieldsPayloadResult(
     val fieldValues: Map<String, String> = emptyMap(),
     val comboNameFallbacks: Map<String, String> = emptyMap(),
-    val fallbackCommentLines: List<String> = emptyList()
+    val numericFieldKeys: Set<String> = emptySet(),
+    val fallbackCommentLines: List<String> = emptyList(),
+    val humanFallbackLines: List<String> = emptyList()
 )
 
 object IntraCustomFieldsLogic {
@@ -296,6 +300,20 @@ object IntraCustomFieldsLogic {
             n.contains("товары")
         }
 
+        val counterFields = fieldDefs.filter {
+            val n = normalizeName(it.name)
+            n.contains("счетчик") || n.contains("counter")
+        }
+        val colorCounterField = counterFields.firstOrNull {
+            val n = normalizeName(it.name)
+            n.contains("цвет") || n.contains("color") || n.contains("цв.")
+        }
+        val bwCounterField = counterFields.firstOrNull { f ->
+            if (f.id == colorCounterField?.id) return@firstOrNull false
+            val n = normalizeName(f.name)
+            n.contains("ч/б") || n.contains("чб") || n.contains("черн") || n.contains("моно") || n.contains("bw")
+        } ?: counterFields.firstOrNull { f -> f.id != colorCounterField?.id }
+
         return TicketCustomFieldsMeta(
             typeId = typeId,
             serviceId = serviceId,
@@ -305,6 +323,8 @@ object IntraCustomFieldsLogic {
             quantityField = qtyField,
             combinedItemsField = combinedField,
             warehouseField = warehouseField,
+            bwCounterField = bwCounterField,
+            colorCounterField = colorCounterField,
             initialFieldValues = fieldValues
         )
     }
@@ -434,11 +454,28 @@ object IntraCustomFieldsLogic {
         meta: TicketCustomFieldsMeta,
         partRows: List<TicketPartItemRow>,
         warehouseOption: TaskTypeComboBoxOption?,
-        includeWarehouse: Boolean
+        includeWarehouse: Boolean,
+        counterValue: String = "",
+        colorCounterValue: String = ""
     ): CustomFieldsPayloadResult {
         val fieldMap = LinkedHashMap<String, String>()
         val nameFallbacks = LinkedHashMap<String, String>()
+        val numericKeys = LinkedHashSet<String>()
         val commentLines = mutableListOf<String>()
+        val humanLines = mutableListOf<String>()
+
+        val cleanBw = counterValue.trim().filter { it.isDigit() }
+        val cleanColor = colorCounterValue.trim().filter { it.isDigit() }
+        if (cleanBw.isNotEmpty() && meta.bwCounterField != null) {
+            val key = "Field${meta.bwCounterField.id}"
+            fieldMap[key] = cleanBw
+            if (meta.bwCounterField.fieldTypeId == 2) numericKeys += key
+        }
+        if (cleanColor.isNotEmpty() && meta.colorCounterField != null) {
+            val key = "Field${meta.colorCounterField.id}"
+            fieldMap[key] = cleanColor
+            if (meta.colorCounterField.fieldTypeId == 2) numericKeys += key
+        }
 
         val nonEmptyRows = partRows.filter { !it.isBlankRow }
         if (nonEmptyRows.isNotEmpty()) {
@@ -457,13 +494,19 @@ object IntraCustomFieldsLogic {
             }
 
             if (pVals.isNotEmpty() && meta.partNumberField != null) {
-                fieldMap["Field${meta.partNumberField.id}"] = joinForField(meta.partNumberField, pVals)
+                val key = "Field${meta.partNumberField.id}"
+                fieldMap[key] = joinForField(meta.partNumberField, pVals)
+                if (meta.partNumberField.fieldTypeId == 2) numericKeys += key
             }
             if (uVals.isNotEmpty() && meta.utField != null) {
-                fieldMap["Field${meta.utField.id}"] = joinForField(meta.utField, uVals)
+                val key = "Field${meta.utField.id}"
+                fieldMap[key] = joinForField(meta.utField, uVals)
+                if (meta.utField.fieldTypeId == 2) numericKeys += key
             }
             if (qVals.isNotEmpty() && meta.quantityField != null) {
-                fieldMap["Field${meta.quantityField.id}"] = joinForField(meta.quantityField, qVals, numericSumIfInt = true)
+                val key = "Field${meta.quantityField.id}"
+                fieldMap[key] = joinForField(meta.quantityField, qVals, numericSumIfInt = true)
+                if (meta.quantityField.fieldTypeId == 2) numericKeys += key
             }
             if (meta.combinedItemsField != null) {
                 val formatted = nonEmptyRows.joinToString("\n") { row ->
@@ -478,34 +521,45 @@ object IntraCustomFieldsLogic {
                 }
             }
 
+            val partsLines = nonEmptyRows.mapIndexed { idx, row ->
+                val segs = listOfNotNull(
+                    row.partNumber.trim().takeIf { it.isNotEmpty() }?.let { "Парт-номер: $it" },
+                    row.ut.trim().takeIf { it.isNotEmpty() }?.let { "УТ: $it" },
+                    row.quantity.trim().takeIf { it.isNotEmpty() }?.let { "Кол-во: $it" }
+                )
+                "${idx + 1}. ${segs.joinToString(", ")}"
+            }
+            val partsSummary = "Товары заявки:\n${partsLines.joinToString("\n")}"
+            humanLines += partsSummary
             if (meta.partNumberField == null || meta.utField == null || meta.quantityField == null) {
-                val lines = nonEmptyRows.mapIndexed { idx, row ->
-                    val segs = listOfNotNull(
-                        row.partNumber.trim().takeIf { it.isNotEmpty() }?.let { "Парт-номер: $it" },
-                        row.ut.trim().takeIf { it.isNotEmpty() }?.let { "УТ: $it" },
-                        row.quantity.trim().takeIf { it.isNotEmpty() }?.let { "Кол-во: $it" }
-                    )
-                    "${idx + 1}. ${segs.joinToString(", ")}"
-                }
-                commentLines += "Товары заявки:\n${lines.joinToString("\n")}"
+                commentLines += partsSummary
             }
         }
 
         if (includeWarehouse && warehouseOption != null) {
+            val whSummary = "Склад (Инженер ОТС): ${warehouseOption.name}"
+            humanLines += whSummary
             val wField = meta.warehouseField
             if (wField != null) {
                 val key = "Field${wField.id}"
-                fieldMap[key] = if (warehouseOption.id > 0) warehouseOption.id.toString() else warehouseOption.name
+                if (warehouseOption.id > 0) {
+                    fieldMap[key] = warehouseOption.id.toString()
+                    numericKeys += key
+                } else {
+                    fieldMap[key] = warehouseOption.name
+                }
                 nameFallbacks[key] = warehouseOption.name
             } else {
-                commentLines += "Склад (Инженер ОТС): ${warehouseOption.name}"
+                commentLines += whSummary
             }
         }
 
         return CustomFieldsPayloadResult(
             fieldValues = fieldMap,
             comboNameFallbacks = nameFallbacks,
-            fallbackCommentLines = commentLines
+            numericFieldKeys = numericKeys,
+            fallbackCommentLines = commentLines,
+            humanFallbackLines = humanLines
         )
     }
 

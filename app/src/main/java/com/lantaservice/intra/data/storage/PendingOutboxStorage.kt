@@ -35,6 +35,7 @@ data class PendingOutboxEntry(
     val newStatusName: String? = null,
     val comment: String = "",
     val counterValue: String = "",
+    val colorCounterValue: String = "",
     val geoSnapshot: GeoAddressSnapshot? = null,
     val equipmentScan: EquipmentScanResult? = null,
     val photos: List<PendingOutboxPhoto> = emptyList(),
@@ -44,7 +45,9 @@ data class PendingOutboxEntry(
     val attemptCount: Int = 1,
     val noAccess: Boolean = false,
     val customFields: Map<String, String> = emptyMap(),
-    val customFieldFallbackNames: Map<String, String> = emptyMap()
+    val customFieldFallbackNames: Map<String, String> = emptyMap(),
+    val numericCustomFieldKeys: Set<String> = emptySet(),
+    val extraCustomFieldsCommentLines: List<String> = emptyList()
 )
 
 @Immutable

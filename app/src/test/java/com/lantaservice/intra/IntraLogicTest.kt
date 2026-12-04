@@ -2651,4 +2651,84 @@ class IntraLogicTest {
         )
         assertEquals(listOf(60), scoped.visibleTickets.map { it.id })
     }
+
+    @Test
+    fun detailedApiErrorAndDualCountersSupport() {
+        val rawErr = """
+            {
+              "Message": "Произошла одна или несколько ошибок.",
+              "InnerException": {
+                "ExceptionMessage": "Не указан обязательный атрибут Инженер ОТС"
+              },
+              "ModelState": {
+                "model.Field105": ["Значение не является целым числом"]
+              }
+            }
+        """.trimIndent()
+        val formatted = IntraRepository.formatDetailedApiError(
+            code = 500,
+            rawBody = rawErr,
+            stage = "основное сохранение",
+            sentKeys = listOf("StatusId", "Field105")
+        )
+        assertTrue(formatted.contains("HTTP 500"))
+        assertTrue(formatted.contains("Не указан обязательный атрибут Инженер ОТС"))
+        assertTrue(formatted.contains("Field105: Значение не является целым числом"))
+        assertTrue(formatted.contains("основное сохранение"))
+
+        val singleComment = IntraRepository.buildSubmissionComment(
+            userComment = "Выполнено ТО",
+            counterValue = "358",
+            colorCounterValue = "",
+            equipmentScan = null,
+            photos = emptyList(),
+            geoSnapshot = null
+        )
+        assertTrue(singleComment.contains("Счётчик копий (АВР): 358"))
+        assertFalse(singleComment.contains("цветной"))
+
+        val dualComment = IntraRepository.buildSubmissionComment(
+            userComment = "Цветной аппарат",
+            counterValue = "14250",
+            colorCounterValue = "6300",
+            equipmentScan = null,
+            photos = emptyList(),
+            geoSnapshot = null
+        )
+        assertTrue(dualComment.contains("Счётчик копий (чёрно-белый): 14 250"))
+        assertTrue(dualComment.contains("Счётчик копий (цветной): 6 300"))
+
+        val defs = listOf(
+            TaskTypeFieldDef(id = 201, name = "Счётчик ч/б", fieldTypeId = 2),
+            TaskTypeFieldDef(id = 202, name = "Цветной счётчик", fieldTypeId = 2),
+            TaskTypeFieldDef(
+                id = 105,
+                name = "Инженер ОТС",
+                fieldTypeId = 5,
+                options = listOf(TaskTypeComboBoxOption(id = 100, name = "Качалов Иван УТ0000245"))
+            )
+        )
+        val meta = IntraCustomFieldsLogic.resolveCustomFieldsMeta(
+            typeId = 1,
+            serviceId = 2,
+            typeName = "МФУ",
+            fieldDefs = defs,
+            fieldValues = emptyMap()
+        )
+        assertEquals(201, meta.bwCounterField?.id)
+        assertEquals(202, meta.colorCounterField?.id)
+
+        val payload = IntraCustomFieldsLogic.buildCustomFieldsUpdatePayload(
+            meta = meta,
+            partRows = emptyList(),
+            warehouseOption = TaskTypeComboBoxOption(id = 100, name = "Качалов Иван УТ0000245"),
+            includeWarehouse = true,
+            counterValue = "14 250",
+            colorCounterValue = "6300"
+        )
+        assertEquals("14250", payload.fieldValues["Field201"])
+        assertEquals("6300", payload.fieldValues["Field202"])
+        assertTrue(payload.numericFieldKeys.containsAll(listOf("Field201", "Field202", "Field105")))
+        assertTrue(payload.humanFallbackLines.any { it.contains("Склад (Инженер ОТС): Качалов Иван УТ0000245") })
+    }
 }

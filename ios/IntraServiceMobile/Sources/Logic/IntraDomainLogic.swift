@@ -443,6 +443,7 @@ enum IntraDomainLogic {
     static func buildSubmissionComment(
         userComment: String,
         counterValue: String,
+        colorCounterValue: String = "",
         serialNumber: String,
         photoCounts: [PhotoDocumentType: Int],
         geo: GeoAddressSnapshot?,
@@ -458,8 +459,22 @@ enum IntraDomainLogic {
             sections.append("Примечание: Нет доступа к оборудованию (тест-лист и счётчик не приложены)")
         }
         let cleanCounter = TaskSaveValidator.normalizeCounterDigits(counterValue)
-        if !cleanCounter.isEmpty && !trimmed.contains("Счётчик копий (АВР):") {
-            sections.append("Счётчик копий (АВР): \(groupThousands(cleanCounter))")
+        let cleanColor = TaskSaveValidator.normalizeCounterDigits(colorCounterValue)
+        if !cleanCounter.isEmpty && !cleanColor.isEmpty {
+            if !trimmed.contains("Счётчик копий (чёрно-белый):") {
+                sections.append("Счётчик копий (чёрно-белый): \(groupThousands(cleanCounter))")
+            }
+            if !trimmed.contains("Счётчик копий (цветной):") {
+                sections.append("Счётчик копий (цветной): \(groupThousands(cleanColor))")
+            }
+        } else if !cleanCounter.isEmpty {
+            if !trimmed.contains("Счётчик копий (АВР):") {
+                sections.append("Счётчик копий (АВР): \(groupThousands(cleanCounter))")
+            }
+        } else if !cleanColor.isEmpty {
+            if !trimmed.contains("Счётчик копий (цветной):") {
+                sections.append("Счётчик копий (цветной): \(groupThousands(cleanColor))")
+            }
         }
         let cleanSerial = serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanSerial.isEmpty && !trimmed.contains("Серийный номер (АВР):") {
@@ -482,6 +497,115 @@ enum IntraDomainLogic {
             body = body.isEmpty ? suffix : "\(body)\n\n\(suffix)"
         }
         return body.isEmpty ? nil : body
+    }
+
+    static func formatDetailedApiError(
+        status: Int,
+        rawBody: String,
+        stage: String = "",
+        sentKeys: [String] = []
+    ) -> String {
+        let genericBoilerplate: Set<String> = [
+            "произошла одна или несколько ошибок.",
+            "произошла одна или несколько ошибок",
+            "an error has occurred.",
+            "an error has occurred",
+            "one or more errors occurred."
+        ]
+        var specific: [String] = []
+        var fallbackGeneric: [String] = []
+
+        func pushMsg(_ raw: String?) {
+            guard let raw else { return }
+            let clean = raw.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            if genericBoilerplate.contains(clean.lowercased()) {
+                if !fallbackGeneric.contains(clean) { fallbackGeneric.append(clean) }
+                return
+            }
+            if !specific.contains(clean) { specific.append(clean) }
+        }
+
+        func walkNode(_ node: Any?, depth: Int = 0) {
+            guard depth <= 5 else { return }
+            if let s = node as? String {
+                pushMsg(s)
+                return
+            }
+            if let arr = node as? [Any] {
+                for item in arr { walkNode(item, depth: depth + 1) }
+                return
+            }
+            guard let dict = node as? [String: Any] else { return }
+            pushMsg(dict["Message"] as? String)
+            pushMsg(dict["MessageDetail"] as? String)
+            pushMsg(dict["ExceptionMessage"] as? String)
+            pushMsg(dict["error_description"] as? String)
+            pushMsg(dict["detail"] as? String)
+            if let title = dict["title"] as? String, title != (dict["Message"] as? String) {
+                pushMsg(title)
+            }
+            if let modelState = dict["ModelState"] as? [String: Any] {
+                for (k, v) in modelState {
+                    if let arr = v as? [Any] {
+                        for item in arr {
+                            let s = String(describing: item).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !s.isEmpty { pushMsg(k.isEmpty ? s : "\(k): \(s)") }
+                        }
+                    } else {
+                        let s = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !s.isEmpty { pushMsg(k.isEmpty ? s : "\(k): \(s)") }
+                    }
+                }
+            }
+            if let errors = dict["Errors"] as? [Any] {
+                for item in errors { walkNode(item, depth: depth + 1) }
+            } else if let errorsMap = dict["Errors"] as? [String: Any] {
+                for (k, v) in errorsMap {
+                    let s = String(describing: v).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !s.isEmpty { pushMsg(k.isEmpty ? s : "\(k): \(s)") }
+                }
+            }
+            if let inner = dict["InnerException"] {
+                walkNode(inner, depth: depth + 1)
+            }
+            if let inners = dict["InnerExceptions"] as? [Any] {
+                for inner in inners { walkNode(inner, depth: depth + 1) }
+            }
+        }
+
+        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            if let data = trimmed.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: data) {
+                walkNode(parsed, depth: 0)
+            } else {
+                let stripped = stripHtmlToText(trimmed)
+                if !stripped.isEmpty {
+                    pushMsg(String(stripped.prefix(400)))
+                }
+            }
+        }
+
+        var lines: [String] = []
+        let header = status > 0 ? "Ошибка сервера (HTTP \(status))" : "Ошибка запроса"
+        let chosen = !specific.isEmpty ? specific : fallbackGeneric
+        if let first = chosen.first {
+            lines.append("\(header): \(first)")
+            for extra in chosen.dropFirst().prefix(4) {
+                lines.append("Детали: \(extra)")
+            }
+        } else {
+            lines.append(header)
+        }
+        var metaParts: [String] = []
+        if !stage.isEmpty { metaParts.append("этап: \(stage)") }
+        if !sentKeys.isEmpty { metaParts.append("поля: \(sentKeys.joined(separator: ", "))") }
+        if !metaParts.isEmpty {
+            lines.append("[\(metaParts.joined(separator: " | "))]")
+        }
+        return lines.joined(separator: "\n")
     }
 
     static func buildPhotoNameWithoutExt(docType: PhotoDocumentType, taskId: Int, index: Int, date: Date = Date()) -> String {

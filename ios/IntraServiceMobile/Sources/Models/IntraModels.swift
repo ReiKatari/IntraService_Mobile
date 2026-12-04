@@ -3,7 +3,7 @@ import Foundation
 enum IntraConfig {
     static let fixedBaseURL = "https://intra.lantaservice.com"
     static let serverDisplayHost = "intra.lantaservice.com"
-    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.0"
+    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.9.0"
     static let allowedListStatusNames: Set<String> = [
         "доведена до сп",
         "направлен си",
@@ -557,6 +557,8 @@ struct TicketCustomFieldsMeta: Equatable {
     let quantityField: TaskTypeFieldDef?
     let combinedItemsField: TaskTypeFieldDef?
     let warehouseField: TaskTypeFieldDef?
+    let bwCounterField: TaskTypeFieldDef?
+    let colorCounterField: TaskTypeFieldDef?
     let initialFieldValues: [Int: String]
 
     init(
@@ -568,6 +570,8 @@ struct TicketCustomFieldsMeta: Equatable {
         quantityField: TaskTypeFieldDef? = nil,
         combinedItemsField: TaskTypeFieldDef? = nil,
         warehouseField: TaskTypeFieldDef? = nil,
+        bwCounterField: TaskTypeFieldDef? = nil,
+        colorCounterField: TaskTypeFieldDef? = nil,
         initialFieldValues: [Int: String] = [:]
     ) {
         self.typeId = typeId
@@ -578,6 +582,8 @@ struct TicketCustomFieldsMeta: Equatable {
         self.quantityField = quantityField
         self.combinedItemsField = combinedItemsField
         self.warehouseField = warehouseField
+        self.bwCounterField = bwCounterField
+        self.colorCounterField = colorCounterField
         self.initialFieldValues = initialFieldValues
     }
 }
@@ -607,7 +613,23 @@ struct WarehouseSelectionState: Equatable {
 struct CustomFieldsPayloadResult: Equatable {
     let fieldValues: [String: String]
     let comboNameFallbacks: [String: String]
+    let numericFieldKeys: [String]
     let fallbackCommentLines: [String]
+    let humanFallbackLines: [String]
+
+    init(
+        fieldValues: [String: String] = [:],
+        comboNameFallbacks: [String: String] = [:],
+        numericFieldKeys: [String] = [],
+        fallbackCommentLines: [String] = [],
+        humanFallbackLines: [String] = []
+    ) {
+        self.fieldValues = fieldValues
+        self.comboNameFallbacks = comboNameFallbacks
+        self.numericFieldKeys = numericFieldKeys
+        self.fallbackCommentLines = fallbackCommentLines
+        self.humanFallbackLines = humanFallbackLines
+    }
 }
 
 struct TicketDetail: Identifiable, Equatable {
@@ -746,6 +768,9 @@ struct PendingOutboxEntry: Codable, Identifiable, Equatable {
     let noAccess: Bool
     let customFields: [String: String]
     let customFieldFallbackNames: [String: String]
+    let colorCounterValue: String
+    let numericCustomFieldKeys: [String]
+    let extraCustomFieldsCommentLines: [String]
 
     init(
         taskId: Int,
@@ -766,7 +791,10 @@ struct PendingOutboxEntry: Codable, Identifiable, Equatable {
         photos: [PendingOutboxPhotoRef],
         noAccess: Bool = false,
         customFields: [String: String] = [:],
-        customFieldFallbackNames: [String: String] = [:]
+        customFieldFallbackNames: [String: String] = [:],
+        colorCounterValue: String = "",
+        numericCustomFieldKeys: [String] = [],
+        extraCustomFieldsCommentLines: [String] = []
     ) {
         self.taskId = taskId
         self.userId = userId
@@ -787,6 +815,9 @@ struct PendingOutboxEntry: Codable, Identifiable, Equatable {
         self.noAccess = noAccess
         self.customFields = customFields
         self.customFieldFallbackNames = customFieldFallbackNames
+        self.colorCounterValue = colorCounterValue
+        self.numericCustomFieldKeys = numericCustomFieldKeys
+        self.extraCustomFieldsCommentLines = extraCustomFieldsCommentLines
     }
 
     init(from decoder: Decoder) throws {
@@ -810,6 +841,9 @@ struct PendingOutboxEntry: Codable, Identifiable, Equatable {
         noAccess = try c.decodeIfPresent(Bool.self, forKey: .noAccess) ?? false
         customFields = try c.decodeIfPresent([String: String].self, forKey: .customFields) ?? [:]
         customFieldFallbackNames = try c.decodeIfPresent([String: String].self, forKey: .customFieldFallbackNames) ?? [:]
+        colorCounterValue = try c.decodeIfPresent(String.self, forKey: .colorCounterValue) ?? ""
+        numericCustomFieldKeys = try c.decodeIfPresent([String].self, forKey: .numericCustomFieldKeys) ?? []
+        extraCustomFieldsCommentLines = try c.decodeIfPresent([String].self, forKey: .extraCustomFieldsCommentLines) ?? []
     }
 }
 
