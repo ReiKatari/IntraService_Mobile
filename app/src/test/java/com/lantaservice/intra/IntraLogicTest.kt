@@ -2731,4 +2731,90 @@ class IntraLogicTest {
         assertTrue(payload.numericFieldKeys.containsAll(listOf("Field201", "Field202", "Field105")))
         assertTrue(payload.humanFallbackLines.any { it.contains("Склад (Инженер ОТС): Качалов Иван УТ0000245") })
     }
+
+    @Test
+    fun taskUpdateJsonEncodingAndNullStatusLookupGuard() {
+        val statusMap = java.util.concurrent.ConcurrentHashMap<Int, TaskStatusDto>()
+        statusMap[17] = TaskStatusDto(id = 17, name = "Починил")
+        val nullId: Int? = null
+        val safeNullLookup = nullId?.let { statusMap[it]?.name }
+        assertEquals(null, safeNullLookup)
+        assertEquals("Починил", (17 as Int?)?.let { statusMap[it]?.name })
+
+        val blueSaveObj = IntraRepository.buildTaskUpdateJsonObject(
+            statusId = null,
+            fileTokens = "tok-1,tok-2",
+            comment = "Тест",
+            customFields = mapOf("Field105" to "100", "Field101" to "CF217A", "Field201" to "2920"),
+            numericFieldKeys = setOf("Field105", "Field201")
+        )
+        val encodedBlue = IntraRepository.encodeTaskUpdateJson(blueSaveObj)
+        assertFalse(encodedBlue.contains("\"StatusId\""))
+        assertTrue(encodedBlue.contains("\"Field105\":100"))
+        assertTrue(encodedBlue.contains("\"Field201\":2920"))
+        assertTrue(encodedBlue.contains("\"Field101\":\"CF217A\""))
+        assertTrue(encodedBlue.contains("\"FileTokens\":\"tok-1,tok-2\""))
+
+        val greenSaveObj = IntraRepository.buildTaskUpdateJsonObject(
+            statusId = 17,
+            fileTokens = null,
+            comment = null
+        )
+        val encodedGreen = IntraRepository.encodeTaskUpdateJson(greenSaveObj)
+        assertEquals("{\"StatusId\":17}", encodedGreen)
+
+        val blockedNoRepaired = TaskSaveValidator.evaluate(
+            pendingPhotos = listOf(
+                PendingPhoto(
+                    id = "1",
+                    file = java.io.File("AVR_test.jpg"),
+                    nameWithoutExt = "AVR_test",
+                    sizeBytes = 100L,
+                    documentType = PhotoDocumentType.AVR
+                ),
+                PendingPhoto(
+                    id = "2",
+                    file = java.io.File("TestList_test.jpg"),
+                    nameWithoutExt = "TestList_test",
+                    sizeBytes = 100L,
+                    documentType = PhotoDocumentType.TEST_LIST
+                )
+            ),
+            existingAttachments = emptyList(),
+            counterValue = "2920",
+            hasChanges = true,
+            skipTestListAndCounter = false,
+            requireRepaired = true,
+            isRepairedSelected = false
+        )
+        assertFalse(blockedNoRepaired.isReadyToSave)
+        assertEquals(listOf("Починил"), blockedNoRepaired.missingItems())
+
+        val readyWithRepaired = TaskSaveValidator.evaluate(
+            pendingPhotos = listOf(
+                PendingPhoto(
+                    id = "1",
+                    file = java.io.File("AVR_test.jpg"),
+                    nameWithoutExt = "AVR_test",
+                    sizeBytes = 100L,
+                    documentType = PhotoDocumentType.AVR
+                ),
+                PendingPhoto(
+                    id = "2",
+                    file = java.io.File("TestList_test.jpg"),
+                    nameWithoutExt = "TestList_test",
+                    sizeBytes = 100L,
+                    documentType = PhotoDocumentType.TEST_LIST
+                )
+            ),
+            existingAttachments = emptyList(),
+            counterValue = "2920",
+            hasChanges = true,
+            skipTestListAndCounter = false,
+            requireRepaired = true,
+            isRepairedSelected = true
+        )
+        assertTrue(readyWithRepaired.isReadyToSave)
+        assertTrue(readyWithRepaired.missingItems().isEmpty())
+    }
 }

@@ -2,6 +2,7 @@ package com.lantaservice.intra.data.repository
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import androidx.core.content.FileProvider
 import com.lantaservice.intra.data.geo.GeoAddressSnapshot
 import com.lantaservice.intra.data.geo.GeoLocationEngine
@@ -80,7 +81,9 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import retrofit2.Response
 import java.io.File
 import java.io.FileOutputStream
@@ -2076,7 +2079,7 @@ class IntraRepository(
                     statusId = targetStatusId,
                     fileTokens = null,
                     comment = effectiveComment
-                )
+                ).toJsonRequestBody()
             )
             if (!putResp.isSuccessful) {
                 throw IntraHttpException(putResp.code(), parseErrorMessage(putResp))
@@ -2213,6 +2216,11 @@ class IntraRepository(
                 )
             )
         } catch (t: Throwable) {
+            Log.e(
+                "IntraSave",
+                "saveTicketChanges failed task=$taskId statusId=$newStatusId type=${t.javaClass.simpleName}: ${t.message}",
+                t
+            )
             val httpCode = (t as? IntraHttpException)?.httpCode
             if (allowOfflineQueue && isRecoverableOutboxFailure(t, httpCode)) {
                 val stagedPhotos = outboxStorage.stagePhotosForTask(taskId, pendingPhotos)
@@ -2466,7 +2474,7 @@ class IntraRepository(
                 customFields = customFields,
                 numericFieldKeys = numericCustomFieldKeys
             )
-            val r1 = runCatching { api.updateTask(taskId = taskId, body = cfBodyTyped) }.getOrNull()
+            val r1 = runCatching { api.updateTask(taskId = taskId, body = cfBodyTyped.toJsonRequestBody()) }.getOrNull()
             if (r1?.isSuccessful == true) {
                 r1.body()?.close()
                 return
@@ -2484,7 +2492,7 @@ class IntraRepository(
                     comment = null,
                     customFields = swapped
                 )
-                runCatching { api.updateTask(taskId = taskId, body = cfBodyNames) }.getOrNull()?.body()?.close()
+                runCatching { api.updateTask(taskId = taskId, body = cfBodyNames.toJsonRequestBody()) }.getOrNull()?.body()?.close()
             }
         }
 
@@ -2534,13 +2542,14 @@ class IntraRepository(
                 if (stepRes.isFailure) break
 
                 onStageChange("Перевод в «Починил»...")
-                val retryResp = api.updateTask(taskId = taskId, body = payload)
+                val retryResp = api.updateTask(taskId = taskId, body = payload.toJsonRequestBody())
                 if (retryResp.isSuccessful) {
                     retryResp.body()?.close()
                     return Triple(true, null, null)
                 }
                 val retryCode = retryResp.code()
                 val retryMsg = parseErrorMessage(retryResp, stage = stageLabel, sentKeys = payload.keys)
+                Log.w("IntraSave", "Hop retry failed task=$taskId stage=$stageLabel code=$retryCode msg=$retryMsg")
                 lastErrCode = retryCode
                 lastErrMsg = retryMsg
                 if (retryCode !in retryableServerCodes || hop == 1) {
@@ -2561,13 +2570,16 @@ class IntraRepository(
             customFields = customFields,
             numericFieldKeys = numericCustomFieldKeys
         )
-        var putResp = api.updateTask(taskId = taskId, body = stage1Payload)
+        Log.d("IntraSave", "Stage1 PUT task=$taskId keys=${stage1Payload.keys}")
+        var putResp = api.updateTask(taskId = taskId, body = stage1Payload.toJsonRequestBody())
         if (putResp.isSuccessful) {
             putResp.body()?.close()
+            Log.d("IntraSave", "Stage1 PUT succeeded task=$taskId")
             return
         }
         var lastCode = putResp.code()
         var lastMsg = parseErrorMessage(putResp, stage = "PUT api/task/$taskId", sentKeys = stage1Payload.keys)
+        Log.w("IntraSave", "Stage1 PUT failed task=$taskId code=$lastCode msg=$lastMsg")
 
         // Stage 2: String / combo-name fallback for custom fields on 400/403/500
         if (lastCode in retryableServerCodes && customFields.isNotEmpty()) {
@@ -2583,13 +2595,15 @@ class IntraRepository(
                 customFields = fallbackFields
             )
             if (stage2Payload != stage1Payload) {
-                putResp = api.updateTask(taskId = taskId, body = stage2Payload)
+                putResp = api.updateTask(taskId = taskId, body = stage2Payload.toJsonRequestBody())
                 if (putResp.isSuccessful) {
                     putResp.body()?.close()
+                    Log.d("IntraSave", "Stage2 PUT succeeded task=$taskId")
                     return
                 }
                 lastCode = putResp.code()
                 lastMsg = parseErrorMessage(putResp, stage = "PUT api/task/$taskId (имена полей)", sentKeys = stage2Payload.keys)
+                Log.w("IntraSave", "Stage2 PUT failed task=$taskId code=$lastCode msg=$lastMsg")
             }
         }
 
@@ -2601,20 +2615,23 @@ class IntraRepository(
         )
         if (lastCode in retryableServerCodes && customFields.isNotEmpty() && corePayload.isNotEmpty()) {
             onStageChange("Сохранение основных данных...")
-            val coreResp = api.updateTask(taskId = taskId, body = corePayload)
+            val coreResp = api.updateTask(taskId = taskId, body = corePayload.toJsonRequestBody())
             if (coreResp.isSuccessful) {
                 coreResp.body()?.close()
+                Log.d("IntraSave", "Stage3 core PUT succeeded task=$taskId; sending CF best-effort")
                 bestEffortPutCustomFieldsOnly()
                 return
             }
             lastCode = coreResp.code()
             lastMsg = parseErrorMessage(coreResp, stage = "PUT api/task/$taskId (без доп. полей)", sentKeys = corePayload.keys)
+            Log.w("IntraSave", "Stage3 core PUT failed task=$taskId code=$lastCode msg=$lastMsg")
         }
 
         // Stage 4: Automatic intermediate workflow transition (e.g. Направлен СИ -> В работе -> Починил)
         if (lastCode in retryableServerCodes && newStatusId != null && corePayload.isNotEmpty()) {
             val (hopOk, hopCode, hopMsg) = tryWithWorkflowHops(corePayload, "PUT api/task/$taskId (переход статуса)")
             if (hopOk) {
+                Log.d("IntraSave", "Stage4 workflow hop succeeded task=$taskId")
                 bestEffortPutCustomFieldsOnly()
                 return
             }
@@ -2632,7 +2649,7 @@ class IntraRepository(
                 fileTokens = fileTokens,
                 comment = fallbackCommentWithCf
             )
-            val attachResp = api.updateTask(taskId = taskId, body = attachPayload)
+            val attachResp = api.updateTask(taskId = taskId, body = attachPayload.toJsonRequestBody())
             if (attachResp.isSuccessful) {
                 attachResp.body()?.close()
                 onStageChange("Обновление статуса...")
@@ -2641,14 +2658,16 @@ class IntraRepository(
                     fileTokens = null,
                     comment = null
                 )
-                val statusResp = api.updateTask(taskId = taskId, body = statusPayload)
+                val statusResp = api.updateTask(taskId = taskId, body = statusPayload.toJsonRequestBody())
                 if (statusResp.isSuccessful) {
                     statusResp.body()?.close()
+                    Log.d("IntraSave", "Stage5 split PUT succeeded task=$taskId")
                     bestEffortPutCustomFieldsOnly()
                     return
                 }
                 lastCode = statusResp.code()
                 lastMsg = parseErrorMessage(statusResp, stage = "PUT api/task/$taskId (смена статуса)", sentKeys = statusPayload.keys)
+                Log.w("IntraSave", "Stage5 status PUT failed task=$taskId code=$lastCode msg=$lastMsg")
                 if (lastCode in retryableServerCodes) {
                     val (hopOk2, hopCode2, hopMsg2) = tryWithWorkflowHops(statusPayload, "PUT api/task/$taskId (переход + статус)")
                     if (hopOk2) {
@@ -2663,11 +2682,15 @@ class IntraRepository(
             } else {
                 lastCode = attachResp.code()
                 lastMsg = parseErrorMessage(attachResp, stage = "PUT api/task/$taskId (вложения)", sentKeys = attachPayload.keys)
+                Log.w("IntraSave", "Stage5 attach PUT failed task=$taskId code=$lastCode msg=$lastMsg")
             }
         }
 
         throw IntraHttpException(lastCode, lastMsg)
     }
+
+    private fun JsonObject.toJsonRequestBody(): RequestBody =
+        encodeTaskUpdateJson(this, json).toRequestBody("application/json; charset=utf-8".toMediaType())
 
     private fun buildTaskUpdateJsonObject(
         statusId: Int?,
@@ -2675,21 +2698,13 @@ class IntraRepository(
         comment: String?,
         customFields: Map<String, String> = emptyMap(),
         numericFieldKeys: Set<String> = emptySet()
-    ): JsonObject = buildJsonObject {
-        if (statusId != null) put("StatusId", statusId)
-        if (!fileTokens.isNullOrBlank()) put("FileTokens", fileTokens)
-        if (!comment.isNullOrBlank()) put("Comment", comment)
-        customFields.forEach { (k, v) ->
-            if (k.isNotBlank() && v.isNotBlank()) {
-                val asLong = if (k in numericFieldKeys) v.trim().toLongOrNull() else null
-                if (asLong != null) {
-                    put(k, asLong)
-                } else {
-                    put(k, v)
-                }
-            }
-        }
-    }
+    ): JsonObject = Companion.buildTaskUpdateJsonObject(
+        statusId = statusId,
+        fileTokens = fileTokens,
+        comment = comment,
+        customFields = customFields,
+        numericFieldKeys = numericFieldKeys
+    )
 
     private fun markLocalRepairedIfNeeded(
         userId: Int,
@@ -2701,7 +2716,9 @@ class IntraRepository(
         recordedAtText: String = "",
         cachedDetail: TicketDetail? = null
     ): Boolean {
-        val resolvedName = statusesById[newStatusId]?.name?.takeIf { it.isNotBlank() } ?: newStatusName
+        val resolvedName = newStatusId?.let { id ->
+            statusesById[id]?.name?.takeIf { it.isNotBlank() }
+        } ?: newStatusName
         val statusChangedToRepaired = newStatusId != null &&
             isRepairedStatus(
                 statusId = newStatusId,
@@ -3317,6 +3334,33 @@ class IntraRepository(
             }
             return merged.values.toList()
         }
+
+        fun buildTaskUpdateJsonObject(
+            statusId: Int?,
+            fileTokens: String?,
+            comment: String?,
+            customFields: Map<String, String> = emptyMap(),
+            numericFieldKeys: Set<String> = emptySet()
+        ): JsonObject = buildJsonObject {
+            if (statusId != null) put("StatusId", statusId)
+            if (!fileTokens.isNullOrBlank()) put("FileTokens", fileTokens)
+            if (!comment.isNullOrBlank()) put("Comment", comment)
+            customFields.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) {
+                    val asLong = if (k in numericFieldKeys) v.trim().toLongOrNull() else null
+                    if (asLong != null) {
+                        put(k, asLong)
+                    } else {
+                        put(k, v)
+                    }
+                }
+            }
+        }
+
+        fun encodeTaskUpdateJson(
+            payload: JsonObject,
+            json: Json = Json { ignoreUnknownKeys = true; isLenient = true; explicitNulls = false }
+        ): String = json.encodeToString(JsonObject.serializer(), payload)
 
         fun formatDetailedApiError(
             code: Int,

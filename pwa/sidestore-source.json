@@ -21,6 +21,15 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "2.9.1",
+          "buildVersion": "35",
+          "date": "2026-12-04",
+          "localizedDescription": "IntraService Mobile 2.9.1: кнопка Сохранить активируется только после выбора статуса Починил, исправлено сохранение заявок на Android с прямым JSON RequestBody для R8 и убрано пустое поле над клавиатурой.",
+          "downloadURL": "https://github.com/ReiKatari/IntraService_Mobile/releases/download/v2.9.1/IntraService-Mobile-iOS-2.9.1.ipa",
+          "size": 3060264,
+          "minOSVersion": "16.0"
+        },
+        {
           "version": "2.9.0",
           "buildVersion": "34",
           "date": "2026-12-04",

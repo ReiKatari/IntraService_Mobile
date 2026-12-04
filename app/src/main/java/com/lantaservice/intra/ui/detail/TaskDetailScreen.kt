@@ -34,12 +34,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -128,6 +130,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -456,8 +459,14 @@ fun TaskDetailScreen(
         )
     }
 
+    val density = LocalDensity.current
+    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
+    val navBarBottomDp = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+    val isImeVisible = imeBottomDp > 0.dp
+
     Scaffold(
         containerColor = IntraColors.BackgroundIce,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             IntraHeaderBanner(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -515,7 +524,7 @@ fun TaskDetailScreen(
             }
         },
         bottomBar = {
-            if (state.detail != null) {
+            if (state.detail != null && !isImeVisible) {
                 SaveStickyBottomBar(
                     state = state,
                     onSaveClick = {
@@ -526,11 +535,18 @@ fun TaskDetailScreen(
             }
         }
     ) { innerPadding ->
+        val contentBottomPadding = maxOf(
+            innerPadding.calculateBottomPadding(),
+            imeBottomDp,
+            if (state.detail == null) navBarBottomDp else 0.dp
+        )
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .imePadding()
+                .padding(
+                    top = innerPadding.calculateTopPadding(),
+                    bottom = contentBottomPadding
+                )
         ) {
             when {
                 state.isLoading -> {
@@ -3355,6 +3371,9 @@ private fun SaveStickyBottomBar(
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (readiness.requireRepaired) {
+                        RequirementCheckPill(label = "Починил", satisfied = readiness.isRepairedSelected)
+                    }
                     RequirementCheckPill(label = "АВР", satisfied = readiness.hasAvr)
                     if (!readiness.skipTestListAndCounter) {
                         RequirementCheckPill(label = "Тест-лист", satisfied = readiness.hasTestList)

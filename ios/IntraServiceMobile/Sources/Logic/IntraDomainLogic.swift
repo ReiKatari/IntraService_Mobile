@@ -53,27 +53,37 @@ struct SaveReadiness {
     let hasValidCounter: Bool
     let hasChanges: Bool
     let skipTestListAndCounter: Bool
+    let requireRepaired: Bool
+    let isRepairedSelected: Bool
 
     init(
         hasAvr: Bool,
         hasTestList: Bool,
         hasValidCounter: Bool,
         hasChanges: Bool,
-        skipTestListAndCounter: Bool = false
+        skipTestListAndCounter: Bool = false,
+        requireRepaired: Bool = false,
+        isRepairedSelected: Bool = false
     ) {
         self.hasAvr = hasAvr
         self.hasTestList = hasTestList
         self.hasValidCounter = hasValidCounter
         self.hasChanges = hasChanges
         self.skipTestListAndCounter = skipTestListAndCounter
+        self.requireRepaired = requireRepaired
+        self.isRepairedSelected = isRepairedSelected
     }
 
     var isReadyToSave: Bool {
-        hasChanges && hasAvr && (skipTestListAndCounter || (hasTestList && hasValidCounter))
+        hasChanges &&
+            hasAvr &&
+            (skipTestListAndCounter || (hasTestList && hasValidCounter)) &&
+            (!requireRepaired || isRepairedSelected)
     }
 
     func missingItems() -> [String] {
         var missing: [String] = []
+        if requireRepaired && !isRepairedSelected { missing.append("Починил") }
         if !hasAvr { missing.append("АВР") }
         if !skipTestListAndCounter {
             if !hasTestList { missing.append("Тест-лист") }
@@ -104,7 +114,9 @@ enum TaskSaveValidator {
         existingAttachments: [TaskAttachment],
         counterValue: String,
         hasChanges: Bool,
-        skipTestListAndCounter: Bool = false
+        skipTestListAndCounter: Bool = false,
+        requireRepaired: Bool = false,
+        isRepairedSelected: Bool = false
     ) -> SaveReadiness {
         let hasPendingAvr = pendingPhotos.contains { $0.documentType == .avr }
         let hasServerAvr = existingAttachments.contains {
@@ -119,7 +131,9 @@ enum TaskSaveValidator {
             hasTestList: hasPendingTest || hasServerTest,
             hasValidCounter: isValidCounter(counterValue),
             hasChanges: hasChanges,
-            skipTestListAndCounter: skipTestListAndCounter
+            skipTestListAndCounter: skipTestListAndCounter,
+            requireRepaired: requireRepaired,
+            isRepairedSelected: isRepairedSelected
         )
     }
 }

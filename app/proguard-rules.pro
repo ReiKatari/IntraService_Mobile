@@ -3,6 +3,13 @@
 -dontnote kotlinx.serialization.**
 -keepclassmembers class kotlinx.serialization.json.** { *** Companion; }
 -keepclasseswithmembers class kotlinx.serialization.json.** { kotlinx.serialization.KSerializer serializer(...); }
+-keep class kotlinx.serialization.json.JsonElement { *; }
+-keep class kotlinx.serialization.json.JsonObject { *; }
+-keep class kotlinx.serialization.json.JsonArray { *; }
+-keep class kotlinx.serialization.json.JsonPrimitive { *; }
+-keep class kotlinx.serialization.json.JsonNull { *; }
+-keep class kotlinx.serialization.json.JsonObjectSerializer { *; }
+-keep class kotlinx.serialization.json.JsonElementSerializer { *; }
 -keep,includedescriptorclasses class com.lantaservice.intra.data.model.**$$serializer { *; }
 -keepclassmembers class com.lantaservice.intra.data.model.** {
     *** Companion;

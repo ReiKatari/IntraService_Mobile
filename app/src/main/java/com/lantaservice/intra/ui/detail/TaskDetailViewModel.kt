@@ -111,7 +111,9 @@ data class TaskDetailUiState(
             existingAttachments = detail?.attachments.orEmpty(),
             counterValue = counterValue,
             hasChanges = hasChangesToSave,
-            skipTestListAndCounter = skipTestListAndCounter
+            skipTestListAndCounter = skipTestListAndCounter,
+            requireRepaired = detail?.isCurrentlyRepaired != true,
+            isRepairedSelected = markAsRepaired || detail?.isCurrentlyRepaired == true
         )
 
     val canSave: Boolean
@@ -954,7 +956,7 @@ class TaskDetailViewModel(
         if (!readiness.isReadyToSave) {
             val missing = readiness.missingItems()
             val msg = if (missing.isNotEmpty()) {
-                "Для сохранения обязательно приложите: ${missing.joinToString(", ")}"
+                "Для сохранения необходимо: ${missing.joinToString(", ")}"
             } else {
                 "Нет изменений для сохранения"
             }

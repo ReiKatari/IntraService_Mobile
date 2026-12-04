@@ -1049,7 +1049,9 @@ async function handleSaveTicket() {
     existingAttachments: detail.attachments,
     counterValue: state.counterValue,
     hasChanges: computeHasChanges(),
-    skipTestListAndCounter: isSkipTestAndCounter()
+    skipTestListAndCounter: isSkipTestAndCounter(),
+    requireRepaired: !Boolean(detail.isCurrentlyRepaired),
+    isRepairedSelected: Boolean(state.markAsRepaired || detail.isCurrentlyRepaired)
   });
 
   if (!readiness.isReadyToSave) {
@@ -1158,7 +1160,9 @@ function updateSaveBtnReadiness() {
     existingAttachments: state.detail.attachments,
     counterValue: state.counterValue,
     hasChanges: computeHasChanges(),
-    skipTestListAndCounter: isSkipTestAndCounter()
+    skipTestListAndCounter: isSkipTestAndCounter(),
+    requireRepaired: !Boolean(state.detail.isCurrentlyRepaired),
+    isRepairedSelected: Boolean(state.markAsRepaired || state.detail.isCurrentlyRepaired)
   }).isReadyToSave;
   saveBtn.disabled = !ready || state.isSaving;
 }
@@ -1787,7 +1791,9 @@ function renderDetailBody(d, queued) {
     existingAttachments: d.attachments,
     counterValue: state.counterValue,
     hasChanges: computeHasChanges(),
-    skipTestListAndCounter: skipTestAndCounter
+    skipTestListAndCounter: skipTestAndCounter,
+    requireRepaired: !Boolean(d.isCurrentlyRepaired),
+    isRepairedSelected: Boolean(state.markAsRepaired || d.isCurrentlyRepaired)
   });
   const otherAtts = d.attachments.filter((a) => !PhotoDocumentTypeLock.detectTypeFromFileName(a.name));
   const geo = state.geoSnapshot;
@@ -2183,6 +2189,7 @@ function renderDetailBody(d, queued) {
         ${state.saveActionMessage ? `<div style="font-size:12px;color:var(--red);font-weight:600;text-align:left;background:var(--red-tint);border-radius:10px;padding:8px 10px;white-space:pre-wrap;word-break:break-word;max-height:140px;overflow-y:auto;line-height:1.35;">${esc(state.saveActionMessage)}</div>` : ''}
         ${!state.isSaving ? `
           <div class="readiness-row">
+            ${readiness.requireRepaired ? `<span class="req-pill ${readiness.isRepairedSelected ? 'ok' : 'miss'}">${svgIcon(readiness.isRepairedSelected ? 'checkCircle' : 'warning', 14)} Починил</span>` : ''}
             <span class="req-pill ${readiness.hasAvr ? 'ok' : 'miss'}">${svgIcon(readiness.hasAvr ? 'checkCircle' : 'warning', 14)} АВР</span>
             ${!readiness.skipTestListAndCounter ? `
               <span class="req-pill ${readiness.hasTestList ? 'ok' : 'miss'}">${svgIcon(readiness.hasTestList ? 'checkCircle' : 'warning', 14)} Тест-лист</span>

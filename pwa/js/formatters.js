@@ -301,7 +301,15 @@ export const TaskSaveValidator = {
     const clean = String(raw || '').trim();
     return clean.length >= 1 && clean.length <= 9 && /^\d+$/.test(clean);
   },
-  evaluate({ pendingPhotos = [], existingAttachments = [], counterValue = '', hasChanges = false, skipTestListAndCounter = false }) {
+  evaluate({
+    pendingPhotos = [],
+    existingAttachments = [],
+    counterValue = '',
+    hasChanges = false,
+    skipTestListAndCounter = false,
+    requireRepaired = false,
+    isRepairedSelected = false
+  }) {
     const hasPendingAvr = pendingPhotos.some((p) => p.documentType === 'AVR');
     const hasServerAvr = existingAttachments.some((a) => PhotoDocumentTypeLock.detectTypeFromFileName(a.name) === 'AVR');
     const hasPendingTest = pendingPhotos.some((p) => p.documentType === 'TEST_LIST');
@@ -310,15 +318,20 @@ export const TaskSaveValidator = {
     const hasTestList = hasPendingTest || hasServerTest;
     const hasValidCounter = this.isValidCounter(counterValue);
     const skip = Boolean(skipTestListAndCounter);
+    const reqRep = Boolean(requireRepaired);
+    const repSel = Boolean(isRepairedSelected);
     return {
       hasAvr,
       hasTestList,
       hasValidCounter,
       hasChanges,
       skipTestListAndCounter: skip,
-      isReadyToSave: Boolean(hasChanges && hasAvr && (skip || (hasTestList && hasValidCounter))),
+      requireRepaired: reqRep,
+      isRepairedSelected: repSel,
+      isReadyToSave: Boolean(hasChanges && hasAvr && (skip || (hasTestList && hasValidCounter)) && (!reqRep || repSel)),
       missingItems() {
         const miss = [];
+        if (reqRep && !repSel) miss.push('Починил');
         if (!hasAvr) miss.push('АВР');
         if (!skip) {
           if (!hasTestList) miss.push('Тест-лист');

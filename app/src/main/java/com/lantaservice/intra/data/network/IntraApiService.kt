@@ -5,8 +5,8 @@ import com.lantaservice.intra.data.model.TaskLifetimeResponseDto
 import com.lantaservice.intra.data.model.TaskListResponseDto
 import com.lantaservice.intra.data.model.TaskStatusDto
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
 import okhttp3.MultipartBody
+import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.http.Body
@@ -78,7 +78,7 @@ interface IntraApiService {
     @PUT("api/task/{taskId}")
     suspend fun updateTask(
         @Path("taskId") taskId: Int,
-        @Body body: JsonObject
+        @Body body: RequestBody
     ): Response<ResponseBody>
 
     @GET("api/taskfile/{fileId}")

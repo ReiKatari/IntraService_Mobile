@@ -561,5 +561,37 @@ final class IntraLogicTests: XCTestCase {
         XCTAssertTrue(payload.numericFieldKeys.contains("Field202"))
         XCTAssertTrue(payload.numericFieldKeys.contains("Field105"))
         XCTAssertTrue(payload.humanFallbackLines.contains(where: { $0.contains("Склад (Инженер ОТС): Склад 1") }))
+
+        let avrPhoto = PendingPhoto(
+            id: "1",
+            fileURL: URL(fileURLWithPath: "/tmp/avr.jpg"),
+            nameWithoutExt: "AVR_test",
+            sizeBytes: 100,
+            documentType: .avr,
+            createdAtEpochMs: 1
+        )
+        let blockedNoRepaired = TaskSaveValidator.evaluate(
+            pendingPhotos: [avrPhoto],
+            existingAttachments: [],
+            counterValue: "",
+            hasChanges: true,
+            skipTestListAndCounter: true,
+            requireRepaired: true,
+            isRepairedSelected: false
+        )
+        XCTAssertFalse(blockedNoRepaired.isReadyToSave)
+        XCTAssertEqual(blockedNoRepaired.missingItems(), ["Починил"])
+
+        let readyRepaired = TaskSaveValidator.evaluate(
+            pendingPhotos: [avrPhoto],
+            existingAttachments: [],
+            counterValue: "",
+            hasChanges: true,
+            skipTestListAndCounter: true,
+            requireRepaired: true,
+            isRepairedSelected: true
+        )
+        XCTAssertTrue(readyRepaired.isReadyToSave)
+        XCTAssertTrue(readyRepaired.missingItems().isEmpty())
     }
 }

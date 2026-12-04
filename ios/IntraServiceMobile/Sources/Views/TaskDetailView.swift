@@ -1242,7 +1242,9 @@ struct TaskDetailView: View {
             existingAttachments: d.attachments,
             counterValue: counterValue,
             hasChanges: hasChanges,
-            skipTestListAndCounter: skipTestListAndCounter
+            skipTestListAndCounter: skipTestListAndCounter,
+            requireRepaired: !d.isCurrentlyRepaired,
+            isRepairedSelected: markAsRepaired || d.isCurrentlyRepaired
         )
         return VStack(spacing: 8) {
             if let actionError {
@@ -1263,25 +1265,58 @@ struct TaskDetailView: View {
                 .background(IntraColors.errorTint)
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             }
-            HStack(spacing: 8) {
-                IntraPill(text: (readiness.hasAvr ? "✓ " : "! ") + "АВР", fg: readiness.hasAvr ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasAvr ? IntraColors.emeraldTint : IntraColors.warningTint)
-                if !readiness.skipTestListAndCounter {
-                    IntraPill(text: (readiness.hasTestList ? "✓ " : "! ") + "Тест-лист", fg: readiness.hasTestList ? IntraColors.emeraldDeep : IntraColors.warningAmber, bg: readiness.hasTestList ? IntraColors.emeraldTint : IntraColors.warningTint)
-                    let counterPillText: String = {
-                        guard readiness.hasValidCounter else { return "! Счётчик" }
-                        if TaskSaveValidator.isValidCounter(colorCounterValue) {
-                            return "✓ Счётчик: \(IntraDomainLogic.groupThousands(counterValue)) / \(IntraDomainLogic.groupThousands(colorCounterValue))"
-                        }
-                        return "✓ Счётчик: \(IntraDomainLogic.groupThousands(counterValue))"
-                    }()
-                    IntraPill(
-                        text: counterPillText,
-                        fg: readiness.hasValidCounter ? IntraColors.emeraldDeep : IntraColors.warningAmber,
-                        bg: readiness.hasValidCounter ? IntraColors.emeraldTint : IntraColors.warningTint
-                    )
+            let repairedPill = IntraPill(
+                text: (readiness.isRepairedSelected ? "✓ " : "! ") + "Починил",
+                fg: readiness.isRepairedSelected ? IntraColors.emeraldDeep : IntraColors.warningAmber,
+                bg: readiness.isRepairedSelected ? IntraColors.emeraldTint : IntraColors.warningTint
+            )
+            let avrPill = IntraPill(
+                text: (readiness.hasAvr ? "✓ " : "! ") + "АВР",
+                fg: readiness.hasAvr ? IntraColors.emeraldDeep : IntraColors.warningAmber,
+                bg: readiness.hasAvr ? IntraColors.emeraldTint : IntraColors.warningTint
+            )
+            let testPill = IntraPill(
+                text: (readiness.hasTestList ? "✓ " : "! ") + "Тест-лист",
+                fg: readiness.hasTestList ? IntraColors.emeraldDeep : IntraColors.warningAmber,
+                bg: readiness.hasTestList ? IntraColors.emeraldTint : IntraColors.warningTint
+            )
+            let counterPillText: String = {
+                guard readiness.hasValidCounter else { return "! Счётчик" }
+                if TaskSaveValidator.isValidCounter(colorCounterValue) {
+                    return "✓ Счётчик: \(IntraDomainLogic.groupThousands(counterValue)) / \(IntraDomainLogic.groupThousands(colorCounterValue))"
                 }
+                return "✓ Счётчик: \(IntraDomainLogic.groupThousands(counterValue))"
+            }()
+            let counterPill = IntraPill(
+                text: counterPillText,
+                fg: readiness.hasValidCounter ? IntraColors.emeraldDeep : IntraColors.warningAmber,
+                bg: readiness.hasValidCounter ? IntraColors.emeraldTint : IntraColors.warningTint
+            )
+            if readiness.requireRepaired && !readiness.skipTestListAndCounter {
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        repairedPill
+                        avrPill
+                    }
+                    HStack(spacing: 8) {
+                        testPill
+                        counterPill
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+            } else {
+                HStack(spacing: 8) {
+                    if readiness.requireRepaired {
+                        repairedPill
+                    }
+                    avrPill
+                    if !readiness.skipTestListAndCounter {
+                        testPill
+                        counterPill
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
             }
-            .frame(maxWidth: .infinity, alignment: .center)
             Button {
                 saveTicket(d)
             } label: {

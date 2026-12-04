@@ -1,10 +1,10 @@
-const CACHE_NAME = 'intra-pwa-2.9.0-1';
+const CACHE_NAME = 'intra-pwa-2.9.1-1';
 
 const PRECACHE_URLS = [
   './',
   './index.html',
-  './manifest.webmanifest?v=2.9.0',
-  './css/app.css?v=2.9.0',
+  './manifest.webmanifest?v=2.9.1',
+  './css/app.css?v=2.9.1',
   './js/constants.js',
   './js/icons.js',
   './js/formatters.js',
@@ -13,7 +13,7 @@ const PRECACHE_URLS = [
   './js/geo.js',
   './js/api.js',
   './js/cameraAndScan.js',
-  './js/app.js?v=2.9.0-1',
+  './js/app.js?v=2.9.1-1',
   './icons/apple-touch-icon-180.png',
   './icons/icon-192.png',
   './icons/icon-512.png',

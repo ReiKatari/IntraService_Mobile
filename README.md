@@ -4,7 +4,7 @@
 
 Построено на современном стеке (**Kotlin + Jetpack Compose + Material 3 + CameraX + ML Kit**) с акцентом на минимальный вес APK, плавные анимации, защищённое хранение учётных данных и надёжную работу на мобильных и Wi-Fi сетях.
 
-- **Релизы (Android APK и iOS IPA)**: [Releases (`IntraService Mobile 2.9.0`)](https://github.com/ReiKatari/IntraService_Mobile/releases/latest)
+- **Релизы (Android APK и iOS IPA)**: [Releases (`IntraService Mobile 2.9.1`)](https://github.com/ReiKatari/IntraService_Mobile/releases/latest)
 - **Веб-версия PWA для iPhone (бесплатно, без слета каждые 7 дней)**: [Открыть PWA на LantaService GitHub Pages](https://lantaservice.github.io/IntraService_Mobile/)
 
 ---
@@ -26,14 +26,16 @@
 ### 2. Нативное iOS-приложение `.ipa` (SwiftUI + Apple Vision + облачная сборка macOS-15)
 Исходники на **SwiftUI / VisionKit / Apple Vision** находятся в каталоге [`ios/`](ios/) и автоматически компилируются на облачном Mac (`macos-15`) через workflow [`.github/workflows/build-ios.yml`](.github/workflows/build-ios.yml):
 - **Бесплатная установка без Mac (SideStore / AltStore / Sideloadly)**:
-  - Скачайте `IntraService-Mobile-iOS-2.9.0.ipa` из [Releases](https://github.com/ReiKatari/IntraService_Mobile/releases/latest) (или добавьте источник SideStore `https://lantaservice.github.io/IntraService_Mobile/sidestore-source.json`).
+  - Скачайте `IntraService-Mobile-iOS-2.9.1.ipa` из [Releases](https://github.com/ReiKatari/IntraService_Mobile/releases/latest) (или добавьте источник SideStore `https://lantaservice.github.io/IntraService_Mobile/sidestore-source.json`).
   - При установке с бесплатным Apple ID переподпись выполняется раз в 7 дней прямо на iPhone по Wi-Fi через SideStore.
 - **Корпоративная подпись Ad Hoc / TestFlight ($99/год Apple Developer)**:
   - Добавьте секреты репозитория `APPLE_P12_BASE64`, `APPLE_P12_PASSWORD`, `APPLE_PROVISIONING_PROFILE_BASE64`, `APPLE_TEAM_ID` и запустите workflow `Build IntraService Mobile iOS (.ipa)` с параметром `signing_mode = adhoc` или `appstore`.
 
 ---
 
-## Возможности (версия 2.9.0)
+## Возможности (версия 2.9.1)
+
+- **Обязательная кнопка «Починил» и исправление сохранения / клавиатуры (`2.9.1`, Android, iOS, PWA)**: кнопка «Сохранить» теперь активируется только при выбранном статусе «Починил» (для незакрытых заявок), устранён `NullPointerException` (`hashCode` на `null`) в `ConcurrentHashMap` при сохранении заявки, отправка `PUT api/task/{id}` переведена на прямой `RequestBody` без рефлексии R8, а на Android убрано пустое белое поле над клавиатурой.
 
 - **Надёжное сохранение и закрытие заявок + подробные серверные ошибки (Android, iOS, PWA)**: исправлена ошибка закрытия заявки (в т.ч. из статуса «Направлен СИ») за счёт типизированных числовых полей JSON, отвязки дополнительных полей с резервным сохранением в комментарий, промежуточных переходов и разделения отправки файлов и статуса; везде выводятся полные подробности ошибки от сервера (`HTTP`, `MessageDetail`, `ExceptionMessage`, `InnerException`, `ModelState`, этап).
 - **Удобные кнопки счётчика и двойной счётчик Чёрно-белый и Цветной (Android, iOS, PWA)**: кнопка «Область» перенесена под кнопку «Изменить» без переноса букв на новую строку; по умолчанию показывается один счётчик, а кнопка **«Добавить цветной счётчик»** открывает второе поле «Цветной счётчик» для цветных МФУ с передачей обоих значений в комментарий и поля IntraService.

@@ -236,8 +236,8 @@ test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW 
   const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
-  assert.ok(indexHtml.includes('?v=2.9.0'));
-  assert.ok(swJs.includes("'intra-pwa-2.9.0"));
+  assert.ok(indexHtml.includes('?v=2.9.1'));
+  assert.ok(swJs.includes("'intra-pwa-2.9.1"));
   assert.ok(swJs.includes("cache: 'no-cache'"));
   assert.ok(swJs.includes('notificationclick'));
 });
@@ -269,6 +269,31 @@ test('2.8.0 default required test-list/counter for cartridges and noAccess overr
   });
   assert.equal(skippedOk.isReadyToSave, true);
   assert.deepEqual(skippedOk.missingItems(), []);
+
+  // Mandatory Repaired selection blocks Save until selected
+  const missingRepaired = TaskSaveValidator.evaluate({
+    pendingPhotos: avrOnly,
+    existingAttachments: [],
+    counterValue: '',
+    hasChanges: true,
+    skipTestListAndCounter: true,
+    requireRepaired: true,
+    isRepairedSelected: false
+  });
+  assert.equal(missingRepaired.isReadyToSave, false);
+  assert.deepEqual(missingRepaired.missingItems(), ['Починил']);
+
+  const withRepaired = TaskSaveValidator.evaluate({
+    pendingPhotos: avrOnly,
+    existingAttachments: [],
+    counterValue: '',
+    hasChanges: true,
+    skipTestListAndCounter: true,
+    requireRepaired: true,
+    isRepairedSelected: true
+  });
+  assert.equal(withRepaired.isReadyToSave, true);
+  assert.deepEqual(withRepaired.missingItems(), []);
 
   const skippedMissingAvr = TaskSaveValidator.evaluate({
     pendingPhotos: [],
