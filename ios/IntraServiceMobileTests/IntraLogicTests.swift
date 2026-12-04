@@ -528,13 +528,13 @@ final class IntraLogicTests: XCTestCase {
         XCTAssertTrue(dual.contains("Счётчик копий (цветной): 6 300"))
 
         let defs = [
-            TaskTypeFieldDef(id: 201, name: "Счётчик ч/б", fieldTypeId: 2, comboOptions: []),
-            TaskTypeFieldDef(id: 202, name: "Цветной счётчик", fieldTypeId: 2, comboOptions: []),
+            TaskTypeFieldDef(id: 201, name: "Счётчик ч/б", fieldTypeId: 2, options: []),
+            TaskTypeFieldDef(id: 202, name: "Цветной счётчик", fieldTypeId: 2, options: []),
             TaskTypeFieldDef(
                 id: 105,
                 name: "Инженер ОТС",
                 fieldTypeId: 5,
-                comboOptions: [TaskTypeComboBoxOption(id: 100, name: "Склад 1")]
+                options: [TaskTypeComboBoxOption(id: 100, name: "Склад 1")]
             )
         ]
         let meta = IntraCustomFieldsLogic.resolveCustomFieldsMeta(
