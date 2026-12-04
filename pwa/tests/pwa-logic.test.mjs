@@ -22,8 +22,12 @@ import {
   findDocumentRequiredStatusIds,
   findRejectedStatusIds,
   formatDetailedApiError,
+  hasIncompletePartRows,
   isAllowedListStatusName,
   isDirectRepairedEligibleStatus,
+  isPartRowBlank,
+  isPartRowComplete,
+  isPartRowIncomplete,
   isRejectedStatusName,
   isVpnBlockedHttpStatus,
   isWithinLast30Days,
@@ -236,8 +240,8 @@ test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW 
   const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
-  assert.ok(indexHtml.includes('?v=2.9.1'));
-  assert.ok(swJs.includes("'intra-pwa-2.9.1"));
+  assert.ok(indexHtml.includes('?v=2.9.2'));
+  assert.ok(swJs.includes("'intra-pwa-2.9.2"));
   assert.ok(swJs.includes("cache: 'no-cache'"));
   assert.ok(swJs.includes('notificationclick'));
 });
@@ -559,6 +563,61 @@ test('2.9.0 detailed API error formatting and dual B/W + color counters', () => 
   assert.ok(payload.numericFieldKeys.includes('Field202'));
   assert.ok(payload.numericFieldKeys.includes('Field105'));
   assert.ok(payload.humanFallbackLines.some((l) => l.includes('Склад (Инженер ОТС): Склад 1')));
+});
+
+test('2.9.2 incomplete part rows require all 3 fields and block save', () => {
+  const complete = { partNumber: 'Тестовый товар 1', ut: 'УТ111111', quantity: '17' };
+  const missingQty = { partNumber: 'Тестовый товар 2', ut: 'УТ222222', quantity: '' };
+  const zeroQty = { partNumber: 'Тестовый товар 3', ut: 'УТ333333', quantity: '0' };
+  const blank = { partNumber: '', ut: '', quantity: '' };
+
+  assert.equal(isPartRowComplete(complete), true);
+  assert.equal(isPartRowIncomplete(complete), false);
+  assert.equal(isPartRowComplete(missingQty), false);
+  assert.equal(isPartRowIncomplete(missingQty), true);
+  assert.equal(isPartRowComplete(zeroQty), false);
+  assert.equal(isPartRowIncomplete(zeroQty), true);
+  assert.equal(isPartRowBlank(blank), true);
+  assert.equal(isPartRowIncomplete(blank), false);
+  assert.equal(hasIncompletePartRows([complete, missingQty]), true);
+  assert.equal(hasIncompletePartRows([complete, blank]), false);
+
+  const blocked = TaskSaveValidator.evaluate({
+    pendingPhotos: [{ documentType: 'AVR' }],
+    existingAttachments: [],
+    counterValue: '',
+    hasChanges: true,
+    skipTestListAndCounter: true,
+    requireRepaired: true,
+    isRepairedSelected: true,
+    hasIncompletePartRows: true
+  });
+  assert.equal(blocked.isReadyToSave, false);
+  assert.deepEqual(blocked.missingItems(), ['Товары (Парт-номер, УТ, Количество)']);
+
+  const meta = resolveCustomFieldsMeta({
+    typeId: 12,
+    serviceId: 3,
+    fieldDefs: parseTaskTypeFields({
+      TaskType: {
+        TaskTypeFields: [
+          { Id: 101, Name: 'Парт-номер (артикул)', FieldTypeId: 1 },
+          { Id: 102, Name: 'УТ', FieldTypeId: 1 },
+          { Id: 103, Name: 'Количество', FieldTypeId: 7 }
+        ]
+      }
+    }),
+    fieldValues: {}
+  });
+  const payload = buildCustomFieldsUpdatePayload({
+    meta,
+    partRows: [complete, missingQty, zeroQty, blank],
+    warehouseOption: null,
+    includeWarehouse: false
+  });
+  assert.equal(payload.fieldValues.Field101, 'Тестовый товар 1');
+  assert.equal(payload.fieldValues.Field102, 'УТ111111');
+  assert.equal(payload.fieldValues.Field103, '17');
 });
 
 test('all PWA JS modules and service worker pass node --check syntax validation', () => {

@@ -55,6 +55,7 @@ struct SaveReadiness {
     let skipTestListAndCounter: Bool
     let requireRepaired: Bool
     let isRepairedSelected: Bool
+    let hasIncompletePartRows: Bool
 
     init(
         hasAvr: Bool,
@@ -63,7 +64,8 @@ struct SaveReadiness {
         hasChanges: Bool,
         skipTestListAndCounter: Bool = false,
         requireRepaired: Bool = false,
-        isRepairedSelected: Bool = false
+        isRepairedSelected: Bool = false,
+        hasIncompletePartRows: Bool = false
     ) {
         self.hasAvr = hasAvr
         self.hasTestList = hasTestList
@@ -72,13 +74,15 @@ struct SaveReadiness {
         self.skipTestListAndCounter = skipTestListAndCounter
         self.requireRepaired = requireRepaired
         self.isRepairedSelected = isRepairedSelected
+        self.hasIncompletePartRows = hasIncompletePartRows
     }
 
     var isReadyToSave: Bool {
         hasChanges &&
             hasAvr &&
             (skipTestListAndCounter || (hasTestList && hasValidCounter)) &&
-            (!requireRepaired || isRepairedSelected)
+            (!requireRepaired || isRepairedSelected) &&
+            !hasIncompletePartRows
     }
 
     func missingItems() -> [String] {
@@ -89,6 +93,7 @@ struct SaveReadiness {
             if !hasTestList { missing.append("Тест-лист") }
             if !hasValidCounter { missing.append("Счётчик копий") }
         }
+        if hasIncompletePartRows { missing.append("Товары (Парт-номер, УТ, Количество)") }
         return missing
     }
 }
@@ -116,7 +121,8 @@ enum TaskSaveValidator {
         hasChanges: Bool,
         skipTestListAndCounter: Bool = false,
         requireRepaired: Bool = false,
-        isRepairedSelected: Bool = false
+        isRepairedSelected: Bool = false,
+        hasIncompletePartRows: Bool = false
     ) -> SaveReadiness {
         let hasPendingAvr = pendingPhotos.contains { $0.documentType == .avr }
         let hasServerAvr = existingAttachments.contains {
@@ -133,7 +139,8 @@ enum TaskSaveValidator {
             hasChanges: hasChanges,
             skipTestListAndCounter: skipTestListAndCounter,
             requireRepaired: requireRepaired,
-            isRepairedSelected: isRepairedSelected
+            isRepairedSelected: isRepairedSelected,
+            hasIncompletePartRows: hasIncompletePartRows
         )
     }
 }

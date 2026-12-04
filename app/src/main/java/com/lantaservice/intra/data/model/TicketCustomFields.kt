@@ -47,6 +47,15 @@ data class TicketPartItemRow(
 ) {
     val isBlankRow: Boolean
         get() = partNumber.isBlank() && ut.isBlank() && quantity.isBlank()
+
+    val isQuantityPositive: Boolean
+        get() = (quantity.trim().toIntOrNull() ?: 0) > 0
+
+    val isCompleteRow: Boolean
+        get() = partNumber.isNotBlank() && ut.isNotBlank() && isQuantityPositive
+
+    val isIncompleteRow: Boolean
+        get() = !isBlankRow && !isCompleteRow
 }
 
 @Immutable
@@ -477,7 +486,7 @@ object IntraCustomFieldsLogic {
             if (meta.colorCounterField.fieldTypeId == 2) numericKeys += key
         }
 
-        val nonEmptyRows = partRows.filter { !it.isBlankRow }
+        val nonEmptyRows = partRows.filter { it.isCompleteRow }
         if (nonEmptyRows.isNotEmpty()) {
             val pVals = nonEmptyRows.map { it.partNumber.trim() }.filter { it.isNotEmpty() }
             val uVals = nonEmptyRows.map { it.ut.trim() }.filter { it.isNotEmpty() }

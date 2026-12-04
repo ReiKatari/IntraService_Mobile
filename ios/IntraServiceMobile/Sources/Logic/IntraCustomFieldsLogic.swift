@@ -402,7 +402,7 @@ enum IntraCustomFieldsLogic {
         var commentLines: [String] = []
         var humanLines: [String] = []
 
-        let nonEmptyRows = partRows.filter { !$0.isBlankRow }
+        let nonEmptyRows = partRows.filter { $0.isCompleteRow }
         if !nonEmptyRows.isEmpty {
             let pVals = nonEmptyRows.map { $0.partNumber.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             let uVals = nonEmptyRows.map { $0.ut.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }

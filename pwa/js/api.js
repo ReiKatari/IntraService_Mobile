@@ -470,7 +470,11 @@ export class IntraRepository {
         isClosed,
         isRejected,
         isObserverTicket: Boolean(isObserverFlag),
-        hasHadRepairedStatus: Boolean(isCurRep || cachedHad),
+        hasHadRepairedStatus: Boolean(
+          opts.applyAllowedStatusFilter && isAllowedListStatusName(statusName)
+            ? isCurRep
+            : (isCurRep || cachedHad)
+        ),
         isLifetimeChecked: Boolean(isCurRep || (cacheKey in historyMap))
       });
     }
@@ -719,7 +723,9 @@ export class IntraRepository {
       const rawActive = this._buildItemsFromTasks(activeDocTasks, {
         applyAllowedStatusFilter: true,
         includeClosed: false
-      }).filter((t) => !t.isRejected);
+      }).filter((t) => !t.isRejected && !t.isClosed);
+      const activeInWorkIds = new Set(rawActive.map((t) => t.id));
+      const IN_WORK = rawActive.map((t) => ({ ...t, hasHadRepairedStatus: false }));
 
       const builtDoneRej = this._buildItemsFromTasks(doneRejTasks, {
         applyAllowedStatusFilter: false,
@@ -732,30 +738,30 @@ export class IntraRepository {
         .map((t) => ({ ...t, isRejected: true }));
 
       const serverCompletedItems = builtDoneRej
-        .filter((t) => !t.isRejected && !isRejectedStatusName(t.statusName) && !rejIdSet.has(Number(t.statusId)) &&
+        .filter((t) => !activeInWorkIds.has(t.id) &&
+          !t.isRejected && !isRejectedStatusName(t.statusName) && !rejIdSet.has(Number(t.statusId)) &&
           isWithinLast30Days(t.changedRaw, t.changedText))
         .map((t) => ({ ...t, hasHadRepairedStatus: true, isLifetimeChecked: true }));
 
       const rawLocalCompleted = StorageService.loadAppCompletedRepaired(this.session.userId);
-      const localCompleted = rawLocalCompleted.filter((t) => !isRejectedStatusName(t.statusName) && isWithinLast30Days(t.changedRaw, t.changedText));
+      const localCompleted = rawLocalCompleted.filter(
+        (t) => !activeInWorkIds.has(t.id) && !isRejectedStatusName(t.statusName) && isWithinLast30Days(t.changedRaw, t.changedText)
+      );
       if (!isPartial && localCompleted.length !== rawLocalCompleted.length) {
         StorageService.saveAppCompletedRepaired(this.session.userId, localCompleted);
       }
 
       const cachedDone30 = (prevCached?.COMPLETED || [])
-        .filter((t) => !isRejectedStatusName(t.statusName) && isWithinLast30Days(t.changedRaw, t.changedText));
+        .filter((t) => !activeInWorkIds.has(t.id) && !isRejectedStatusName(t.statusName) && isWithinLast30Days(t.changedRaw, t.changedText));
 
       const doneSeen = new Set();
       const mergedCompleted = [];
       for (const item of [...serverCompletedItems, ...localCompleted, ...cachedDone30]) {
-        if (!item || doneSeen.has(item.id)) continue;
+        if (!item || activeInWorkIds.has(item.id) || doneSeen.has(item.id)) continue;
         doneSeen.add(item.id);
         mergedCompleted.push(item);
       }
       mergedCompleted.sort((a, b) => Number(b.id) - Number(a.id));
-
-      const activeRepairedIds = new Set(mergedCompleted.map((t) => t.id));
-      const IN_WORK = rawActive.filter((t) => !activeRepairedIds.has(t.id) && !t.isClosed && !t.isRejected && !t.hasHadRepairedStatus);
 
       const REQUIRES_DOCUMENT = docIdSet.size > 0
         ? this._buildItemsFromTasks(
@@ -1339,6 +1345,61 @@ export class IntraRepository {
     }
   }
 
+  async _verifyAndEnsureTargetStatus(taskId, targetStatusId) {
+    const isAtTarget = (detail) => {
+      if (!detail) return true;
+      if (Number(detail.statusId) === Number(targetStatusId)) return true;
+      return Boolean(detail.isCurrentlyRepaired);
+    };
+
+    const initialDetail = await this.loadTicketDetailFast(taskId).catch(() => null);
+    if (isAtTarget(initialDetail)) return;
+
+    const statusObj = this.statusesById.get(targetStatusId);
+    const statusOnlyBody = this._buildTaskUpdateBody({
+      newStatusId: targetStatusId,
+      fileTokens: null,
+      commentText: statusObj?.IsCommentRequired ? 'Статус обновлён на «Починил»' : null
+    });
+    await this._sendTaskPutStage(taskId, 'проверка смены статуса', statusOnlyBody).catch(() => null);
+
+    let currentDetail = await this.loadTicketDetailFast(taskId).catch(() => initialDetail);
+    if (isAtTarget(currentDetail)) return;
+
+    let transitions = currentDetail?.availableTransitions || [];
+    let curStatusId = currentDetail?.statusId ?? null;
+    const triedIds = new Set();
+    for (let hop = 0; hop < 2; hop += 1) {
+      const prioritized = prioritizeStatusTransitions(transitions);
+      const step = prioritized.find((s) => s.Id !== curStatusId && !triedIds.has(s.Id) && isDirectRepairedEligibleStatus(s.Name)) ||
+        prioritized.find((s) => s.Id !== curStatusId && !triedIds.has(s.Id));
+      if (!step) break;
+      triedIds.add(step.Id);
+      try {
+        await this.transitionTicketStatus(taskId, step.Id);
+        await this._sendTaskPutStage(taskId, `смена статуса после ${step.Name || step.Id}`, statusOnlyBody).catch(() => null);
+        currentDetail = await this.loadTicketDetailFast(taskId).catch(() => currentDetail);
+        if (isAtTarget(currentDetail)) return;
+        curStatusId = currentDetail?.statusId ?? step.Id;
+        transitions = currentDetail?.availableTransitions || [];
+      } catch {
+        break;
+      }
+    }
+
+    if (this.session) {
+      const cleaned = StorageService.loadAppCompletedRepaired(this.session.userId)
+        .filter((t) => Number(t.id) !== Number(taskId));
+      StorageService.saveAppCompletedRepaired(this.session.userId, cleaned);
+    }
+    const finalDetail = await this.loadTicketDetailFast(taskId).catch(() => currentDetail);
+    if (isAtTarget(finalDetail)) return;
+    const availNames = (finalDetail?.availableTransitions || []).map((t) => t.Name).filter(Boolean).join(', ');
+    throw new IntraApiError(
+      `Данные сохранены, но сервер оставил заявку в статусе «${finalDetail?.statusName || '?'}» вместо «Починил»${availNames ? `. Доступные переходы: ${availNames}` : ''}`
+    );
+  }
+
   async _uploadFilesAndPutTask({
     taskId,
     newStatusId,
@@ -1384,145 +1445,152 @@ export class IntraRepository {
     const hasCustomFields = customEntries.length > 0;
     const retryableHttp = new Set([400, 403, 500]);
 
-    const fullBody = this._buildTaskUpdateBody({
-      newStatusId,
-      fileTokens,
-      commentText,
-      customFields,
-      numericFieldKeys
-    });
-    let lastAttempt = await this._sendTaskPutStage(taskId, 'основное сохранение', fullBody);
-    if (lastAttempt.ok) return;
+    const runResilientPut = async () => {
+      const fullBody = this._buildTaskUpdateBody({
+        newStatusId,
+        fileTokens,
+        commentText,
+        customFields,
+        numericFieldKeys
+      });
+      let lastAttempt = await this._sendTaskPutStage(taskId, 'основное сохранение', fullBody);
+      if (lastAttempt.ok) return;
 
-    // Stage 1: combo display name fallback on HTTP 400
-    if (lastAttempt.status === 400 && customFieldFallbackNames && Object.keys(customFieldFallbackNames).length > 0) {
-      const altCustom = { ...customFields };
-      let swapped = false;
-      for (const [fk, nameVal] of Object.entries(customFieldFallbackNames)) {
-        if (fk in altCustom && nameVal && altCustom[fk] !== nameVal) {
-          altCustom[fk] = nameVal;
-          swapped = true;
-        }
-      }
-      if (swapped) {
-        const altAttempt = await this._sendTaskPutStage(
-          taskId,
-          'замена ID склада на название',
-          this._buildTaskUpdateBody({
-            newStatusId,
-            fileTokens,
-            commentText,
-            customFields: altCustom,
-            numericFieldKeys
-          })
-        );
-        if (altAttempt.ok) return;
-        lastAttempt = altAttempt;
-      }
-    }
-
-    // Stage 2: decouple custom fields from core task PUT
-    const coreComment = this._mergeFallbackLinesIntoComment(commentText, extraCustomFieldsCommentLines);
-    if (retryableHttp.has(lastAttempt.status) && hasCustomFields) {
-      const coreAttempt = await this._sendTaskPutStage(
-        taskId,
-        'сохранение без доп. полей',
-        this._buildTaskUpdateBody({ newStatusId, fileTokens, commentText: coreComment })
-      );
-      if (coreAttempt.ok) {
-        await this._tryPutCustomFieldsBestEffort(taskId, customFields, customFieldFallbackNames, numericFieldKeys);
-        return;
-      }
-      lastAttempt = coreAttempt;
-    }
-
-    // Stage 3: intermediate workflow transitions when server rejects direct status change
-    if (newStatusId != null && retryableHttp.has(lastAttempt.status)) {
-      let curStatusId = currentStatusId;
-      let transitions = Array.isArray(availableTransitions) ? availableTransitions : [];
-      if (transitions.length === 0) {
-        const freshDetail = await this.loadTicketDetailFast(taskId).catch(() => null);
-        transitions = freshDetail?.availableTransitions || [];
-        if (curStatusId == null) curStatusId = freshDetail?.statusId ?? null;
-      }
-      if (transitions.length > 0) {
-        const triedIds = new Set();
-        for (let hop = 0; hop < 2; hop += 1) {
-          const prioritized = prioritizeStatusTransitions(transitions);
-          const step = prioritized.find((s) => s.Id !== curStatusId && !triedIds.has(s.Id) && isDirectRepairedEligibleStatus(s.Name)) ||
-            prioritized.find((s) => s.Id !== curStatusId && !triedIds.has(s.Id));
-          if (!step) break;
-          triedIds.add(step.Id);
-          try {
-            await this.transitionTicketStatus(taskId, step.Id);
-            const hopFull = await this._sendTaskPutStage(
-              taskId,
-              `после промежуточного статуса (${step.Name || step.Id})`,
-              fullBody
-            );
-            if (hopFull.ok) return;
-            lastAttempt = hopFull;
-
-            if (hasCustomFields && retryableHttp.has(hopFull.status)) {
-              const hopCore = await this._sendTaskPutStage(
-                taskId,
-                `без доп. полей после статуса (${step.Name || step.Id})`,
-                this._buildTaskUpdateBody({ newStatusId, fileTokens, commentText: coreComment })
-              );
-              if (hopCore.ok) {
-                await this._tryPutCustomFieldsBestEffort(taskId, customFields, customFieldFallbackNames, numericFieldKeys);
-                return;
-              }
-              lastAttempt = hopCore;
-            }
-            if (!retryableHttp.has(lastAttempt.status) || hop === 1) break;
-            curStatusId = step.Id;
-            const freshDetail = await this.loadTicketDetailFast(taskId).catch(() => null);
-            transitions = freshDetail?.availableTransitions || [];
-          } catch {
-            break;
+      // Stage 1: combo display name fallback on HTTP 400
+      if (lastAttempt.status === 400 && customFieldFallbackNames && Object.keys(customFieldFallbackNames).length > 0) {
+        const altCustom = { ...customFields };
+        let swapped = false;
+        for (const [fk, nameVal] of Object.entries(customFieldFallbackNames)) {
+          if (fk in altCustom && nameVal && altCustom[fk] !== nameVal) {
+            altCustom[fk] = nameVal;
+            swapped = true;
           }
         }
+        if (swapped) {
+          const altAttempt = await this._sendTaskPutStage(
+            taskId,
+            'замена ID склада на название',
+            this._buildTaskUpdateBody({
+              newStatusId,
+              fileTokens,
+              commentText,
+              customFields: altCustom,
+              numericFieldKeys
+            })
+          );
+          if (altAttempt.ok) return;
+          lastAttempt = altAttempt;
+        }
       }
-    }
 
-    // Stage 4: split files+comment PUT from StatusId PUT
-    if (retryableHttp.has(lastAttempt.status) && fileTokens && (coreComment || commentText) && newStatusId != null) {
-      const filesAttempt = await this._sendTaskPutStage(
-        taskId,
-        'отдельная отправка файлов и комментария',
-        this._buildTaskUpdateBody({ newStatusId: null, fileTokens, commentText: coreComment || commentText })
-      );
-      if (filesAttempt.ok) {
-        const statusAttempt = await this._sendTaskPutStage(
+      // Stage 2: decouple custom fields from core task PUT
+      const coreComment = this._mergeFallbackLinesIntoComment(commentText, extraCustomFieldsCommentLines);
+      if (retryableHttp.has(lastAttempt.status) && hasCustomFields) {
+        const coreAttempt = await this._sendTaskPutStage(
           taskId,
-          'отдельная смена статуса',
-          this._buildTaskUpdateBody({
-            newStatusId,
-            fileTokens: null,
-            commentText: 'Статус обновлён после прикрепления документов'
-          })
+          'сохранение без доп. полей',
+          this._buildTaskUpdateBody({ newStatusId, fileTokens, commentText: coreComment })
         );
-        if (statusAttempt.ok) {
-          if (hasCustomFields) {
-            await this._tryPutCustomFieldsBestEffort(taskId, customFields, customFieldFallbackNames, numericFieldKeys);
-          }
+        if (coreAttempt.ok) {
+          await this._tryPutCustomFieldsBestEffort(taskId, customFields, customFieldFallbackNames, numericFieldKeys);
           return;
         }
-        lastAttempt = statusAttempt;
-      } else {
-        lastAttempt = filesAttempt;
+        lastAttempt = coreAttempt;
       }
-    }
 
-    const isRecoverable = [408, 429, 502, 503, 504].includes(lastAttempt.status);
-    throw new IntraApiError(
-      formatDetailedApiError(lastAttempt.status, lastAttempt.rawText, {
-        stage: lastAttempt.stage,
-        sentKeys: lastAttempt.sentKeys
-      }),
-      { status: lastAttempt.status, isNetwork: isRecoverable }
-    );
+      // Stage 3: intermediate workflow transitions when server rejects direct status change
+      if (newStatusId != null && retryableHttp.has(lastAttempt.status)) {
+        let curStatusId = currentStatusId;
+        let transitions = Array.isArray(availableTransitions) ? availableTransitions : [];
+        if (transitions.length === 0) {
+          const freshDetail = await this.loadTicketDetailFast(taskId).catch(() => null);
+          transitions = freshDetail?.availableTransitions || [];
+          if (curStatusId == null) curStatusId = freshDetail?.statusId ?? null;
+        }
+        if (transitions.length > 0) {
+          const triedIds = new Set();
+          for (let hop = 0; hop < 2; hop += 1) {
+            const prioritized = prioritizeStatusTransitions(transitions);
+            const step = prioritized.find((s) => s.Id !== curStatusId && !triedIds.has(s.Id) && isDirectRepairedEligibleStatus(s.Name)) ||
+              prioritized.find((s) => s.Id !== curStatusId && !triedIds.has(s.Id));
+            if (!step) break;
+            triedIds.add(step.Id);
+            try {
+              await this.transitionTicketStatus(taskId, step.Id);
+              const hopFull = await this._sendTaskPutStage(
+                taskId,
+                `после промежуточного статуса (${step.Name || step.Id})`,
+                fullBody
+              );
+              if (hopFull.ok) return;
+              lastAttempt = hopFull;
+
+              if (hasCustomFields && retryableHttp.has(hopFull.status)) {
+                const hopCore = await this._sendTaskPutStage(
+                  taskId,
+                  `без доп. полей после статуса (${step.Name || step.Id})`,
+                  this._buildTaskUpdateBody({ newStatusId, fileTokens, commentText: coreComment })
+                );
+                if (hopCore.ok) {
+                  await this._tryPutCustomFieldsBestEffort(taskId, customFields, customFieldFallbackNames, numericFieldKeys);
+                  return;
+                }
+                lastAttempt = hopCore;
+              }
+              if (!retryableHttp.has(lastAttempt.status) || hop === 1) break;
+              curStatusId = step.Id;
+              const freshDetail = await this.loadTicketDetailFast(taskId).catch(() => null);
+              transitions = freshDetail?.availableTransitions || [];
+            } catch {
+              break;
+            }
+          }
+        }
+      }
+
+      // Stage 4: split files+comment PUT from StatusId PUT
+      if (retryableHttp.has(lastAttempt.status) && fileTokens && (coreComment || commentText) && newStatusId != null) {
+        const filesAttempt = await this._sendTaskPutStage(
+          taskId,
+          'отдельная отправка файлов и комментария',
+          this._buildTaskUpdateBody({ newStatusId: null, fileTokens, commentText: coreComment || commentText })
+        );
+        if (filesAttempt.ok) {
+          const statusAttempt = await this._sendTaskPutStage(
+            taskId,
+            'отдельная смена статуса',
+            this._buildTaskUpdateBody({
+              newStatusId,
+              fileTokens: null,
+              commentText: 'Статус обновлён после прикрепления документов'
+            })
+          );
+          if (statusAttempt.ok) {
+            if (hasCustomFields) {
+              await this._tryPutCustomFieldsBestEffort(taskId, customFields, customFieldFallbackNames, numericFieldKeys);
+            }
+            return;
+          }
+          lastAttempt = statusAttempt;
+        } else {
+          lastAttempt = filesAttempt;
+        }
+      }
+
+      const isRecoverable = [408, 429, 502, 503, 504].includes(lastAttempt.status);
+      throw new IntraApiError(
+        formatDetailedApiError(lastAttempt.status, lastAttempt.rawText, {
+          stage: lastAttempt.stage,
+          sentKeys: lastAttempt.sentKeys
+        }),
+        { status: lastAttempt.status, isNetwork: isRecoverable }
+      );
+    };
+
+    await runResilientPut();
+    if (newStatusId != null) {
+      await this._verifyAndEnsureTargetStatus(taskId, newStatusId);
+    }
   }
 
   _recordCompletedLocallyIfRepaired(detail, newStatusId) {

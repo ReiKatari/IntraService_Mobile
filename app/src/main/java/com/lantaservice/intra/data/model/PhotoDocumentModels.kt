@@ -99,13 +99,15 @@ data class SaveReadiness(
     val hasChanges: Boolean,
     val skipTestListAndCounter: Boolean = false,
     val requireRepaired: Boolean = false,
-    val isRepairedSelected: Boolean = false
+    val isRepairedSelected: Boolean = false,
+    val hasIncompletePartRows: Boolean = false
 ) {
     val isReadyToSave: Boolean
         get() = hasChanges &&
             hasAvr &&
             (skipTestListAndCounter || (hasTestList && hasValidCounter)) &&
-            (!requireRepaired || isRepairedSelected)
+            (!requireRepaired || isRepairedSelected) &&
+            !hasIncompletePartRows
 
     fun missingItems(): List<String> = buildList {
         if (requireRepaired && !isRepairedSelected) add("Починил")
@@ -114,6 +116,7 @@ data class SaveReadiness(
             if (!hasTestList) add("Тест-лист")
             if (!hasValidCounter) add("Счётчик копий")
         }
+        if (hasIncompletePartRows) add("Товары (Парт-номер, УТ, Количество)")
     }
 }
 
@@ -150,7 +153,8 @@ object TaskSaveValidator {
         hasChanges: Boolean,
         skipTestListAndCounter: Boolean = false,
         requireRepaired: Boolean = false,
-        isRepairedSelected: Boolean = false
+        isRepairedSelected: Boolean = false,
+        hasIncompletePartRows: Boolean = false
     ): SaveReadiness {
         val hasPendingAvr = pendingPhotos.any { it.documentType == PhotoDocumentType.AVR }
         val hasServerAvr = existingAttachments.any {
@@ -168,7 +172,8 @@ object TaskSaveValidator {
             hasChanges = hasChanges,
             skipTestListAndCounter = skipTestListAndCounter,
             requireRepaired = requireRepaired,
-            isRepairedSelected = isRepairedSelected
+            isRepairedSelected = isRepairedSelected,
+            hasIncompletePartRows = hasIncompletePartRows
         )
     }
 }

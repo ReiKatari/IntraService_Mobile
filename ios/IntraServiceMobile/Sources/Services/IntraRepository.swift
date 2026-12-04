@@ -421,9 +421,21 @@ final class IntraRepository: ObservableObject {
                 seenOpen.insert(t.Id)
                 let built = buildTicketItem(from: t, isObserver: false)
                 if IntraDomainLogic.isAllowedListStatusName(built.statusName) && !built.isClosed && !built.isRejected {
-                    rawActive.append(built)
+                    rawActive.append(TicketItem(
+                        id: built.id, name: built.name, descriptionPreview: built.descriptionPreview,
+                        statusId: built.statusId, statusName: built.statusName, priorityId: built.priorityId,
+                        priorityName: built.priorityName, serviceName: built.serviceName, creatorName: built.creatorName,
+                        createdText: built.createdText, changedText: built.changedText, changedRaw: built.changedRaw,
+                        deadlineText: built.deadlineText, deadlineRaw: built.deadlineRaw,
+                        isOverdue: built.isOverdue, attachmentCount: built.attachmentCount,
+                        hasHadRepairedStatus: false, isLifetimeChecked: built.isLifetimeChecked,
+                        executors: built.executors, descriptionFull: built.descriptionFull, creatorPhone: built.creatorPhone,
+                        categories: built.categories, typeName: built.typeName,
+                        isClosed: built.isClosed, isRejected: built.isRejected, hasAvrAttached: built.hasAvrAttached, isObserverTicket: built.isObserverTicket
+                    ))
                 }
             }
+            let activeInWorkIds = Set(rawActive.map(\.id))
 
             var serverDoneItems: [TicketItem] = []
             var serverDoneIds = Set<Int>()
@@ -453,7 +465,7 @@ final class IntraRepository: ObservableObject {
                     }
                     continue
                 }
-                guard !serverDoneIds.contains(t.Id) else { continue }
+                guard !activeInWorkIds.contains(t.Id), !serverDoneIds.contains(t.Id) else { continue }
                 guard IntraCustomFieldsLogic.isWithinLast30Days(rawDate: t.Changed ?? t.Closed, formattedDate: built.changedText) else { continue }
                 serverDoneIds.insert(t.Id)
                 let normalizedDone = TicketItem(
@@ -475,21 +487,23 @@ final class IntraRepository: ObservableObject {
             }
 
             let localCompleted30 = OfflineStore.shared.loadAppCompletedRepaired(userId: session.userId).filter {
+                !activeInWorkIds.contains($0.id) &&
                 !IntraDomainLogic.isRejectedStatusName($0.statusName) &&
                     IntraCustomFieldsLogic.isWithinLast30Days(rawDate: $0.changedRaw, formattedDate: $0.changedText)
             }
             let cachedDone30 = (prevCached?[.completed] ?? []).filter {
+                !activeInWorkIds.contains($0.id) &&
                 !IntraDomainLogic.isRejectedStatusName($0.statusName) &&
                     IntraCustomFieldsLogic.isWithinLast30Days(rawDate: $0.changedRaw, formattedDate: $0.changedText)
             }
             var mergedDone: [TicketItem] = []
             var seenDone = Set<Int>()
-            for item in (serverDoneItems + localCompleted30 + cachedDone30) where !seenDone.contains(item.id) {
+            for item in (serverDoneItems + localCompleted30 + cachedDone30) where !activeInWorkIds.contains(item.id) && !seenDone.contains(item.id) {
                 seenDone.insert(item.id)
                 mergedDone.append(item)
             }
             mergedDone.sort { $0.id > $1.id }
-            let inWorkList = rawActive.filter { !seenDone.contains($0.id) && !$0.hasHadRepairedStatus }
+            let inWorkList = rawActive
 
             var docsList: [TicketItem] = []
             if !updatedDocIds.isEmpty {
@@ -1179,6 +1193,71 @@ final class IntraRepository: ObservableObject {
         )
     }
 
+    private func verifyAndEnsureTargetStatus(taskId: Int, targetStatusId: Int) async throws {
+        func isAtTarget(_ detail: TicketDetail) -> Bool {
+            if detail.statusId == targetStatusId { return true }
+            return detail.isCurrentlyRepaired
+        }
+
+        guard let initialDetail = try? await loadTicketDetailFast(taskId: taskId) else { return }
+        if isAtTarget(initialDetail) { return }
+
+        let statusComment = statusesById[targetStatusId]?.IsCommentRequired == true
+            ? "Статус обновлён на «Починил»"
+            : nil
+        _ = try? await api.updateTask(
+            taskId: taskId,
+            statusId: targetStatusId,
+            fileTokens: nil,
+            comment: statusComment,
+            stageLabel: "проверка смены статуса"
+        )
+        var currentDetail = (try? await loadTicketDetailFast(taskId: taskId)) ?? initialDetail
+        if isAtTarget(currentDetail) { return }
+
+        var curId = currentDetail.statusId
+        var transitions = currentDetail.availableTransitions
+        var triedIds = Set<Int>()
+        for _ in 0..<2 {
+            let prioritized = IntraDomainLogic.prioritizeTransitions(transitions)
+            let intermediate = prioritized.first {
+                $0.id != curId && !triedIds.contains($0.id) && IntraDomainLogic.isDirectRepairedEligibleStatus($0.name)
+            } ?? prioritized.first {
+                $0.id != curId && !triedIds.contains($0.id)
+            }
+            guard let step = intermediate else { break }
+            triedIds.insert(step.id)
+            do {
+                try await transitionTicketStatus(taskId: taskId, targetStatusId: step.id)
+                _ = try? await api.updateTask(
+                    taskId: taskId,
+                    statusId: targetStatusId,
+                    fileTokens: nil,
+                    comment: statusComment,
+                    stageLabel: "смена статуса после \(step.name)"
+                )
+                currentDetail = (try? await loadTicketDetailFast(taskId: taskId)) ?? currentDetail
+                if isAtTarget(currentDetail) { return }
+                curId = currentDetail.statusId
+                transitions = currentDetail.availableTransitions
+            } catch {
+                break
+            }
+        }
+
+        if let userId = currentSession?.userId {
+            let cleaned = OfflineStore.shared.loadAppCompletedRepaired(userId: userId).filter { $0.id != taskId }
+            OfflineStore.shared.saveAppCompletedRepaired(userId: userId, tickets: cleaned)
+        }
+        let finalDetail = (try? await loadTicketDetailFast(taskId: taskId)) ?? currentDetail
+        if isAtTarget(finalDetail) { return }
+        let avail = finalDetail.availableTransitions.map(\.name).filter { !$0.isEmpty }.joined(separator: ", ")
+        throw IntraApiError.invalidPayload(
+            "Данные сохранены, но сервер оставил заявку в статусе «\(finalDetail.statusName)» вместо «Починил»" +
+            (avail.isEmpty ? "" : ". Доступные переходы: \(avail)")
+        )
+    }
+
     private func putTaskWithResilience(
         taskId: Int,
         newStatusId: Int?,
@@ -1199,151 +1278,158 @@ final class IntraRepository: ObservableObject {
             return false
         }
 
-        // Stage 0 + 1: full PUT with typed numeric JSON & combo display-name fallback
-        var latestError: Error
-        do {
-            try await api.updateTask(
-                taskId: taskId,
-                statusId: newStatusId,
-                fileTokens: fileTokens,
-                comment: comment,
-                customFields: customFields,
-                customFieldFallbackNames: customFieldFallbackNames,
-                numericFieldKeys: numericFieldKeys,
-                stageLabel: "основное сохранение"
-            )
-            return
-        } catch let err as IntraApiError {
-            guard isRetryableHttpError(err) else { throw err }
-            latestError = err
-        }
-
-        // Stage 2: decouple custom fields from core task PUT
-        let coreComment = mergeFallbackLinesIntoComment(comment, extraLines: extraCustomFieldsCommentLines)
-        if hasCustomFields {
+        func runResilientPut() async throws {
+            // Stage 0 + 1: full PUT with typed numeric JSON & combo display-name fallback
+            var latestError: Error
             do {
                 try await api.updateTask(
                     taskId: taskId,
                     statusId: newStatusId,
                     fileTokens: fileTokens,
-                    comment: coreComment,
-                    stageLabel: "сохранение без доп. полей"
-                )
-                await tryPutCustomFieldsBestEffort(
-                    taskId: taskId,
+                    comment: comment,
                     customFields: customFields,
                     customFieldFallbackNames: customFieldFallbackNames,
-                    numericFieldKeys: numericFieldKeys
+                    numericFieldKeys: numericFieldKeys,
+                    stageLabel: "основное сохранение"
                 )
                 return
             } catch let err as IntraApiError {
                 guard isRetryableHttpError(err) else { throw err }
                 latestError = err
             }
-        }
 
-        // Stage 3: intermediate workflow transitions when server rejects direct status change
-        if newStatusId != nil {
-            var curStatusId = currentStatusId
-            var transitions = availableTransitions
-            if transitions.isEmpty {
-                let fresh = try? await loadTicketDetailFast(taskId: taskId)
-                transitions = fresh?.availableTransitions ?? []
-                if curStatusId == nil { curStatusId = fresh?.statusId }
-            }
-            var triedIds = Set<Int>()
-            for hop in 0..<2 {
-                let prioritized = IntraDomainLogic.prioritizeTransitions(transitions)
-                let intermediate = prioritized.first {
-                    $0.id != curStatusId && !triedIds.contains($0.id) && IntraDomainLogic.isDirectRepairedEligibleStatus($0.name)
-                } ?? prioritized.first {
-                    $0.id != curStatusId && !triedIds.contains($0.id)
-                }
-                guard let step = intermediate else { break }
-                triedIds.insert(step.id)
-                do {
-                    try await transitionTicketStatus(taskId: taskId, targetStatusId: step.id)
-                } catch {
-                    break
-                }
+            // Stage 2: decouple custom fields from core task PUT
+            let coreComment = mergeFallbackLinesIntoComment(comment, extraLines: extraCustomFieldsCommentLines)
+            if hasCustomFields {
                 do {
                     try await api.updateTask(
                         taskId: taskId,
                         statusId: newStatusId,
                         fileTokens: fileTokens,
-                        comment: comment,
-                        customFields: customFields,
-                        customFieldFallbackNames: customFieldFallbackNames,
-                        numericFieldKeys: numericFieldKeys,
-                        stageLabel: "после промежуточного статуса (\(step.name))"
+                        comment: coreComment,
+                        stageLabel: "сохранение без доп. полей"
                     )
-                    return
-                } catch let hopErr as IntraApiError {
-                    guard isRetryableHttpError(hopErr) else { throw hopErr }
-                    latestError = hopErr
-                    if hasCustomFields {
-                        do {
-                            try await api.updateTask(
-                                taskId: taskId,
-                                statusId: newStatusId,
-                                fileTokens: fileTokens,
-                                comment: coreComment,
-                                stageLabel: "без доп. полей после статуса (\(step.name))"
-                            )
-                            await tryPutCustomFieldsBestEffort(
-                                taskId: taskId,
-                                customFields: customFields,
-                                customFieldFallbackNames: customFieldFallbackNames,
-                                numericFieldKeys: numericFieldKeys
-                            )
-                            return
-                        } catch let hopCoreErr as IntraApiError {
-                            guard isRetryableHttpError(hopCoreErr) else { throw hopCoreErr }
-                            latestError = hopCoreErr
-                        }
-                    }
-                    if hop == 1 { break }
-                    curStatusId = step.id
-                    let fresh = try? await loadTicketDetailFast(taskId: taskId)
-                    transitions = fresh?.availableTransitions ?? []
-                }
-            }
-        }
-
-        // Stage 4: split FileTokens + Comment PUT from StatusId PUT
-        if let tokens = fileTokens, !tokens.isEmpty,
-           let splitComment = coreComment ?? comment, !splitComment.isEmpty,
-           newStatusId != nil {
-            do {
-                try await api.updateTask(
-                    taskId: taskId,
-                    statusId: nil,
-                    fileTokens: tokens,
-                    comment: splitComment,
-                    stageLabel: "отдельная отправка файлов и комментария"
-                )
-                try await api.updateTask(
-                    taskId: taskId,
-                    statusId: newStatusId,
-                    fileTokens: nil,
-                    comment: "Статус обновлён после прикрепления документов",
-                    stageLabel: "отдельная смена статуса"
-                )
-                if hasCustomFields {
                     await tryPutCustomFieldsBestEffort(
                         taskId: taskId,
                         customFields: customFields,
                         customFieldFallbackNames: customFieldFallbackNames,
                         numericFieldKeys: numericFieldKeys
                     )
+                    return
+                } catch let err as IntraApiError {
+                    guard isRetryableHttpError(err) else { throw err }
+                    latestError = err
                 }
-                return
-            } catch let splitErr {
-                throw splitErr
             }
+
+            // Stage 3: intermediate workflow transitions when server rejects direct status change
+            if newStatusId != nil {
+                var curStatusId = currentStatusId
+                var transitions = availableTransitions
+                if transitions.isEmpty {
+                    let fresh = try? await loadTicketDetailFast(taskId: taskId)
+                    transitions = fresh?.availableTransitions ?? []
+                    if curStatusId == nil { curStatusId = fresh?.statusId }
+                }
+                var triedIds = Set<Int>()
+                for hop in 0..<2 {
+                    let prioritized = IntraDomainLogic.prioritizeTransitions(transitions)
+                    let intermediate = prioritized.first {
+                        $0.id != curStatusId && !triedIds.contains($0.id) && IntraDomainLogic.isDirectRepairedEligibleStatus($0.name)
+                    } ?? prioritized.first {
+                        $0.id != curStatusId && !triedIds.contains($0.id)
+                    }
+                    guard let step = intermediate else { break }
+                    triedIds.insert(step.id)
+                    do {
+                        try await transitionTicketStatus(taskId: taskId, targetStatusId: step.id)
+                    } catch {
+                        break
+                    }
+                    do {
+                        try await api.updateTask(
+                            taskId: taskId,
+                            statusId: newStatusId,
+                            fileTokens: fileTokens,
+                            comment: comment,
+                            customFields: customFields,
+                            customFieldFallbackNames: customFieldFallbackNames,
+                            numericFieldKeys: numericFieldKeys,
+                            stageLabel: "после промежуточного статуса (\(step.name))"
+                        )
+                        return
+                    } catch let hopErr as IntraApiError {
+                        guard isRetryableHttpError(hopErr) else { throw hopErr }
+                        latestError = hopErr
+                        if hasCustomFields {
+                            do {
+                                try await api.updateTask(
+                                    taskId: taskId,
+                                    statusId: newStatusId,
+                                    fileTokens: fileTokens,
+                                    comment: coreComment,
+                                    stageLabel: "без доп. полей после статуса (\(step.name))"
+                                )
+                                await tryPutCustomFieldsBestEffort(
+                                    taskId: taskId,
+                                    customFields: customFields,
+                                    customFieldFallbackNames: customFieldFallbackNames,
+                                    numericFieldKeys: numericFieldKeys
+                                )
+                                return
+                            } catch let hopCoreErr as IntraApiError {
+                                guard isRetryableHttpError(hopCoreErr) else { throw hopCoreErr }
+                                latestError = hopCoreErr
+                            }
+                        }
+                        if hop == 1 { break }
+                        curStatusId = step.id
+                        let fresh = try? await loadTicketDetailFast(taskId: taskId)
+                        transitions = fresh?.availableTransitions ?? []
+                    }
+                }
+            }
+
+            // Stage 4: split FileTokens + Comment PUT from StatusId PUT
+            if let tokens = fileTokens, !tokens.isEmpty,
+               let splitComment = coreComment ?? comment, !splitComment.isEmpty,
+               newStatusId != nil {
+                do {
+                    try await api.updateTask(
+                        taskId: taskId,
+                        statusId: nil,
+                        fileTokens: tokens,
+                        comment: splitComment,
+                        stageLabel: "отдельная отправка файлов и комментария"
+                    )
+                    try await api.updateTask(
+                        taskId: taskId,
+                        statusId: newStatusId,
+                        fileTokens: nil,
+                        comment: "Статус обновлён после прикрепления документов",
+                        stageLabel: "отдельная смена статуса"
+                    )
+                    if hasCustomFields {
+                        await tryPutCustomFieldsBestEffort(
+                            taskId: taskId,
+                            customFields: customFields,
+                            customFieldFallbackNames: customFieldFallbackNames,
+                            numericFieldKeys: numericFieldKeys
+                        )
+                    }
+                    return
+                } catch let splitErr {
+                    throw splitErr
+                }
+            }
+
+            throw latestError
         }
 
-        throw latestError
+        try await runResilientPut()
+        if let targetId = newStatusId {
+            try await verifyAndEnsureTargetStatus(taskId: taskId, targetStatusId: targetId)
+        }
     }
 
     func saveTicketChanges(

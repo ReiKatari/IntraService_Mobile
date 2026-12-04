@@ -93,6 +93,9 @@ data class TaskDetailUiState(
     val hasPartsOrWarehouseChanges: Boolean
         get() = partsEdited || warehouseManualOverride || selectedWarehouseOption != null || partItems.any { !it.isBlankRow }
 
+    val hasIncompletePartRows: Boolean
+        get() = partItems.any { it.isIncompleteRow }
+
     val hasChangesToSave: Boolean
         get() = markAsRepaired ||
             pendingPhotos.isNotEmpty() ||
@@ -113,7 +116,8 @@ data class TaskDetailUiState(
             hasChanges = hasChangesToSave,
             skipTestListAndCounter = skipTestListAndCounter,
             requireRepaired = detail?.isCurrentlyRepaired != true,
-            isRepairedSelected = markAsRepaired || detail?.isCurrentlyRepaired == true
+            isRepairedSelected = markAsRepaired || detail?.isCurrentlyRepaired == true,
+            hasIncompletePartRows = hasIncompletePartRows
         )
 
     val canSave: Boolean
@@ -438,7 +442,7 @@ class TaskDetailViewModel(
         } else {
             IntraCustomFieldsLogic.parsePartRowsFromFields(meta)
         }
-        val expandParts = state.isPartsExpanded || parsedRows.any { !it.isBlankRow }
+        val expandParts = state.isPartsExpanded || parsedRows.any { !it.isBlankRow } || parsedRows.any { it.isIncompleteRow }
         val rawSaved = meta.warehouseField?.let { meta.initialFieldValues[it.id] }
         val wState = IntraCustomFieldsLogic.resolveWarehouseSelection(
             warehouseField = meta.warehouseField,

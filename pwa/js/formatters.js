@@ -289,6 +289,33 @@ export const PhotoDocumentTypeLock = {
   }
 };
 
+export function isPartRowBlank(row) {
+  return !String(row?.partNumber || '').trim() &&
+    !String(row?.ut || '').trim() &&
+    !String(row?.quantity || '').trim();
+}
+
+export function isPartRowQuantityPositive(row) {
+  const q = Number.parseInt(String(row?.quantity || '').trim(), 10);
+  return Number.isFinite(q) && q > 0;
+}
+
+export function isPartRowComplete(row) {
+  return Boolean(
+    String(row?.partNumber || '').trim() &&
+    String(row?.ut || '').trim() &&
+    isPartRowQuantityPositive(row)
+  );
+}
+
+export function isPartRowIncomplete(row) {
+  return !isPartRowBlank(row) && !isPartRowComplete(row);
+}
+
+export function hasIncompletePartRows(rows) {
+  return Array.isArray(rows) && rows.some((r) => isPartRowIncomplete(r));
+}
+
 export const TaskSaveValidator = {
   isCartridgeCategory(categories = '', serviceName = '', typeName = '') {
     const combined = `${categories || ''} ${serviceName || ''} ${typeName || ''}`.toLowerCase();
@@ -308,7 +335,8 @@ export const TaskSaveValidator = {
     hasChanges = false,
     skipTestListAndCounter = false,
     requireRepaired = false,
-    isRepairedSelected = false
+    isRepairedSelected = false,
+    hasIncompletePartRows = false
   }) {
     const hasPendingAvr = pendingPhotos.some((p) => p.documentType === 'AVR');
     const hasServerAvr = existingAttachments.some((a) => PhotoDocumentTypeLock.detectTypeFromFileName(a.name) === 'AVR');
@@ -320,6 +348,7 @@ export const TaskSaveValidator = {
     const skip = Boolean(skipTestListAndCounter);
     const reqRep = Boolean(requireRepaired);
     const repSel = Boolean(isRepairedSelected);
+    const incompParts = Boolean(hasIncompletePartRows);
     return {
       hasAvr,
       hasTestList,
@@ -328,7 +357,14 @@ export const TaskSaveValidator = {
       skipTestListAndCounter: skip,
       requireRepaired: reqRep,
       isRepairedSelected: repSel,
-      isReadyToSave: Boolean(hasChanges && hasAvr && (skip || (hasTestList && hasValidCounter)) && (!reqRep || repSel)),
+      hasIncompletePartRows: incompParts,
+      isReadyToSave: Boolean(
+        hasChanges &&
+        hasAvr &&
+        (skip || (hasTestList && hasValidCounter)) &&
+        (!reqRep || repSel) &&
+        !incompParts
+      ),
       missingItems() {
         const miss = [];
         if (reqRep && !repSel) miss.push('Починил');
@@ -337,6 +373,7 @@ export const TaskSaveValidator = {
           if (!hasTestList) miss.push('Тест-лист');
           if (!hasValidCounter) miss.push('Счётчик копий');
         }
+        if (incompParts) miss.push('Товары (Парт-номер, УТ, Количество)');
         return miss;
       }
     };
@@ -1207,9 +1244,7 @@ export function buildCustomFieldsUpdatePayload({
   const fallbackCommentLines = [];
   const humanFallbackLines = [];
 
-  const nonEmptyRows = (partRows || []).filter(
-    (r) => String(r?.partNumber || '').trim() || String(r?.ut || '').trim() || String(r?.quantity || '').trim()
-  );
+  const nonEmptyRows = (partRows || []).filter((r) => isPartRowComplete(r));
   if (nonEmptyRows.length > 0) {
     const pVals = nonEmptyRows.map((r) => String(r.partNumber || '').trim()).filter(Boolean);
     const uVals = nonEmptyRows.map((r) => String(r.ut || '').trim()).filter(Boolean);

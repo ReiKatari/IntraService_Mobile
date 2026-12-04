@@ -2817,4 +2817,75 @@ class IntraLogicTest {
         assertTrue(readyWithRepaired.isReadyToSave)
         assertTrue(readyWithRepaired.missingItems().isEmpty())
     }
+
+    @Test
+    fun incompletePartRowsRequireAllThreeFieldsAndBlockSave() {
+        val complete = TicketPartItemRow(partNumber = "Тестовый товар 1", ut = "УТ111111", quantity = "17")
+        val missingQty = TicketPartItemRow(partNumber = "Тестовый товар 2", ut = "УТ222222", quantity = "")
+        val zeroQty = TicketPartItemRow(partNumber = "Тестовый товар 3", ut = "УТ333333", quantity = "0")
+        val blank = TicketPartItemRow()
+
+        assertTrue(complete.isCompleteRow)
+        assertFalse(complete.isIncompleteRow)
+        assertFalse(missingQty.isCompleteRow)
+        assertTrue(missingQty.isIncompleteRow)
+        assertFalse(zeroQty.isCompleteRow)
+        assertTrue(zeroQty.isIncompleteRow)
+        assertTrue(blank.isBlankRow)
+        assertFalse(blank.isIncompleteRow)
+
+        val readiness = TaskSaveValidator.evaluate(
+            pendingPhotos = listOf(
+                PendingPhoto(
+                    id = "1",
+                    file = java.io.File("AVR_test.jpg"),
+                    nameWithoutExt = "AVR_test",
+                    sizeBytes = 100L,
+                    documentType = PhotoDocumentType.AVR
+                ),
+                PendingPhoto(
+                    id = "2",
+                    file = java.io.File("TestList_test.jpg"),
+                    nameWithoutExt = "TestList_test",
+                    sizeBytes = 100L,
+                    documentType = PhotoDocumentType.TEST_LIST
+                )
+            ),
+            existingAttachments = emptyList(),
+            counterValue = "2920",
+            hasChanges = true,
+            skipTestListAndCounter = false,
+            requireRepaired = true,
+            isRepairedSelected = true,
+            hasIncompletePartRows = true
+        )
+        assertFalse(readiness.isReadyToSave)
+        assertEquals(listOf("Товары (Парт-номер, УТ, Количество)"), readiness.missingItems())
+
+        val defs = IntraCustomFieldsLogic.parseTaskTypeFields(
+            json.parseToJsonElement(
+                """
+                {
+                  "TaskType": {
+                    "TaskTypeFields": [
+                      {"Id": 101, "Name": "Парт-номер (артикул)", "FieldTypeId": 1},
+                      {"Id": 102, "Name": "УТ", "FieldTypeId": 1},
+                      {"Id": 103, "Name": "Количество", "FieldTypeId": 7}
+                    ]
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+        val meta = IntraCustomFieldsLogic.resolveCustomFieldsMeta(12, 3, "Выездной", defs, emptyMap())
+        val payload = IntraCustomFieldsLogic.buildCustomFieldsUpdatePayload(
+            meta = meta,
+            partRows = listOf(complete, missingQty, zeroQty, blank),
+            warehouseOption = null,
+            includeWarehouse = false
+        )
+        assertEquals("Тестовый товар 1", payload.fieldValues["Field101"])
+        assertEquals("УТ111111", payload.fieldValues["Field102"])
+        assertEquals("17", payload.fieldValues["Field103"])
+    }
 }

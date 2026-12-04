@@ -644,12 +644,16 @@ struct TaskDetailView: View {
 
             if isPartsExpanded {
                 VStack(spacing: 10) {
-                    ForEach(Array(partItems.enumerated()), id: \.element.id) { idx, _ in
+                    ForEach(Array(partItems.enumerated()), id: \.element.id) { idx, row in
+                        let incompleteRow = row.isIncompleteRow
+                        let missingPartNumber = incompleteRow && row.partNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        let missingUt = incompleteRow && row.ut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        let missingQty = incompleteRow && !row.isQuantityPositive
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Text("Строка \(idx + 1)")
                                     .font(.caption.bold())
-                                    .foregroundColor(IntraColors.textSecondary)
+                                    .foregroundColor(incompleteRow ? IntraColors.errorRed : IntraColors.textSecondary)
                                 Spacer()
                                 Button {
                                     partsEdited = true
@@ -667,9 +671,9 @@ struct TaskDetailView: View {
                             }
 
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("Парт-номер (артикул)")
+                                Text("Парт-номер (артикул) *")
                                     .font(.caption2)
-                                    .foregroundColor(IntraColors.textSecondary)
+                                    .foregroundColor(missingPartNumber ? IntraColors.errorRed : IntraColors.textSecondary)
                                 TextField("Например: TK-1170 / 106R02773", text: Binding(
                                     get: { partItems.indices.contains(idx) ? partItems[idx].partNumber : "" },
                                     set: { val in
@@ -679,13 +683,17 @@ struct TaskDetailView: View {
                                     }
                                 ))
                                 .textFieldStyle(.roundedBorder)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(missingPartNumber ? IntraColors.errorRed : Color.clear, lineWidth: 1)
+                                )
                             }
 
                             HStack(spacing: 8) {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("УТ")
+                                    Text("УТ *")
                                         .font(.caption2)
-                                        .foregroundColor(IntraColors.textSecondary)
+                                        .foregroundColor(missingUt ? IntraColors.errorRed : IntraColors.textSecondary)
                                     TextField("УТ", text: Binding(
                                         get: { partItems.indices.contains(idx) ? partItems[idx].ut : "" },
                                         set: { val in
@@ -695,12 +703,16 @@ struct TaskDetailView: View {
                                         }
                                     ))
                                     .textFieldStyle(.roundedBorder)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(missingUt ? IntraColors.errorRed : Color.clear, lineWidth: 1)
+                                    )
                                 }
 
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("Количество")
+                                    Text("Количество *")
                                         .font(.caption2)
-                                        .foregroundColor(IntraColors.textSecondary)
+                                        .foregroundColor(missingQty ? IntraColors.errorRed : IntraColors.textSecondary)
                                     TextField("1", text: Binding(
                                         get: { partItems.indices.contains(idx) ? partItems[idx].quantity : "" },
                                         set: { val in
@@ -711,14 +723,27 @@ struct TaskDetailView: View {
                                     ))
                                     .keyboardType(.numbersAndPunctuation)
                                     .textFieldStyle(.roundedBorder)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(missingQty ? IntraColors.errorRed : Color.clear, lineWidth: 1)
+                                    )
                                 }
                                 .frame(width: 110)
                             }
+
+                            if incompleteRow {
+                                Text("Заполните все 3 поля: Парт-номер (артикул), УТ и Количество (> 0)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(IntraColors.errorRed)
+                            }
                         }
                         .padding(10)
-                        .background(IntraColors.surfaceMuted)
+                        .background(incompleteRow ? IntraColors.errorRed.opacity(0.06) : IntraColors.surfaceMuted)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(IntraColors.subtleBorder))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .stroke(incompleteRow ? IntraColors.errorRed : IntraColors.subtleBorder)
+                        )
                     }
 
                     Button {
@@ -1244,7 +1269,8 @@ struct TaskDetailView: View {
             hasChanges: hasChanges,
             skipTestListAndCounter: skipTestListAndCounter,
             requireRepaired: !d.isCurrentlyRepaired,
-            isRepairedSelected: markAsRepaired || d.isCurrentlyRepaired
+            isRepairedSelected: markAsRepaired || d.isCurrentlyRepaired,
+            hasIncompletePartRows: partItems.contains(where: \.isIncompleteRow)
         )
         return VStack(spacing: 8) {
             if let actionError {
@@ -1316,6 +1342,10 @@ struct TaskDetailView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
+            }
+            if readiness.hasIncompletePartRows {
+                IntraPill(text: "! Товары", fg: IntraColors.warningAmber, bg: IntraColors.warningTint)
+                    .frame(maxWidth: .infinity, alignment: .center)
             }
             Button {
                 saveTicket(d)
@@ -1534,6 +1564,9 @@ struct TaskDetailView: View {
         if !partsEdited {
             let rows = IntraCustomFieldsLogic.parsePartRowsFromFields(meta: meta)
             partItems = rows.isEmpty ? [TicketPartItemRow()] : rows
+            if rows.contains(where: \.isIncompleteRow) {
+                isPartsExpanded = true
+            }
         }
         let wf = meta.warehouseField
         let currentRaw = wf.flatMap { meta.initialFieldValues[$0.id] }

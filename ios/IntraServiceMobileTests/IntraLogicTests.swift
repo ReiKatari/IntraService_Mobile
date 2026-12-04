@@ -594,4 +594,68 @@ final class IntraLogicTests: XCTestCase {
         XCTAssertTrue(readyRepaired.isReadyToSave)
         XCTAssertTrue(readyRepaired.missingItems().isEmpty)
     }
+
+    func testIncompletePartRowsRequireAllThreeFieldsAndBlockSave() {
+        let complete = TicketPartItemRow(partNumber: "Тестовый товар 1", ut: "УТ111111", quantity: "17")
+        let missingQty = TicketPartItemRow(partNumber: "Тестовый товар 2", ut: "УТ222222", quantity: "")
+        let zeroQty = TicketPartItemRow(partNumber: "Тестовый товар 3", ut: "УТ333333", quantity: "0")
+        let blank = TicketPartItemRow()
+
+        XCTAssertTrue(complete.isCompleteRow)
+        XCTAssertFalse(complete.isIncompleteRow)
+        XCTAssertFalse(missingQty.isCompleteRow)
+        XCTAssertTrue(missingQty.isIncompleteRow)
+        XCTAssertFalse(zeroQty.isCompleteRow)
+        XCTAssertTrue(zeroQty.isIncompleteRow)
+        XCTAssertTrue(blank.isBlankRow)
+        XCTAssertFalse(blank.isIncompleteRow)
+
+        let avrPhoto = PendingPhoto(
+            id: "1",
+            fileURL: URL(fileURLWithPath: "/tmp/avr.jpg"),
+            nameWithoutExt: "AVR_test",
+            sizeBytes: 100,
+            documentType: .avr,
+            createdAtEpochMs: 1
+        )
+        let blocked = TaskSaveValidator.evaluate(
+            pendingPhotos: [avrPhoto],
+            existingAttachments: [],
+            counterValue: "",
+            hasChanges: true,
+            skipTestListAndCounter: true,
+            requireRepaired: true,
+            isRepairedSelected: true,
+            hasIncompletePartRows: true
+        )
+        XCTAssertFalse(blocked.isReadyToSave)
+        XCTAssertEqual(blocked.missingItems(), ["Товары (Парт-номер, УТ, Количество)"])
+
+        let rootJson: [String: Any] = [
+            "TaskType": [
+                "TaskTypeFields": [
+                    ["Id": 10, "Name": "Парт-номер (артикул)", "FieldTypeId": 1],
+                    ["Id": 11, "Name": "УТ", "FieldTypeId": 1],
+                    ["Id": 12, "Name": "Количество", "FieldTypeId": 1]
+                ]
+            ]
+        ]
+        let defs = IntraCustomFieldsLogic.parseTaskTypeFields(rootJson: rootJson)
+        let meta = IntraCustomFieldsLogic.resolveCustomFieldsMeta(
+            typeId: 7,
+            serviceId: 3,
+            typeName: "Выезд",
+            fieldDefs: defs,
+            fieldValues: [:]
+        )
+        let payload = IntraCustomFieldsLogic.buildCustomFieldsUpdatePayload(
+            meta: meta,
+            partRows: [complete, missingQty, zeroQty, blank],
+            warehouseOption: nil,
+            includeWarehouse: false
+        )
+        XCTAssertEqual(payload.fieldValues["Field10"], "Тестовый товар 1")
+        XCTAssertEqual(payload.fieldValues["Field11"], "УТ111111")
+        XCTAssertEqual(payload.fieldValues["Field12"], "17")
+    }
 }

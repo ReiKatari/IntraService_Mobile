@@ -3,7 +3,7 @@ import Foundation
 enum IntraConfig {
     static let fixedBaseURL = "https://intra.lantaservice.com"
     static let serverDisplayHost = "intra.lantaservice.com"
-    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.9.1"
+    static let appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.9.2"
     static let allowedListStatusNames: Set<String> = [
         "доведена до сп",
         "направлен си",
@@ -545,6 +545,21 @@ struct TicketPartItemRow: Codable, Equatable, Identifiable {
         partNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         ut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         quantity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var isQuantityPositive: Bool {
+        let trimmed = quantity.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (Int(trimmed) ?? 0) > 0
+    }
+
+    var isCompleteRow: Bool {
+        !partNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !ut.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        isQuantityPositive
+    }
+
+    var isIncompleteRow: Bool {
+        !isBlankRow && !isCompleteRow
     }
 }
 

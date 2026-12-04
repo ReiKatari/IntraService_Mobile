@@ -3389,6 +3389,9 @@ private fun SaveStickyBottomBar(
                             satisfied = readiness.hasValidCounter
                         )
                     }
+                    if (readiness.hasIncompletePartRows) {
+                        RequirementCheckPill(label = "Товары", satisfied = false)
+                    }
                 }
             }
 
@@ -3925,11 +3928,18 @@ private fun PartsItemsCard(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     rows.forEachIndexed { idx, row ->
+                        val isRowIncomplete = row.isIncompleteRow
+                        val partErr = isRowIncomplete && row.partNumber.isBlank()
+                        val utErr = isRowIncomplete && row.ut.isBlank()
+                        val qtyErr = isRowIncomplete && !row.isQuantityPositive
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
                             color = IntraColors.SurfaceMuted,
-                            border = BorderStroke(1.dp, IntraColors.SubtleBorder)
+                            border = BorderStroke(
+                                1.dp,
+                                if (isRowIncomplete) IntraColors.ErrorRed.copy(alpha = 0.65f) else IntraColors.SubtleBorder
+                            )
                         ) {
                             Column(
                                 modifier = Modifier
@@ -3946,7 +3956,7 @@ private fun PartsItemsCard(
                                         text = "Позиция ${idx + 1}",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = IntraColors.TextSecondary
+                                        color = if (isRowIncomplete) IntraColors.ErrorRed else IntraColors.TextSecondary
                                     )
                                     TextButton(
                                         onClick = { onRemoveRow(row.id) },
@@ -3973,14 +3983,17 @@ private fun PartsItemsCard(
                                     onValueChange = { onUpdateRow(row.id, it, null, null) },
                                     label = { Text("Парт-номер (артикул)") },
                                     singleLine = true,
+                                    isError = partErr,
                                     enabled = enabled,
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(12.dp),
                                     colors = OutlinedTextFieldDefaults.colors(
                                         focusedBorderColor = IntraColors.BrandPrimary,
                                         unfocusedBorderColor = IntraColors.SubtleBorder,
+                                        errorBorderColor = IntraColors.ErrorRed,
                                         focusedContainerColor = IntraColors.SurfaceWhite,
-                                        unfocusedContainerColor = IntraColors.SurfaceWhite
+                                        unfocusedContainerColor = IntraColors.SurfaceWhite,
+                                        errorContainerColor = IntraColors.SurfaceWhite
                                     )
                                 )
 
@@ -3993,14 +4006,17 @@ private fun PartsItemsCard(
                                         onValueChange = { onUpdateRow(row.id, null, it, null) },
                                         label = { Text("УТ") },
                                         singleLine = true,
+                                        isError = utErr,
                                         enabled = enabled,
                                         modifier = Modifier.weight(1.25f),
                                         shape = RoundedCornerShape(12.dp),
                                         colors = OutlinedTextFieldDefaults.colors(
                                             focusedBorderColor = IntraColors.BrandPrimary,
                                             unfocusedBorderColor = IntraColors.SubtleBorder,
+                                            errorBorderColor = IntraColors.ErrorRed,
                                             focusedContainerColor = IntraColors.SurfaceWhite,
-                                            unfocusedContainerColor = IntraColors.SurfaceWhite
+                                            unfocusedContainerColor = IntraColors.SurfaceWhite,
+                                            errorContainerColor = IntraColors.SurfaceWhite
                                         )
                                     )
                                     OutlinedTextField(
@@ -4008,6 +4024,7 @@ private fun PartsItemsCard(
                                         onValueChange = { onUpdateRow(row.id, null, null, it) },
                                         label = { Text("Количество") },
                                         singleLine = true,
+                                        isError = qtyErr,
                                         enabled = enabled,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier.weight(1f),
@@ -4015,9 +4032,18 @@ private fun PartsItemsCard(
                                         colors = OutlinedTextFieldDefaults.colors(
                                             focusedBorderColor = IntraColors.BrandPrimary,
                                             unfocusedBorderColor = IntraColors.SubtleBorder,
+                                            errorBorderColor = IntraColors.ErrorRed,
                                             focusedContainerColor = IntraColors.SurfaceWhite,
-                                            unfocusedContainerColor = IntraColors.SurfaceWhite
+                                            unfocusedContainerColor = IntraColors.SurfaceWhite,
+                                            errorContainerColor = IntraColors.SurfaceWhite
                                         )
+                                    )
+                                }
+                                if (isRowIncomplete) {
+                                    Text(
+                                        text = "Заполните все 3 поля: Парт-номер (артикул), УТ и Количество (> 0)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = IntraColors.ErrorRed
                                     )
                                 }
                             }

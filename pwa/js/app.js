@@ -17,7 +17,11 @@ import {
   extractExpectedSerialFromTicket,
   formatLocalDateTime,
   groupThousands,
+  hasIncompletePartRows,
   isDirectRepairedEligibleStatus,
+  isPartRowComplete,
+  isPartRowIncomplete,
+  isPartRowQuantityPositive,
   parsePartRowsFromFields,
   priorityDotClass,
   statusPillVariant
@@ -1016,7 +1020,7 @@ function syncCustomFieldsStateFromDetail(detail) {
   if (!state.partsEdited) {
     const parsed = parsePartRowsFromFields(meta);
     state.partItems = parsed;
-    if (parsed.some((r) => r.partNumber || r.ut || r.quantity)) {
+    if (parsed.some((r) => r.partNumber || r.ut || r.quantity || isPartRowIncomplete(r))) {
       state.isPartsExpanded = true;
     }
   }
@@ -1051,7 +1055,8 @@ async function handleSaveTicket() {
     hasChanges: computeHasChanges(),
     skipTestListAndCounter: isSkipTestAndCounter(),
     requireRepaired: !Boolean(detail.isCurrentlyRepaired),
-    isRepairedSelected: Boolean(state.markAsRepaired || detail.isCurrentlyRepaired)
+    isRepairedSelected: Boolean(state.markAsRepaired || detail.isCurrentlyRepaired),
+    hasIncompletePartRows: hasIncompletePartRows(state.partItems)
   });
 
   if (!readiness.isReadyToSave) {
@@ -1155,16 +1160,21 @@ function computeHasChanges() {
 function updateSaveBtnReadiness() {
   const saveBtn = document.getElementById('save-ticket-btn');
   if (!saveBtn || !state.detail) return;
-  const ready = TaskSaveValidator.evaluate({
+  const readiness = TaskSaveValidator.evaluate({
     pendingPhotos: state.pendingPhotos,
     existingAttachments: state.detail.attachments,
     counterValue: state.counterValue,
     hasChanges: computeHasChanges(),
     skipTestListAndCounter: isSkipTestAndCounter(),
     requireRepaired: !Boolean(state.detail.isCurrentlyRepaired),
-    isRepairedSelected: Boolean(state.markAsRepaired || state.detail.isCurrentlyRepaired)
-  }).isReadyToSave;
-  saveBtn.disabled = !ready || state.isSaving;
+    isRepairedSelected: Boolean(state.markAsRepaired || state.detail.isCurrentlyRepaired),
+    hasIncompletePartRows: hasIncompletePartRows(state.partItems)
+  });
+  saveBtn.disabled = !readiness.isReadyToSave || state.isSaving;
+  const partsPill = document.getElementById('parts-readiness-pill');
+  if (partsPill) {
+    partsPill.style.display = readiness.hasIncompletePartRows ? 'inline-flex' : 'none';
+  }
 }
 
 // ---------- Renderers ----------
@@ -1793,7 +1803,8 @@ function renderDetailBody(d, queued) {
     hasChanges: computeHasChanges(),
     skipTestListAndCounter: skipTestAndCounter,
     requireRepaired: !Boolean(d.isCurrentlyRepaired),
-    isRepairedSelected: Boolean(state.markAsRepaired || d.isCurrentlyRepaired)
+    isRepairedSelected: Boolean(state.markAsRepaired || d.isCurrentlyRepaired),
+    hasIncompletePartRows: hasIncompletePartRows(state.partItems)
   });
   const otherAtts = d.attachments.filter((a) => !PhotoDocumentTypeLock.detectTypeFromFileName(a.name));
   const geo = state.geoSnapshot;
@@ -2006,22 +2017,29 @@ function renderDetailBody(d, queued) {
             </button>
             ${state.isPartsExpanded ? `
               <div class="card-collapse-body">
-                ${state.partItems.map((row, idx) => `
-                  <div class="parts-row-card" data-part-idx="${idx}">
+                ${state.partItems.map((row, idx) => {
+                  const rowIncomp = isPartRowIncomplete(row);
+                  const partErr = rowIncomp && !String(row?.partNumber || '').trim();
+                  const utErr = rowIncomp && !String(row?.ut || '').trim();
+                  const qtyErr = rowIncomp && !isPartRowQuantityPositive(row);
+                  return `
+                  <div class="parts-row-card ${rowIncomp ? 'error' : ''}" data-part-idx="${idx}">
                     <div class="parts-row-head">
-                      <span>Позиция ${idx + 1}</span>
+                      <span style="${rowIncomp ? 'color:var(--red);' : ''}">Позиция ${idx + 1}</span>
                       <button type="button" class="parts-del-btn" data-remove-part="${idx}" ${state.isSaving ? 'disabled' : ''}>Удалить</button>
                     </div>
-                    <input type="text" class="parts-input" data-part-field="partNumber" data-part-idx="${idx}"
+                    <input type="text" class="parts-input ${partErr ? 'error' : ''}" data-part-field="partNumber" data-part-idx="${idx}"
                       placeholder="Парт-номер (артикул)" value="${esc(row.partNumber || '')}" ${state.isSaving ? 'disabled' : ''}>
                     <div class="parts-row-grid">
-                      <input type="text" class="parts-input" data-part-field="ut" data-part-idx="${idx}"
+                      <input type="text" class="parts-input ${utErr ? 'error' : ''}" data-part-field="ut" data-part-idx="${idx}"
                         placeholder="УТ" value="${esc(row.ut || '')}" ${state.isSaving ? 'disabled' : ''}>
-                      <input type="text" inputmode="numeric" class="parts-input" data-part-field="quantity" data-part-idx="${idx}"
+                      <input type="text" inputmode="numeric" class="parts-input ${qtyErr ? 'error' : ''}" data-part-field="quantity" data-part-idx="${idx}"
                         placeholder="Количество" value="${esc(row.quantity || '')}" ${state.isSaving ? 'disabled' : ''}>
                     </div>
+                    <div class="parts-row-error" style="display:${rowIncomp ? 'block' : 'none'};">Заполните все 3 поля: Парт-номер (артикул), УТ и Количество (&gt; 0)</div>
                   </div>
-                `).join('')}
+                `;
+                }).join('')}
                 <button type="button" class="btn btn-outline btn-full btn-sm" id="add-part-row-btn" ${state.isSaving ? 'disabled' : ''}>
                   + Добавить строку
                 </button>
@@ -2197,6 +2215,7 @@ function renderDetailBody(d, queued) {
                 ${svgIcon(readiness.hasValidCounter ? 'checkCircle' : 'warning', 14)} ${readiness.hasValidCounter ? (TaskSaveValidator.isValidCounter(state.colorCounterValue) ? `Счётчик: ${esc(groupThousands(state.counterValue))} / ${esc(groupThousands(state.colorCounterValue))}` : `Счётчик: ${esc(groupThousands(state.counterValue))}`) : 'Счётчик'}
               </span>
             ` : ''}
+            <span class="req-pill miss" id="parts-readiness-pill" style="display:${readiness.hasIncompletePartRows ? 'inline-flex' : 'none'};">${svgIcon('warning', 14)} Товары</span>
           </div>
         ` : ''}
         <button type="button" id="save-ticket-btn" class="btn btn-lg btn-full ${state.markAsRepaired ? 'btn-emerald' : 'btn-primary'}"
@@ -2916,6 +2935,17 @@ function bindEvents() {
         }
         state.partItems[idx][field] = val;
         state.partsEdited = true;
+        const rowObj = state.partItems[idx];
+        const card = inp.closest('.parts-row-card');
+        if (card) {
+          const incomp = isPartRowIncomplete(rowObj);
+          card.classList.toggle('error', incomp);
+          card.querySelector('[data-part-field="partNumber"]')?.classList.toggle('error', incomp && !String(rowObj?.partNumber || '').trim());
+          card.querySelector('[data-part-field="ut"]')?.classList.toggle('error', incomp && !String(rowObj?.ut || '').trim());
+          card.querySelector('[data-part-field="quantity"]')?.classList.toggle('error', incomp && !isPartRowQuantityPositive(rowObj));
+          const errEl = card.querySelector('.parts-row-error');
+          if (errEl) errEl.style.display = incomp ? 'block' : 'none';
+        }
         updateSaveBtnReadiness();
       });
     });
