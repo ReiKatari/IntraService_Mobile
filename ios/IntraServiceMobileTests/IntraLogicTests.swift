@@ -592,6 +592,6 @@ final class IntraLogicTests: XCTestCase {
             isRepairedSelected: true
         )
         XCTAssertTrue(readyRepaired.isReadyToSave)
-        XCTAssertTrue(readyRepaired.missingItems().isEmpty())
+        XCTAssertTrue(readyRepaired.missingItems().isEmpty)
     }
 }
