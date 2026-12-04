@@ -51,6 +51,7 @@ import {
   isNonSerialLabelCode,
   normalizePrinterSerial
 } from '../js/ocrParsers.js';
+import { IntraRepository } from '../js/api.js';
 
 test('UTF-8 Basic Auth encodes Cyrillic passwords safely', () => {
   const hdr = encodeBasicAuth('инженер', 'Пароль123');
@@ -240,8 +241,8 @@ test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW 
   const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
-  assert.ok(indexHtml.includes('?v=2.9.2'));
-  assert.ok(swJs.includes("'intra-pwa-2.9.2"));
+  assert.ok(indexHtml.includes('?v=2.9.3'));
+  assert.ok(swJs.includes("'intra-pwa-2.9.3"));
   assert.ok(swJs.includes("cache: 'no-cache'"));
   assert.ok(swJs.includes('notificationclick'));
 });
@@ -618,6 +619,57 @@ test('2.9.2 incomplete part rows require all 3 fields and block save', () => {
   assert.equal(payload.fieldValues.Field101, 'Тестовый товар 1');
   assert.equal(payload.fieldValues.Field102, 'УТ111111');
   assert.equal(payload.fieldValues.Field103, '17');
+});
+
+test('2.9.3 _buildItemsFromTasks handles active status without opts/statusName ReferenceError', () => {
+  const prevStorage = globalThis.localStorage;
+  const store = new Map([
+    [
+      'intra_pwa_repaired_history_user_42',
+      JSON.stringify({ '664289|2026-12-04T10:00:00': true })
+    ]
+  ]);
+  globalThis.localStorage = {
+    getItem(k) {
+      return store.has(k) ? store.get(k) : null;
+    },
+    setItem(k, v) {
+      store.set(k, String(v));
+    },
+    removeItem(k) {
+      store.delete(k);
+    }
+  };
+  try {
+    const repo = new IntraRepository();
+    repo.session = { userId: 42 };
+    repo.statusesById = new Map([
+      [26, { Id: 26, Name: 'Доведена до СП' }],
+      [17, { Id: 17, Name: 'Починил' }]
+    ]);
+    const items = repo._buildItemsFromTasks(
+      [
+        {
+          Id: 664289,
+          Name: 'Test',
+          StatusId: 26,
+          StatusName: 'Доведена до СП',
+          Changed: '2026-12-04T10:00:00'
+        }
+      ],
+      { applyAllowedStatusFilter: true, includeClosed: false }
+    );
+    assert.equal(items.length, 1);
+    assert.equal(items[0].id, 664289);
+    assert.equal(items[0].statusName, 'Доведена до СП');
+    assert.equal(items[0].hasHadRepairedStatus, false);
+  } finally {
+    if (prevStorage === undefined) {
+      delete globalThis.localStorage;
+    } else {
+      globalThis.localStorage = prevStorage;
+    }
+  }
 });
 
 test('all PWA JS modules and service worker pass node --check syntax validation', () => {

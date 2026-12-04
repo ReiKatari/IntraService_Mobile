@@ -471,7 +471,7 @@ export class IntraRepository {
         isRejected,
         isObserverTicket: Boolean(isObserverFlag),
         hasHadRepairedStatus: Boolean(
-          opts.applyAllowedStatusFilter && isAllowedListStatusName(statusName)
+          applyAllowedStatusFilter && isAllowedListStatusName(stName)
             ? isCurRep
             : (isCurRep || cachedHad)
         ),
