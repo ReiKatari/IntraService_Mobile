@@ -1,4 +1,10 @@
-import { APP_VERSION, FIXED_BASE_URL, REPAIRED_STATUS_KEYWORD, REPAIRED_STATUS_NAME } from './constants.js';
+import {
+  FIXED_BASE_URL,
+  REPAIRED_STATUS_KEYWORD,
+  REPAIRED_STATUS_NAME,
+  SERVER_HOST_DISPLAY,
+  resolveIntraBaseUrl
+} from './constants.js';
 import {
   PhotoDocumentTypeLock,
   TaskSaveValidator,
@@ -41,12 +47,19 @@ import { reverseGeocodeSnapshot } from './geo.js';
 import { StorageService } from './storage.js';
 
 export class IntraApiError extends Error {
-  constructor(message, { status = 0, isNetwork = false, isUnauthorized = false, isVpnSuspected = false } = {}) {
+  constructor(message, {
+    status = 0,
+    isNetwork = false,
+    isUnauthorized = false,
+    isVpnSuspected = false,
+    diagnostic = ''
+  } = {}) {
     super(message);
     this.status = status;
     this.isNetwork = isNetwork;
     this.isUnauthorized = isUnauthorized;
     this.isVpnSuspected = isVpnSuspected;
+    this.diagnostic = diagnostic;
   }
 }
 
@@ -95,22 +108,85 @@ export class IntraRepository {
     }
     return {
       Authorization: authHeader,
-      'Device-Name': 'iOS Safari PWA',
-      'Device-Version': APP_VERSION,
       Accept: 'application/json',
       ...extra
     };
   }
 
-  async _request(path, { method = 'GET', explicitAuth = null, body = null, headers = {}, timeoutMs = 10000 } = {}) {
-    const url = `${FIXED_BASE_URL}/${path.replace(/^\/+/, '')}`;
+  async _buildDiagnosticNetworkError(err, path, attemptTimeout, baseUrl) {
+    const uaShort = typeof navigator !== 'undefined' ? String(navigator.userAgent || '').slice(0, 90) : '';
+    const rawErr = `${err?.name || 'Error'}: ${err?.message || String(err || 'unknown')}`;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return new IntraApiError('Нет подключения к интернету (устройство в офлайне).', {
+        isNetwork: true,
+        isVpnSuspected: false,
+        diagnostic: `OFFLINE | ${path}`
+      });
+    }
+    if (err?.name === 'AbortError') {
+      const sec = Math.max(1, Math.round(attemptTimeout / 1000));
+      return new IntraApiError(
+        `Превышено время ожидания ответа от ${SERVER_HOST_DISPLAY} (${sec} с). Проверьте скорость сети или корпоративный прокси.`,
+        {
+          isNetwork: true,
+          isVpnSuspected: false,
+          diagnostic: `TIMEOUT_${sec}s | ${path} | ${uaShort}`
+        }
+      );
+    }
+
+    let probeOk = false;
+    let probeErr = '';
+    const probeController = new AbortController();
+    const probeTimer = setTimeout(() => probeController.abort(), 5000);
+    try {
+      await fetch(`${baseUrl}/`, {
+        method: 'GET',
+        mode: 'no-cors',
+        cache: 'no-store',
+        signal: probeController.signal
+      });
+      probeOk = true;
+    } catch (pErr) {
+      probeErr = `${pErr?.name || 'Error'}: ${pErr?.message || String(pErr || 'failed')}`;
+    } finally {
+      clearTimeout(probeTimer);
+    }
+
+    if (probeOk) {
+      return new IntraApiError(
+        `Сервер ${SERVER_HOST_DISPLAY} доступен, но браузер или корпоративный прокси заблокировал API-запрос (CORS/OPTIONS). Откройте ссылку напрямую в Safari или Chrome (не внутри Bitrix24).`,
+        {
+          isNetwork: true,
+          isVpnSuspected: false,
+          diagnostic: `CORS_BLOCKED | ${rawErr} | ${path} | ${uaShort}`
+        }
+      );
+    }
+
+    const isProbeTimeout = probeErr.startsWith('AbortError');
+    const code = isProbeTimeout ? 'TLS_TIMEOUT' : 'TLS_OR_NETWORK_BLOCKED';
+    const reason = isProbeTimeout ? 'таймаут 5 с при проверке сервера' : 'разрыв или блокировка TLS-соединения';
+    return new IntraApiError(
+      `Не удалось установить защищённое соединение с ${SERVER_HOST_DISPLAY} (${reason}). Возможная причина: TLS/сертификат, корпоративный прокси, iCloud Private Relay или VPN.`,
+      {
+        isNetwork: true,
+        isVpnSuspected: true,
+        diagnostic: `${code} | ${rawErr} | probe=${probeErr} | ${path} | ${uaShort}`
+      }
+    );
+  }
+
+  async _request(path, { method = 'GET', explicitAuth = null, body = null, headers = {}, timeoutMs = 18000 } = {}) {
+    const baseUrl = resolveIntraBaseUrl();
+    const url = `${baseUrl}/${path.replace(/^\/+/, '')}`;
     const canRetry = !(body instanceof FormData);
     const maxAttempts = canRetry ? 2 : 1;
     let lastErr = null;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const controller = new AbortController();
-      const attemptTimeout = attempt === 1 ? timeoutMs : Math.max(timeoutMs, 14000);
+      const attemptTimeout = attempt === 1 ? timeoutMs : Math.max(timeoutMs, 26000);
       const timer = setTimeout(() => controller.abort(), attemptTimeout);
       try {
         const resp = await fetch(url, {
@@ -125,14 +201,26 @@ export class IntraRepository {
         if (resp.status === 401 && !explicitAuth && this.session) {
           this.logoutImmediate();
           if (this.onUnauthorized) this.onUnauthorized();
-          throw new IntraApiError('Сессия истекла (401). Войдите повторно.', { status: 401, isUnauthorized: true });
+          throw new IntraApiError('Сессия истекла (401). Войдите повторно.', {
+            status: 401,
+            isUnauthorized: true,
+            diagnostic: `HTTP_401 | ${path}`
+          });
         }
         const ct = resp.headers.get('Content-Type') || '';
         if (isVpnBlockedHttpStatus(resp.status, ct)) {
-          if (attempt < maxAttempts) continue;
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 450));
+            continue;
+          }
           throw new IntraApiError(
-            `Сервер ${FIXED_BASE_URL} заблокирован или недоступен (HTTP ${resp.status}). Проверьте VPN (добавьте intra.lantaservice.com в исключения).`,
-            { status: resp.status, isNetwork: true, isVpnSuspected: true }
+            `Сервер ${baseUrl} вернул HTML-заглушку (HTTP ${resp.status}). Проверьте VPN или корпоративный прокси.`,
+            {
+              status: resp.status,
+              isNetwork: true,
+              isVpnSuspected: true,
+              diagnostic: `WAF_OR_PROXY_HTTP_${resp.status} | ct=${ct} | ${path}`
+            }
           );
         }
         return resp;
@@ -140,24 +228,20 @@ export class IntraRepository {
         if (err instanceof IntraApiError) {
           lastErr = err;
           if (!err.isNetwork || attempt >= maxAttempts) throw err;
+          await new Promise((r) => setTimeout(r, 450));
           continue;
         }
-        if (attempt < maxAttempts && navigator.onLine !== false) {
+        if (attempt < maxAttempts && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
           lastErr = err;
+          await new Promise((r) => setTimeout(r, 450));
           continue;
         }
-        if (navigator.onLine === false) {
-          throw new IntraApiError('Нет подключения к интернету', { isNetwork: true });
-        }
-        throw new IntraApiError(
-          'Сервер intra.lantaservice.com не отвечает. Если включён VPN, добавьте домен intra.lantaservice.com в исключения VPN или временно отключите VPN.',
-          { isNetwork: true, isVpnSuspected: true }
-        );
+        throw await this._buildDiagnosticNetworkError(err, path, attemptTimeout, baseUrl);
       } finally {
         clearTimeout(timer);
       }
     }
-    throw lastErr || new IntraApiError('Ошибка сети', { isNetwork: true });
+    throw lastErr || new IntraApiError('Ошибка сети', { isNetwork: true, diagnostic: `NETWORK_UNKNOWN | ${path}` });
   }
 
   async login(rawLogin, password, rememberMe = true) {
@@ -183,7 +267,7 @@ export class IntraRepository {
     for (const candidateObj of candidates) {
       const candidate = candidateObj.login;
       const auth = encodeBasicAuth(candidate, password);
-      const resp = await this._request('api/user?getcurrentuserinfo=true', { explicitAuth: auth });
+      const resp = await this._request('api/user?getcurrentuserinfo=true', { explicitAuth: auth, timeoutMs: 20000 });
       lastStatus = resp.status;
       if (resp.ok) {
         const user = await resp.json();

@@ -28,6 +28,7 @@ import {
 } from './formatters.js';
 import { extractSerialFromLines, normalizePrinterSerial } from './ocrParsers.js';
 import { StorageService } from './storage.js';
+import { TelemetryClient } from './telemetry.js';
 import {
   accuracyQualityLabel,
   captureFreshGeoSnapshot,
@@ -100,6 +101,7 @@ const state = {
   loginLoading: false,
   loginError: null,
   loginVpnHint: false,
+  loginDiagnostic: null,
 
   // List
   buckets: emptyBucketsFromCache(),
@@ -112,6 +114,7 @@ const state = {
   lastUpdatedTime: '',
   listError: null,
   listVpnHint: false,
+  listDiagnostic: null,
   outboxCount: 0,
   outboxByTaskId: new Map(),
   isSyncingOutbox: false,
@@ -384,6 +387,11 @@ async function copyDomainToClipboard() {
   await copyTextToClipboard(SERVER_HOST_DISPLAY, `Скопировано: ${SERVER_HOST_DISPLAY} (для исключений VPN)`);
 }
 
+async function copyDiagnosticToClipboard(diagText) {
+  if (!diagText) return;
+  await copyTextToClipboard(diagText, 'Код диагностики скопирован');
+}
+
 async function refreshOutboxState() {
   if (!repo.session) {
     state.outboxCount = 0;
@@ -418,9 +426,39 @@ async function requestGeoOnLogin() {
     state.geoSnapshot = await captureFreshGeoSnapshot();
     state.locationStatus = 'READY';
     state.loginError = null;
+    state.loginDiagnostic = null;
+    TelemetryClient.logEvent({
+      eventType: 'GEO_CAPTURED',
+      login: state.loginInput || repo.session?.login || '',
+      fio: repo.session?.displayName || '',
+      message: state.geoSnapshot?.addressText || 'Геолокация получена',
+      details: {
+        lat: state.geoSnapshot?.latitude,
+        lon: state.geoSnapshot?.longitude,
+        accuracyMeters: state.geoSnapshot?.accuracyMeters
+      }
+    });
+    if (state.loginInput || repo.session?.login) {
+      TelemetryClient.recordGeo({
+        login: repo.session?.login || state.loginInput,
+        fio: repo.session?.displayName || '',
+        lat: state.geoSnapshot?.latitude,
+        lon: state.geoSnapshot?.longitude,
+        accuracy: state.geoSnapshot?.accuracyMeters,
+        address: state.geoSnapshot?.addressText,
+        eventType: 'LOGIN_GEO'
+      });
+    }
   } catch (err) {
     state.locationStatus = 'DENIED';
     state.loginError = err.message;
+    state.loginDiagnostic = null;
+    TelemetryClient.logEvent({
+      eventType: 'GEO_DENIED',
+      level: 'warn',
+      login: state.loginInput || '',
+      message: err?.message || 'Геолокация отклонена'
+    });
   }
   render();
 }
@@ -435,14 +473,32 @@ async function handleLoginSubmit(ev) {
   state.loginLoading = true;
   state.loginError = null;
   state.loginVpnHint = false;
+  state.loginDiagnostic = null;
   state.forcedLogoutMessage = null;
   render();
   try {
-    await repo.login(state.loginInput, state.passwordInput, state.rememberMe);
+    const session = await repo.login(state.loginInput, state.passwordInput, state.rememberMe);
     state.screen = 'LIST';
     state.loginLoading = false;
     state.buckets = emptyBucketsFromCache();
     state.tickets = state.buckets[state.selectedTab] || [];
+    TelemetryClient.logEvent({
+      eventType: 'LOGIN_SUCCESS',
+      login: session.login,
+      fio: session.displayName,
+      message: 'Успешная авторизация'
+    });
+    if (state.geoSnapshot?.latitude != null && state.geoSnapshot?.longitude != null) {
+      TelemetryClient.recordGeo({
+        login: session.login,
+        fio: session.displayName,
+        lat: state.geoSnapshot.latitude,
+        lon: state.geoSnapshot.longitude,
+        accuracy: state.geoSnapshot.accuracyMeters,
+        address: state.geoSnapshot.addressText,
+        eventType: 'LOGIN'
+      });
+    }
     await refreshOutboxState();
     maybeOfferFirstNotifPrompt();
     render();
@@ -451,6 +507,14 @@ async function handleLoginSubmit(ev) {
     state.loginLoading = false;
     state.loginError = err.message || 'Не удалось выполнить вход';
     state.loginVpnHint = Boolean(err.isVpnSuspected);
+    state.loginDiagnostic = err.diagnostic || null;
+    TelemetryClient.logEvent({
+      eventType: 'LOGIN_ERROR',
+      level: 'error',
+      login: state.loginInput,
+      message: state.loginError,
+      details: { diagnostic: state.loginDiagnostic, status: err.status || 0 }
+    });
     render();
   }
 }
@@ -475,6 +539,7 @@ async function loadTickets(isRefresh = false) {
   }
   state.listError = null;
   state.listVpnHint = false;
+  state.listDiagnostic = null;
   if (!patchListUiInPlace()) render();
 
   if (state.outboxCount > 0 && navigator.onLine !== false) {
@@ -493,6 +558,7 @@ async function loadTickets(isRefresh = false) {
         state.lastUpdatedTime = formatLocalDateTime();
         state.listError = null;
         state.listVpnHint = false;
+        state.listDiagnostic = null;
         if (!notifDoneForWave) {
           notifDoneForWave = true;
           processWebNotificationsForTickets(repo.session.userId, partialBuckets.IN_WORK).catch(() => {});
@@ -507,9 +573,24 @@ async function loadTickets(isRefresh = false) {
     state.lastUpdatedTime = formatLocalDateTime();
     state.listError = null;
     state.listVpnHint = false;
+    state.listDiagnostic = null;
+    TelemetryClient.syncTicketsSnapshot({
+      login: repo.session.login,
+      fio: repo.session.displayName,
+      buckets
+    });
   } catch (err) {
     state.listError = err.message || 'Не удалось загрузить заявки';
     state.listVpnHint = Boolean(err.isVpnSuspected);
+    state.listDiagnostic = err.diagnostic || null;
+    TelemetryClient.logEvent({
+      eventType: 'LIST_LOAD_ERROR',
+      level: 'error',
+      login: repo.session?.login || '',
+      fio: repo.session?.displayName || '',
+      message: state.listError,
+      details: { diagnostic: state.listDiagnostic, status: err.status || 0 }
+    });
   } finally {
     state.listLoading = false;
     state.listRefreshing = false;
@@ -539,6 +620,13 @@ async function syncOutboxWithUi() {
 
 async function openTicketDetail(taskId) {
   revokePendingUrls();
+  TelemetryClient.logEvent({
+    eventType: 'TICKET_OPEN',
+    login: repo.session?.login || '',
+    fio: repo.session?.displayName || '',
+    message: `Открытие заявки #${taskId}`,
+    details: { taskId }
+  });
   const cachedPreview = repo.getCachedDetailPreview(taskId);
   state.screen = 'DETAIL';
   state.currentTaskId = taskId;
@@ -1114,6 +1202,25 @@ async function handleSaveTicket() {
     });
 
     await refreshOutboxState();
+    TelemetryClient.logEvent({
+      eventType: result.deferred ? 'TICKET_DEFERRED' : 'TICKET_SAVE',
+      login: repo.session?.login || '',
+      fio: repo.session?.displayName || '',
+      message: result.deferred ? `Сохранено в офлайн-очередь #${detail.id}` : `Сохранена заявка #${detail.id}`,
+      details: { taskId: detail.id, newStatusId }
+    });
+    if (state.geoSnapshot?.latitude != null && state.geoSnapshot?.longitude != null) {
+      TelemetryClient.recordGeo({
+        login: repo.session?.login || '',
+        fio: repo.session?.displayName || '',
+        lat: state.geoSnapshot.latitude,
+        lon: state.geoSnapshot.longitude,
+        accuracy: state.geoSnapshot.accuracyMeters,
+        address: state.geoSnapshot.addressText,
+        eventType: 'TICKET_SAVE',
+        ticketId: detail.id
+      });
+    }
     if (result.deferred) {
       showToast('Нет сети: отчёт сохранён в офлайн-очередь', 'info');
     } else {
@@ -1133,6 +1240,14 @@ async function handleSaveTicket() {
     state.isSaving = false;
     state.savingStage = '';
     state.saveActionMessage = err.message || 'Ошибка сохранения';
+    TelemetryClient.logEvent({
+      eventType: 'TICKET_SAVE_ERROR',
+      level: 'error',
+      login: repo.session?.login || '',
+      fio: repo.session?.displayName || '',
+      message: state.saveActionMessage,
+      details: { taskId: detail.id, diagnostic: err.diagnostic || '' }
+    });
     render();
     showToast(state.saveActionMessage, 'error');
   }
@@ -1260,11 +1375,23 @@ function renderLogin() {
                 <span style="color:var(--red);margin-top:1px;">${svgIcon('errorOutline', 18)}</span>
                 <span style="font-weight:500;">${esc(state.loginError)}</span>
               </div>
-              ${state.loginVpnHint ? `
-                <button type="button" class="btn btn-outline-red btn-sm btn-full" id="copy-vpn-host-login">
-                  ${svgIcon('copy', 15)} Скопировать ${esc(SERVER_HOST_DISPLAY)} для VPN
-                </button>
+              ${state.loginDiagnostic ? `
+                <div style="font-family:monospace;font-size:11px;opacity:0.85;word-break:break-all;background:rgba(15,23,42,0.05);padding:6px 8px;border-radius:6px;">
+                  ${esc(state.loginDiagnostic)}
+                </div>
               ` : ''}
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                ${state.loginVpnHint ? `
+                  <button type="button" class="btn btn-outline-red btn-sm btn-full" id="copy-vpn-host-login">
+                    ${svgIcon('copy', 15)} Скопировать ${esc(SERVER_HOST_DISPLAY)} для VPN
+                  </button>
+                ` : ''}
+                ${state.loginDiagnostic ? `
+                  <button type="button" class="btn btn-outline-red btn-sm btn-full" id="copy-diag-login">
+                    ${svgIcon('copy', 15)} Скопировать диагностику
+                  </button>
+                ` : ''}
+              </div>
             </div>
           ` : ''}
 
@@ -1414,11 +1541,21 @@ function renderListBannersHtml() {
           <span>${svgIcon('errorOutline', 18)}</span>
           <span>${esc(state.listError)}</span>
         </div>
+        ${state.listDiagnostic ? `
+          <div style="font-family:monospace;font-size:11px;opacity:0.85;word-break:break-all;background:rgba(15,23,42,0.05);padding:6px 8px;border-radius:6px;">
+            ${esc(state.listDiagnostic)}
+          </div>
+        ` : ''}
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button type="button" class="btn btn-soft-danger btn-sm" id="retry-list-btn">Повторить</button>
           ${state.listVpnHint ? `
             <button type="button" class="btn btn-outline btn-sm" id="copy-vpn-host-list">
               ${svgIcon('copy', 15)} Скопировать ${esc(SERVER_HOST_DISPLAY)}
+            </button>
+          ` : ''}
+          ${state.listDiagnostic ? `
+            <button type="button" class="btn btn-outline btn-sm" id="copy-diag-list">
+              ${svgIcon('copy', 15)} Скопировать диагностику
             </button>
           ` : ''}
         </div>
@@ -1438,6 +1575,7 @@ function bindListDynamicActions() {
   document.getElementById('empty-refresh-btn')?.addEventListener('click', () => loadTickets(true));
   document.getElementById('retry-list-btn')?.addEventListener('click', () => loadTickets(true));
   document.getElementById('copy-vpn-host-list')?.addEventListener('click', copyDomainToClipboard);
+  document.getElementById('copy-diag-list')?.addEventListener('click', () => copyDiagnosticToClipboard(state.listDiagnostic));
   document.getElementById('sync-outbox-btn')?.addEventListener('click', syncOutboxWithUi);
   document.querySelectorAll('#list-cards-slot [data-task-id]').forEach((card) => {
     card.addEventListener('click', () => {
@@ -2773,6 +2911,7 @@ function bindEvents() {
     });
     document.getElementById('grant-geo-btn')?.addEventListener('click', requestGeoOnLogin);
     document.getElementById('copy-vpn-host-login')?.addEventListener('click', copyDomainToClipboard);
+    document.getElementById('copy-diag-login')?.addEventListener('click', () => copyDiagnosticToClipboard(state.loginDiagnostic));
     form?.addEventListener('submit', handleLoginSubmit);
     return;
   }
@@ -3116,6 +3255,23 @@ async function bootstrap() {
 
   await verifyLocationGate();
   await refreshOutboxState();
+  TelemetryClient.logEvent({
+    eventType: 'APP_BOOT',
+    login: repo.session?.login || state.loginInput || '',
+    fio: repo.session?.displayName || '',
+    message: `Запуск PWA ${APP_VERSION} (geo=${state.locationStatus})`
+  });
+  if (repo.session && state.locationStatus === 'READY' && state.geoSnapshot?.latitude != null) {
+    TelemetryClient.recordGeo({
+      login: repo.session.login,
+      fio: repo.session.displayName,
+      lat: state.geoSnapshot.latitude,
+      lon: state.geoSnapshot.longitude,
+      accuracy: state.geoSnapshot.accuracyMeters,
+      address: state.geoSnapshot.addressText,
+      eventType: 'APP_BOOT'
+    });
+  }
 
   try {
     if (navigator.permissions?.query) {

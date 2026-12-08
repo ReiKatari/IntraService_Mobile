@@ -52,6 +52,15 @@ import {
   normalizePrinterSerial
 } from '../js/ocrParsers.js';
 import { IntraRepository } from '../js/api.js';
+import {
+  resolveIntraBaseUrl,
+  resolveTelemetryBaseUrl
+} from '../js/constants.js';
+import {
+  TelemetryClient,
+  formatDateTimeDdMmYyyyHhMm,
+  sanitizeTelemetryDetails
+} from '../js/telemetry.js';
 
 test('UTF-8 Basic Auth encodes Cyrillic passwords safely', () => {
   const hdr = encodeBasicAuth('инженер', 'Пароль123');
@@ -241,8 +250,9 @@ test('2.4.1 workflow eligibility for all 4 statuses, status map merging, and SW 
   const indexHtml = fs.readFileSync(path.join(pwaDir, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(pwaDir, 'sw.js'), 'utf8');
   assert.ok(indexHtml.includes('content="light only"'));
-  assert.ok(indexHtml.includes('?v=2.9.3'));
-  assert.ok(swJs.includes("'intra-pwa-2.9.3"));
+  assert.ok(indexHtml.includes('?v=2.9.4'));
+  assert.ok(swJs.includes("'intra-pwa-2.9.4"));
+  assert.ok(swJs.includes('./js/telemetry.js'));
   assert.ok(swJs.includes("cache: 'no-cache'"));
   assert.ok(swJs.includes('notificationclick'));
 });
@@ -670,6 +680,84 @@ test('2.9.3 _buildItemsFromTasks handles active status without opts/statusName R
       globalThis.localStorage = prevStorage;
     }
   }
+});
+
+test('2.9.4 _headers omits extra CORS headers and _request distinguishes timeout / CORS / TLS diagnostics', async () => {
+  const repo = new IntraRepository();
+  const hdrs = repo._headers('Basic dGVzdDp0ZXN0');
+  assert.equal('Device-Name' in hdrs, false);
+  assert.equal('Device-Version' in hdrs, false);
+  assert.equal(hdrs.Accept, 'application/json');
+  assert.equal(hdrs.Authorization, 'Basic dGVzdDp0ZXN0');
+
+  assert.equal(resolveIntraBaseUrl(), 'https://intra.lantaservice.com');
+  assert.equal(resolveTelemetryBaseUrl(), '');
+
+  const prevFetch = globalThis.fetch;
+  try {
+    // 1. Timeout -> TIMEOUT_..., isVpnSuspected === false
+    globalThis.fetch = async () => {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'AbortError';
+      throw err;
+    };
+    await assert.rejects(
+      () => repo._request('api/user?getcurrentuserinfo=true', { explicitAuth: 'Basic dGVzdDp0ZXN0', timeoutMs: 2000 }),
+      (err) => {
+        assert.match(err.diagnostic, /^TIMEOUT_26s \| api\/user/);
+        assert.equal(err.isVpnSuspected, false);
+        return true;
+      }
+    );
+
+    // 2. Network TypeError on CORS API + no-cors probe succeeds -> CORS_BLOCKED, isVpnSuspected === false
+    globalThis.fetch = async (url, opts) => {
+      if (opts && opts.mode === 'no-cors') return { type: 'opaque', ok: false, status: 0 };
+      throw new TypeError('Failed to fetch');
+    };
+    await assert.rejects(
+      () => repo._request('api/user?getcurrentuserinfo=true', { explicitAuth: 'Basic dGVzdDp0ZXN0', timeoutMs: 1000 }),
+      (err) => {
+        assert.match(err.diagnostic, /^CORS_BLOCKED \|/);
+        assert.equal(err.isVpnSuspected, false);
+        return true;
+      }
+    );
+
+    // 3. Network TypeError on CORS API + no-cors probe fails -> TLS_OR_NETWORK_BLOCKED, isVpnSuspected === true
+    globalThis.fetch = async () => {
+      throw new TypeError('Load failed');
+    };
+    await assert.rejects(
+      () => repo._request('api/user?getcurrentuserinfo=true', { explicitAuth: 'Basic dGVzdDp0ZXN0', timeoutMs: 1000 }),
+      (err) => {
+        assert.match(err.diagnostic, /^TLS_OR_NETWORK_BLOCKED \|/);
+        assert.equal(err.isVpnSuspected, true);
+        return true;
+      }
+    );
+
+    // 4. Dormant TelemetryClient on GitHub Pages does not invoke fetch
+    let telemetryFetchCalls = 0;
+    globalThis.fetch = async () => {
+      telemetryFetchCalls += 1;
+      return { ok: true };
+    };
+    const sent = await TelemetryClient.logEvent({
+      eventType: 'LOGIN_ERROR',
+      login: 'm.petukhov',
+      message: 'test',
+      details: { password: 'secret', authorization: 'Basic xxx', reason: 'timeout' }
+    });
+    assert.equal(sent, false);
+    assert.equal(telemetryFetchCalls, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  assert.equal(formatDateTimeDdMmYyyyHhMm(new Date(2026, 11, 8, 9, 5)), '08.12.2026 09:05');
+  const sanitized = sanitizeTelemetryDetails({ password: '123', token: 'abc', authorization: 'Basic x', okField: 'ok' });
+  assert.deepEqual(sanitized, { okField: 'ok' });
 });
 
 test('all PWA JS modules and service worker pass node --check syntax validation', () => {

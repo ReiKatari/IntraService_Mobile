@@ -1,7 +1,32 @@
 export const FIXED_BASE_URL = 'https://intra.lantaservice.com';
 export const SERVER_HOST_DISPLAY = 'intra.lantaservice.com';
-export const APP_VERSION = '2.9.3';
-export const APP_BUILD = 37;
+export const SERVER_GATEWAY_BASE_URL = '';
+export const APP_VERSION = '2.9.4';
+export const APP_BUILD = 38;
+
+export function resolveIntraBaseUrl() {
+  const configured = String(SERVER_GATEWAY_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configured) return `${configured}/intra-api`;
+  if (typeof window !== 'undefined' && window.location) {
+    const host = String(window.location.hostname || '').toLowerCase();
+    if (host && host !== 'localhost' && host !== '127.0.0.1' && !host.endsWith('.github.io')) {
+      return `${window.location.origin}/intra-api`;
+    }
+  }
+  return FIXED_BASE_URL;
+}
+
+export function resolveTelemetryBaseUrl() {
+  const configured = String(SERVER_GATEWAY_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  if (typeof window !== 'undefined' && window.location) {
+    const host = String(window.location.hostname || '').toLowerCase();
+    if (host && host !== 'localhost' && host !== '127.0.0.1' && !host.endsWith('.github.io')) {
+      return window.location.origin;
+    }
+  }
+  return '';
+}
 
 export const ALLOWED_LIST_STATUS_NAMES = [
   'доведена до сп',
